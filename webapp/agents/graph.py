@@ -3139,7 +3139,11 @@ def _writer_escalation_window(
         now = float(now.timestamp())
     if job_deadline is not None and hasattr(job_deadline, "timestamp"):
         job_deadline = float(job_deadline.timestamp())
-    effective, _clamp_reason = _effective_timeout(window, job_deadline, float(now))
+    # [wave-66 F2a] the grant reserves the tester's floor — a window that
+    # cannot leave it behind is refused here (never granted-then-clamped).
+    effective, _clamp_reason = _effective_timeout(
+        window, job_deadline, float(now), reserve_s=TESTER_WINDOW_FLOOR_S
+    )
     if effective <= 0:
         # Only the finalize margin (or less) is left — a window here would
         # collide with finalize itself. Refuse.
@@ -3505,7 +3509,8 @@ JOB_BUDGET_FLOOR = 300.0            # a phase below this is named as a breach
 
 
 def _effective_timeout(
-    phase_timeout: float, job_deadline: float | None, now: float
+    phase_timeout: float, job_deadline: float | None, now: float,
+    reserve_s: float = 0.0,
 ) -> tuple[float, str | None]:
     """Clamp a phase wall clock to the task-scoped budget. Pure (clock
     injected) so the math is unit-testable.
@@ -3514,10 +3519,19 @@ def _effective_timeout(
     when the phase fits, a named clamp when the phase was shortened, and an
     exhaustion message (with a 0.0 timeout) when only the finalize margin
     remains.
+
+    [wave-66 F2a] ``reserve_s`` subtracts from the remaining budget BEFORE
+    the clamp: a code_writer window passes the tester's floor so a late-job
+    writer cannot clamp the tester into a BudgetRefused (prod 1419's finisher
+    took a 447s clamp exactly because the reserve only existed on the join
+    path). Default 0.0 keeps every other phase byte-identical.
     """
     if not job_deadline:
         return float(phase_timeout), None
-    remaining = float(job_deadline) - float(now) - JOB_BUDGET_FINALIZE_MARGIN
+    remaining = (
+        float(job_deadline) - float(now)
+        - JOB_BUDGET_FINALIZE_MARGIN - float(reserve_s)
+    )
     if remaining <= 0:
         return 0.0, (
             f"job budget exhausted ({-remaining:.0f}s past the deadline minus "
@@ -3667,7 +3681,11 @@ def _invoke_agent_with_timeout(
     _jd = None
     try:
         _jd = ((agent_cfg or {}).get("configurable") or {}).get("task_deadline")
-        timeout, _clamp_reason = _effective_timeout(timeout, _jd, time.time())
+        # [wave-66 F2a] the caller's reserve_s rides the clamp — the join-only
+        # reserve cannot reach a refused window (prod 1419's 447s finisher).
+        timeout, _clamp_reason = _effective_timeout(
+            timeout, _jd, time.time(), reserve_s=reserve_s
+        )
         if _clamp_reason:
             logger.warning(
                 "_invoke_agent_with_timeout[%s]: %s (job %s)",
@@ -8033,6 +8051,8 @@ def _run_draft_finisher(
         try:
             # Fixed window, NO activity extension: the job is already deep in
             # budget; a fresh stamp must not buy more time (plan W30-2).
+            # [wave-66 F2a] reserve the tester floor out of the clamp — prod
+            # 1419's finisher clamped to 447s and died mid-fix.
             result = _invoke_agent_with_timeout(
                 agent,
                 [{"role": "user", "content": seed}],
@@ -8041,6 +8061,7 @@ def _run_draft_finisher(
                 job_id,
                 timeout=_env_int("WRITER_FINISH_TIMEOUT", 1800),
                 allow_activity_extension=False,
+                reserve_s=TESTER_WINDOW_FLOOR_S,
             )
         finally:
             _stop_heartbeat(hb)
@@ -8163,6 +8184,7 @@ def _run_writer_progress_escalation(
         try:
             # Hard-bounded: the window was already clamped to the remaining
             # budget, so no activity extension may quietly buy past it.
+            # [wave-66 F2a] the clamp reserves the tester's floor.
             result = _invoke_agent_with_timeout(
                 agent,
                 [{"role": "user", "content": seed}],
@@ -8171,34 +8193,61 @@ def _run_writer_progress_escalation(
                 job_id,
                 timeout=int(window),
                 allow_activity_extension=False,
+                reserve_s=TESTER_WINDOW_FLOOR_S,
             )
         finally:
             _stop_heartbeat(hb)
-        _persist_agent_logs(state, result, "code-writer", config)
-        _log_writer_embed_row(agent, job_id)
-
+        # [wave-66 F2b] Parse-only salvage, decided AHEAD of any logging: a
+        # draft that PARSES after the window is salvaged (FM snapshot +
+        # freeze) even when the invocation died mid-flight or a persist/log
+        # call raises — the abort arms must never treat a good draft as a
+        # failed window. The ENTRY gate above (refuse to spend the window on
+        # an already-broken draft) is unchanged.
         _res = result if isinstance(result, dict) else {}
-        if _res.get("_error") or not _res.get("messages"):
-            _log_event_row(
-                job_id, "code_writer",
-                f"[WRITER-PROGRESS-ESCALATION] the extra window did not "
-                f"complete ({str(_res.get('_error') or 'no messages')[:160]}) "
-                "— the abort path proceeds",
-            )
-            return None
-        if not draft_parses(draft_path):
-            _log_event_row(
-                job_id, "code_writer",
-                "[WRITER-PROGRESS-ESCALATION] left an uncompilable draft — "
-                "the abort path proceeds",
-            )
-            return None
+        _post_parse = draft_parses(draft_path)
 
-        _log_event_row(
-            job_id, "code_writer",
-            "[WRITER-PROGRESS-ESCALATION] the extra window produced a "
-            "parseable draft — resuming the normal test ladder",
-        )
+        def _safe_log(msg: str) -> None:
+            # Telemetry must never route the job: a raising row write is a
+            # warning, not a salvage-killer.
+            try:
+                _log_event_row(job_id, "code_writer", msg)
+            except Exception as _row_exc:
+                logger.warning(
+                    "_run_writer_progress_escalation: event row failed "
+                    "(job %s): %s", job_id, _row_exc,
+                )
+
+        try:
+            _persist_agent_logs(state, result, "code-writer", config)
+            _log_writer_embed_row(agent, job_id)
+        except Exception as _log_exc:
+            logger.warning(
+                "_run_writer_progress_escalation: post-window logging failed "
+                "(job %s): %s", job_id, _log_exc,
+            )
+        if not _post_parse:
+            if _res.get("_error") or not _res.get("messages"):
+                _safe_log(
+                    f"[WRITER-PROGRESS-ESCALATION] the extra window did not "
+                    f"complete ({str(_res.get('_error') or 'no messages')[:160]}) "
+                    "— the abort path proceeds"
+                )
+            else:
+                _safe_log(
+                    "[WRITER-PROGRESS-ESCALATION] left an uncompilable draft — "
+                    "the abort path proceeds"
+                )
+            return None
+        if _res.get("_error") or not _res.get("messages"):
+            _safe_log(
+                "[WRITER-PROGRESS-ESCALATION] the window did not complete but "
+                "the on-disk draft parses — salvaging it to the test ladder"
+            )
+        else:
+            _safe_log(
+                "[WRITER-PROGRESS-ESCALATION] the extra window produced a "
+                "parseable draft — resuming the normal test ladder"
+            )
         # Snapshot like the main path and the finisher: promotion happens at
         # cleanup, which a wedged run never reaches.
         try:
@@ -8222,6 +8271,35 @@ def _run_writer_progress_escalation(
             "_run_writer_progress_escalation: escalation aborted (job %s): %s",
             job_id, _exc,
         )
+        # [wave-66 F2b] Even a raised helper must not discard a parseable
+        # draft — re-verify and salvage through the snapshot before the
+        # caller's abort path sees None.
+        try:
+            if draft_parses(draft_path):
+                import src.artifacts as _art
+
+                _art.write(
+                    _art.scrapers_key(slug, "jobs", f"scraper-draft-{job_id}.py"),
+                    open(draft_path, "rb").read(),
+                )
+                from .draft_safety import freeze_good_draft
+
+                freeze_good_draft(_get_project_root(), slug, job_id)
+                try:
+                    _log_event_row(
+                        job_id, "code_writer",
+                        "[WRITER-PROGRESS-ESCALATION] aborted after the window "
+                        "but the on-disk draft parses — salvaged to the test "
+                        "ladder",
+                    )
+                except Exception:
+                    pass  # telemetry never un-salvages
+                return {"messages": []}
+        except Exception as _salv_exc:
+            logger.warning(
+                "_run_writer_progress_escalation: salvage-after-abort failed "
+                "(job %s): %s", job_id, _salv_exc,
+            )
         return None
 
 
@@ -8926,6 +9004,10 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                     # extra window pays off, so a second strike never
                     # escalates into a second grant. Flag off → the helper is
                     # a constant None → byte-identical to the pre-T12 arm.
+                    # [wave-66 F2c] The caller guard below keys on this — the
+                    # abort arms only run when the escalation did NOT salvage
+                    # (no grant, or a spent grant that did not pay off).
+                    _esc = None
                     _esc_window = _writer_escalation_window(
                         # [wave-58 guardian change 2] the ledger view carries
                         # THIS invocation's stamps — the strike that just
@@ -8975,88 +9057,97 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                         # else: the grant was spent and did not pay off —
                         # fall through to the UNCHANGED abort arms below.
 
-                    _wc_note = (
-                        "code_writer burned its writer window twice in a row "
-                        "(wall-clock timeouts or recursion deaths) "
-                        f"({_cw_err or 'no detail'}) while a draft already "
-                        "existed — the generation loop is not making progress."
-                    )
-                    _notify_phase(job_id, "code_writer", "failed")
-                    if state.get("skip_approvals", False):
-                        # [wave-30 W30-2] One bounded FINISH attempt on the
-                        # parseable draft before the honest fail — job 569's
-                        # second death landed 34s after its last accepted
-                        # edit, with the draft one validation run from done.
-                        if state.get("writer_finisher_attempted"):
-                            logger.error(
-                                "_invoke_code_writer: draft-finisher already "
-                                "attempted this job → cleanup (honest failure, "
-                                "job %s)", job_id,
-                            )
-                            return Command(
-                                goto="cleanup",
-                                update={
-                                    **update,
-                                    "messages": [],
-                                    "error_message": _wc_note,
-                                },
-                            )
-                        update["writer_finisher_attempted"] = True
-                        _fin = _run_draft_finisher(state, config, slug, job_id)
-                        if _fin is not None:
-                            # Salvage: treat as a healthy writer cycle — the
-                            # normal usable-draft path below re-tests the
-                            # draft with a clean death counter.
-                            result = _fin
-                            _cw_dead = False
-                            _cw_err = ""
-                            update["writer_wall_clock_timeouts"] = 0
-                            # [wave-58 guardian change 2] the strike total is
-                            # summed — the salvage clears BOTH ledgers or a
-                            # stale recursion strike aborts the next death.
-                            update["writer_recursion_deaths"] = 0
-                            logger.warning(
-                                "_invoke_code_writer: DRAFT-FINISHER salvaged "
-                                "the mid-fix draft (job %s)", job_id,
-                            )
-                            # fall through to the usable-draft path — no return
+                    if _esc is None:
+                        # [wave-66 F2c] THE 1419 FIX (caller-side guard):
+                        # these abort arms run ONLY when the escalation did
+                        # not salvage. Prod 1419: the escalation window
+                        # SUCCEEDED (parseable draft on disk, ledgers reset
+                        # above) and the arms STILL ran — the phase was
+                        # notified "failed", skip_approvals burned a second
+                        # finisher window on a 447s clamp, and the job died
+                        # in cleanup with a converging draft untested.
+                        _wc_note = (
+                            "code_writer burned its writer window twice in a row "
+                            "(wall-clock timeouts or recursion deaths) "
+                            f"({_cw_err or 'no detail'}) while a draft already "
+                            "existed — the generation loop is not making progress."
+                        )
+                        _notify_phase(job_id, "code_writer", "failed")
+                        if state.get("skip_approvals", False):
+                            # [wave-30 W30-2] One bounded FINISH attempt on the
+                            # parseable draft before the honest fail — job 569's
+                            # second death landed 34s after its last accepted
+                            # edit, with the draft one validation run from done.
+                            if state.get("writer_finisher_attempted"):
+                                logger.error(
+                                    "_invoke_code_writer: draft-finisher already "
+                                    "attempted this job → cleanup (honest failure, "
+                                    "job %s)", job_id,
+                                )
+                                return Command(
+                                    goto="cleanup",
+                                    update={
+                                        **update,
+                                        "messages": [],
+                                        "error_message": _wc_note,
+                                    },
+                                )
+                            update["writer_finisher_attempted"] = True
+                            _fin = _run_draft_finisher(state, config, slug, job_id)
+                            if _fin is not None:
+                                # Salvage: treat as a healthy writer cycle — the
+                                # normal usable-draft path below re-tests the
+                                # draft with a clean death counter.
+                                result = _fin
+                                _cw_dead = False
+                                _cw_err = ""
+                                update["writer_wall_clock_timeouts"] = 0
+                                # [wave-58 guardian change 2] the strike total is
+                                # summed — the salvage clears BOTH ledgers or a
+                                # stale recursion strike aborts the next death.
+                                update["writer_recursion_deaths"] = 0
+                                logger.warning(
+                                    "_invoke_code_writer: DRAFT-FINISHER salvaged "
+                                    "the mid-fix draft (job %s)", job_id,
+                                )
+                                # fall through to the usable-draft path — no return
+                            else:
+                                logger.error(
+                                    "_invoke_code_writer: draft-finisher refused "
+                                    "or died → cleanup (honest failure, job %s)",
+                                    job_id,
+                                )
+                                return Command(
+                                    goto="cleanup",
+                                    update={
+                                        **update,
+                                        "messages": [],
+                                        "error_message": _wc_note,
+                                    },
+                                )
                         else:
                             logger.error(
-                                "_invoke_code_writer: draft-finisher refused "
-                                "or died → cleanup (honest failure, job %s)",
-                                job_id,
+                                "_invoke_code_writer: repeated writer wall-clock "
+                                "deaths → human_approval (job %s)", job_id,
                             )
                             return Command(
-                                goto="cleanup",
+                                goto="human_approval",
                                 update={
                                     **update,
                                     "messages": [],
-                                    "error_message": _wc_note,
+                                    "interrupt_reason": "code_writer_wall_clock",
+                                    "interrupt_message": _wc_note + (
+                                        " The existing draft can still be tested or the "
+                                        "strategy adjusted — retry or cancel."
+                                    ),
+                                    "interrupt_options": ["Retry code generation", "Cancel"],
+                                    "interrupt_decisions": [
+                                        {"type": "approve", "label": "Retry code generation",
+                                         "allow_feedback": True},
+                                        {"type": "reject", "label": "Cancel", "allow_feedback": False},
+                                    ],
                                 },
                             )
-                    else:
-                        logger.error(
-                            "_invoke_code_writer: repeated writer wall-clock "
-                            "deaths → human_approval (job %s)", job_id,
-                        )
-                        return Command(
-                            goto="human_approval",
-                            update={
-                                **update,
-                                "messages": [],
-                                "interrupt_reason": "code_writer_wall_clock",
-                                "interrupt_message": _wc_note + (
-                                    " The existing draft can still be tested or the "
-                                    "strategy adjusted — retry or cancel."
-                                ),
-                                "interrupt_options": ["Retry code generation", "Cancel"],
-                                "interrupt_decisions": [
-                                    {"type": "approve", "label": "Retry code generation",
-                                     "allow_feedback": True},
-                                    {"type": "reject", "label": "Cancel", "allow_feedback": False},
-                                ],
-                            },
-                        )
 
         if not _cw_dead:
             # Healthy run — reset the consecutive-death counter. [wave-58

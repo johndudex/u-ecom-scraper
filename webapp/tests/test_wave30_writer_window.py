@@ -351,6 +351,24 @@ class TestBudgetRefusal:
         assert result.get("_error_class") == "BudgetRefused"
         assert "budget" in str(result.get("_error") or "")
 
+    def test_reserve_can_force_a_refusal(self):
+        """[wave-66 F2a] A passing reserve_s subtracts from the remaining
+        budget: a window that cannot leave the tester's 900s floor behind is
+        refused UP FRONT as a NAMED BudgetRefused — never a WallClockTimeout
+        and never a silent 447s clamp (prod 1419's finisher shape)."""
+        result = g._invoke_agent_with_timeout(
+            _SlowAgent(0.1),
+            [],
+            {"configurable": {"task_deadline": time.time() + 1000}},
+            "code_writer",
+            0,
+            timeout=1800,
+            reserve_s=g.TESTER_WINDOW_FLOOR_S,
+        )
+        assert result.get("messages") == []
+        assert result.get("_error_class") == "BudgetRefused"
+        assert "budget" in str(result.get("_error") or "")
+
     def test_fast_fail_detector_ignores_budgetrefused(self):
         """The A5/WallClock fast-fail vocabulary must NOT claim a refusal —
         refusal means 'never ran', wall-clock means 'ran out mid-work'."""

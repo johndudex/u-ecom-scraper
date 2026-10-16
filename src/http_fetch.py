@@ -45,9 +45,12 @@ Akamai-class bot managers score the TLS handshake itself — every
 matter which proxy IP carries it, which is why all three IP tiers saw
 200-but-zero on birkenstock while a real browser rendered fine. The last
 tier re-issues the request through ``curl_cffi`` with an impersonated browser
-TLS fingerprint (still riding the residential IP). Import-guarded: without
-the dependency the ladder is exactly the legacy three tiers. Kill switch:
-``proxy.json`` → ``{"strategy": {"curl_cffi_tier": false}}``.
+TLS fingerprint, riding the STAGED proxy exit
+(``SCRAPER_FINGERPRINT_TIER_EXIT`` → ``SCRAPER_PROXY_TIER`` → residential;
+wave-66, prod 1419 — the probe's winning transport names the exit that
+measured 200-with-content, and it is not always residential). Import-guarded:
+without the dependency the ladder is exactly the legacy three tiers. Kill
+switch: ``proxy.json`` → ``{"strategy": {"curl_cffi_tier": false}}``.
 """
 from __future__ import annotations
 
@@ -94,6 +97,35 @@ def resolve_tiers(
     if fingerprint_tier:
         ladder = ladder + ["fingerprint"]
     return ladder[max(0, int(min_tier)):]
+
+
+# The proxy exits the fingerprint rung may ride. Anything else is whitelisted
+# down to residential — NEVER passed raw to ProxyConfig, whose tier read
+# silently falls back to datacenter credentials for unknown names
+# (src/proxy.py get_proxy_dict).
+_FINGERPRINT_EXIT_TIERS = ("datacenter", "residential")
+
+
+def _fingerprint_exit_tier() -> str:
+    """The proxy exit the fingerprint tier rides [wave-66, prod 1419].
+
+    The probe measures WHICH transport opens a URL class — including the
+    proxy exit that transport needed (``fingerprint_chrome_datacenter``).
+    The rung used to hard-wire residential, so replacements.com's /b/
+    listing 403'd through every discovery attempt while its /p/ PDPs passed
+    at residential. Precedence: the staged exit (``SCRAPER_FINGERPRINT_
+    TIER_EXIT``, set per phase by the staging layer) → the PDP-tier fallback
+    (``SCRAPER_PROXY_TIER``) → residential. Read PER CALL: the staging env
+    is written before the subprocess starts, but the closure must not
+    freeze a factory-time value (test: env flipped between two calls on one
+    closure flips the exit).
+    """
+    raw = (
+        os.environ.get("SCRAPER_FINGERPRINT_TIER_EXIT")
+        or os.environ.get("SCRAPER_PROXY_TIER")
+        or "residential"
+    )
+    return raw if raw in _FINGERPRINT_EXIT_TIERS else "residential"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -267,8 +299,9 @@ def _ladder_clients(
 
     # Fingerprint tier (curl_cffi, browser TLS impersonation). Enabled when the
     # dependency imports AND the config kill-switch is not off. Rides the
-    # residential proxy when one is configured — the tier changes WHAT the
-    # client looks like, the proxy changes WHERE it comes from.
+    # staged proxy exit (SCRAPER_FINGERPRINT_TIER_EXIT, read per fetch —
+    # _fingerprint_exit_tier) — the tier changes WHAT the client looks like,
+    # the proxy changes WHERE it comes from.
     fingerprint_enabled = (
         _CURL_CFFI_AVAILABLE
         and bool(proxy_config.config.get("strategy", {}).get("curl_cffi_tier", True))
@@ -314,13 +347,16 @@ def create_fetch_page(delay_s: float = 2.0, headers: dict | None = None) -> Call
 
         for tier in tiers:
             if tier == "fingerprint":
-                # Browser-TLS re-issue over the residential exit. curl_cffi
+                # Browser-TLS re-issue over the STAGED exit (wave-66: the
+                # probe's measured transport names the exit that actually
+                # opened this URL class — not always residential). curl_cffi
                 # raises its own error family — catch broad, this tier is
                 # best-effort by design.
                 get_exc: type = Exception
-                proxies = proxy_config.get_proxy_dict("residential")
-                max_retries = proxy_config.get_max_retries("residential")
-                cooldown = proxy_config.get_cooldown("residential")
+                _exit = _fingerprint_exit_tier()
+                proxies = proxy_config.get_proxy_dict(_exit)
+                max_retries = proxy_config.get_max_retries(_exit)
+                cooldown = proxy_config.get_cooldown(_exit)
                 client = curl_session
             else:
                 get_exc = requests.RequestException
@@ -342,7 +378,8 @@ def create_fetch_page(delay_s: float = 2.0, headers: dict | None = None) -> Call
                     if tier == "fingerprint":
                         logger.info(
                             "Fetching %s via curl_cffi fingerprint tier "
-                            "(impersonate=%s)", url[:80], CURL_IMPERSONATE,
+                            "(impersonate=%s, exit=%s)", url[:80],
+                            CURL_IMPERSONATE, _exit,
                         )
                     response = client.get(
                         url,
@@ -427,10 +464,12 @@ def create_fetch_text(delay_s: float = 2.0, headers: dict | None = None) -> Call
 
         for tier in tiers:
             if tier == "fingerprint":
+                # Same staged-exit contract as fetch_page above [wave-66].
                 get_exc: type = Exception
-                proxies = proxy_config.get_proxy_dict("residential")
-                max_retries = proxy_config.get_max_retries("residential")
-                cooldown = proxy_config.get_cooldown("residential")
+                _exit = _fingerprint_exit_tier()
+                proxies = proxy_config.get_proxy_dict(_exit)
+                max_retries = proxy_config.get_max_retries(_exit)
+                cooldown = proxy_config.get_cooldown(_exit)
                 client = curl_session
             else:
                 get_exc = requests.RequestException
@@ -452,7 +491,8 @@ def create_fetch_text(delay_s: float = 2.0, headers: dict | None = None) -> Call
                     if tier == "fingerprint":
                         logger.info(
                             "Fetching %s via curl_cffi fingerprint tier "
-                            "(impersonate=%s)", url[:80], CURL_IMPERSONATE,
+                            "(impersonate=%s, exit=%s)", url[:80],
+                            CURL_IMPERSONATE, _exit,
                         )
                     response = client.get(
                         url,

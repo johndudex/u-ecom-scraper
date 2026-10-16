@@ -343,5 +343,34 @@ class TestWiringPins:
         assert "reset_syntax_reject_streak()" in sub_src[i_factory:i_next]
 
 
+class TestSalvageConsumesDraftOfRecord:
+    """[wave-66 F2c-5 / MUST-NOT 10 sibling] The wave-66 salvage faces (the
+    draft-finisher and the writer-progress-escalation helpers) must consume —
+    and FM-snapshot — the draft of record ONLY. A sidecar lift payload is by
+    definition what the gate REJECTED; salvaging from it would resurrect junk
+    over a good draft."""
+
+    def test_salvage_helpers_never_touch_the_sidecar(self):
+        with open(
+            os.path.join(ROOT, "webapp", "agents", "graph.py"),
+            encoding="utf-8",
+        ) as fh:
+            src = fh.read()
+        for helper in (
+            "def _run_draft_finisher(",
+            "def _run_writer_progress_escalation(",
+        ):
+            i = src.index(helper)
+            j = src.index("\ndef ", i + 10)
+            body = src[i:j]
+            assert SIDECAR_NAME not in body, (
+                f"{helper}() references the sidecar — salvage must consume "
+                "the draft of record (scraper_draft.py) only"
+            )
+            assert '"scraper_draft.py"' in body or "'scraper_draft.py'" in body, (
+                f"{helper}() no longer names the draft of record"
+            )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

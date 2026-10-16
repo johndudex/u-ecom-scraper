@@ -632,6 +632,29 @@ def get_shell_tools(
                     "SCRAPER_DISCOVERY_PROXY_TIER=%s",
                     _dtier, _dtier,
                 )
+            # [wave-66] Tester parity for the fingerprint tier's proxy exit:
+            # the test run stages the SAME exit execution will. The shared
+            # helper (run_execution._staged_fingerprint_exit_env) owns the
+            # per-phase recipe read + the omit-when-unset / kill-switch
+            # deferral MUSTs. Lazy import — run_execution imports this module's
+            # siblings, so a module-level import would close a cycle.
+            try:
+                from agents.nodes.run_execution import (
+                    _staged_fingerprint_exit_env,
+                )
+
+                _fp_exit_env = _staged_fingerprint_exit_env(_ts)
+                if _fp_exit_env:
+                    env_overrides = dict(env_overrides or {})
+                    env_overrides.update(_fp_exit_env)
+                    logger.info(
+                        "run_scraper: recipe fingerprint exit %s → "
+                        "SCRAPER_FINGERPRINT_TIER_EXIT=%s",
+                        _fp_exit_env["SCRAPER_FINGERPRINT_TIER_EXIT"],
+                        _fp_exit_env["SCRAPER_FINGERPRINT_TIER_EXIT"],
+                    )
+            except Exception:
+                pass
             # [wave-15 3.5] Tester parity: the test run stages the SAME proxy
             # tier execution will, so a draft whose items only arrive on a
             # proxied tier is tested under that identity — not passed on a

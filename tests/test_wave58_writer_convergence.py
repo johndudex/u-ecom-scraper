@@ -159,7 +159,7 @@ class TestRecursionDeathCountsAsAWindowDeath:
             "noop_fix_cycles": 0,
             "writer_escalation_used": False,
         }
-        far = _far_deadline(600)
+        far = _far_deadline(20_000)  # [wave-66 ADAPT] depth for the F2a reserve
         monkeypatch.setenv("WRITER_PROGRESS_ESCALATION", "1")
         # wall-clock strikes ≥ 2 qualify ...
         assert graph._writer_escalation_window(

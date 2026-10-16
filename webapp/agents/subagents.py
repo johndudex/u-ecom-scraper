@@ -4681,16 +4681,40 @@ def build_code_writer_message(state: dict) -> list:
                     f"- PDP transport (measured): `{_fp_method}` — "
                     f"TLS-impersonated HTTP via curl_cffi{_fp_note}, NOT a browser"
                 )
-                _recipe_lines.append(
-                    "- Plain-HTTP rungs are BLOCKED on this site (the probe "
-                    "only got real content after escalating to the "
-                    "fingerprint tier). Build every page fetch on "
-                    "`src/http_fetch.py` (`create_fetch_page` / "
-                    "`create_fetch_json`) — the ladder's final tier IS the "
-                    "curl_cffi browser-TLS re-issue. Do NOT ship bare "
-                    "`requests`/httpx page fetches and do NOT use Playwright: "
-                    "a plain browser never measured 200-with-content here."
-                )
+                # [wave-66 C2-A1] The unconditional ladder command is
+                # conditional on the draft actually using the shared ladder:
+                # shopify-platform drafts' phase-1 fetch_with_retry has no
+                # fingerprint rung (items inherit via create_fetch_json), so
+                # steering that writer at the ladder wholesale fights the
+                # template. Platform read is defensive — a missing analysis
+                # must not kill the brief.
+                try:
+                    _fp_is_shopify = "shopify" in _site_platform(site_analysis).lower()
+                except Exception:
+                    _fp_is_shopify = False
+                if _fp_is_shopify:
+                    _recipe_lines.append(
+                        "- Plain-HTTP rungs are BLOCKED on this site (the "
+                        "probe only got real content after escalating to the "
+                        "fingerprint tier). If a page fetch needs the "
+                        "browser-TLS rung, use `src/http_fetch.py` "
+                        "(`create_fetch_page` / `create_fetch_json`) — do "
+                        "NOT use Playwright: a plain browser never measured "
+                        "200-with-content here."
+                    )
+                else:
+                    _recipe_lines.append(
+                        "- Plain-HTTP rungs are BLOCKED on this site (the "
+                        "probe only got real content after escalating to the "
+                        "fingerprint tier). Build every page fetch on "
+                        "`src/http_fetch.py` (`create_fetch_page` / "
+                        "`create_fetch_json`) — the ladder's final tier IS the "
+                        "curl_cffi browser-TLS re-issue, riding the probe-"
+                        "measured proxy exit staged as "
+                        "`SCRAPER_FINGERPRINT_TIER_EXIT`. Do NOT ship bare "
+                        "`requests`/httpx page fetches and do NOT use Playwright: "
+                        "a plain browser never measured 200-with-content here."
+                    )
         recipe_section = ""
         if _recipe_lines:
             recipe_section = (

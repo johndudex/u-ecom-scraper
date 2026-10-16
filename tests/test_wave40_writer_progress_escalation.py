@@ -24,6 +24,8 @@ import os
 import sys
 from datetime import timedelta
 
+import pytest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "webapp"))
@@ -60,8 +62,10 @@ def test_flag_off_is_byte_identical(monkeypatch):
 
 
 def test_flag_on_grants_one_doubled_window(monkeypatch):
+    """[wave-66 ADAPT] 20,000s out: the grant now reserves the tester's 900s
+    floor (F2a), so the truthy arm needs a deadline with real depth."""
     monkeypatch.setenv("WRITER_PROGRESS_ESCALATION", "1")
-    win = graph._writer_escalation_window(_progress_state(), _deadline(600))
+    win = graph._writer_escalation_window(_progress_state(), _deadline(20_000))
     assert win and win > 0
 
 
@@ -70,7 +74,7 @@ def test_gate_signal_is_last_tested_draft_fp(monkeypatch):
     # the 765 shape: execution never ran -> no sha, but the tester stamped
     # the fingerprint on the converging cycle-3
     assert graph._writer_escalation_window(
-        _progress_state(tested_draft_sha256=""), _deadline(600)) is not None
+        _progress_state(tested_draft_sha256=""), _deadline(20_000)) is not None
     assert graph._writer_escalation_window(
         _progress_state(last_tested_draft_fp=""), _deadline(600)) is None
 
@@ -84,14 +88,28 @@ def test_no_progress_signals_no_grant(monkeypatch):
 
 
 def test_grant_clamped_by_remaining_job_budget(monkeypatch):
-    """[ADAPT] 900s out so the finalize margin leaves a real remainder: the
-    grant must come back clamped to ``deadline - now - margin`` — strictly
-    below both the raw remaining budget and the unclamped doubled window."""
+    """[wave-66 ADAPT] 2,000s out with the tester floor reserved (F2a): the
+    grant must come back as EXACTLY ``deadline - now - margin - floor`` =
+    2,000 − 360 − 900 = 740 — the reserve is part of the clamp math, not just
+    the join."""
     monkeypatch.setenv("WRITER_PROGRESS_ESCALATION", "1")
-    win = graph._writer_escalation_window(_progress_state(), _deadline(900))
-    assert 0 < win <= 900  # never past the job's remaining budget ...
-    assert win <= 900 - graph.JOB_BUDGET_FINALIZE_MARGIN  # ... margin honored
-    assert win < 2 * graph._writer_invoke_timeout()  # ... actually clamped
+    win = graph._writer_escalation_window(_progress_state(), _deadline(2_000))
+    # exact math is 2000−360−900 = 740; the helper reads the WALL clock after
+    # the test stamps the deadline, so int() may truncate one microsecond —
+    # ±1s band, still a true clamp pin (a double-reserve would be −900).
+    assert win == pytest.approx(
+        2_000 - graph.JOB_BUDGET_FINALIZE_MARGIN - graph.TESTER_WINDOW_FLOOR_S,
+        abs=1,
+    )
+
+
+def test_grant_refused_when_tester_floor_cannot_be_reserved(monkeypatch):
+    """[wave-66 F2a] 900s out: after the finalize margin there is nothing to
+    reserve the tester floor from — the grant must refuse (never a window
+    that guarantees the tester BudgetRefuses)."""
+    monkeypatch.setenv("WRITER_PROGRESS_ESCALATION", "1")
+    assert graph._writer_escalation_window(
+        _progress_state(), _deadline(graph.TESTER_WINDOW_FLOOR_S)) is None
 
 
 def test_grant_refused_when_only_the_finalize_margin_remains(monkeypatch):

@@ -744,3 +744,18 @@ an inventory state is data, not a defect - emit it, don't drop the row. WebSpher
 Aurora stores are the sharpest case: dead products ship HTTP 200 with full markup
 (810), so status proves nothing - and per-size stock truth lives in
 invAvailablityJSON_<catentry>, not the swatch labels (601,542).
+
+## Learned: data-href/expansion tiles - obfuscated links and pattern-index seeds
+**Source:** job 1419 (replacements.com), wave-36 (dyson.in)
+**Applicability:** listing discovery ONLY when a[href] yields zero matching anchors
+
+Trigger: apply ONLY when the anchor scan finds zero matching item links — never
+prefer data-* attributes over href when hrefs exist. Some catalogs obfuscate or
+defer their tile targets: product cards carry data-href / data-url /
+data-product-url / data-link attributes holding the real item URL (dyson.in 36:
+decrypted data-href tiles; replacements.com 1419: same class on /b/ catalog
+tiles). Second shape: the "listing" is a pattern/category index (/c/{id}-style
+URLs) whose tiles are expansion SEEDS, not items — expand each seed to its item
+URLs under a bounded deadline (1419 used a 150s expansion guard) and write the
+discovered URLs to the checkpoint BEFORE expansion, so a deadline death keeps
+the discovery work.

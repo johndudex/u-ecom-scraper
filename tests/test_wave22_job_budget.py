@@ -78,6 +78,41 @@ class TestEffectiveTimeoutMath:
         assert getattr(graph, "JOB_BUDGET_FLOOR", 0) > 0
 
 
+class TestEffectiveTimeoutReserve:
+    """[wave-66 F2a] A trailing ``reserve_s`` subtracts from the remaining
+    budget BEFORE the clamp — prod 1419's writer windows ate the code_tester's
+    900s floor because the reserve only existed on the join path, which a
+    refused clamp never reaches."""
+
+    def test_reserve_subtracts_from_the_remaining_budget(self):
+        # 2,000s out: 2,000 − 360 margin − 900 reserve = 740s effective
+        eff, reason = graph._effective_timeout(
+            900.0, NOW + 2_000.0, NOW, reserve_s=900.0
+        )
+        assert eff == pytest.approx(740.0)
+        assert reason and "job budget" in reason
+
+    def test_reserve_can_exhaust_the_budget(self):
+        eff, reason = graph._effective_timeout(
+            900.0, NOW + 1_000.0, NOW, reserve_s=700.0
+        )
+        assert eff == 0.0
+        assert reason and "exhausted" in reason
+
+    def test_no_deadline_passthrough_ignores_the_reserve(self):
+        assert graph._effective_timeout(
+            900.0, None, NOW, reserve_s=900.0
+        ) == (900.0, None)
+
+    def test_signature_default_is_zero(self):
+        """Latch: the keyword defaults to 0.0 so every other phase's clamp is
+        byte-identical (site_analyzer/tester calls pass no reserve)."""
+        import inspect
+
+        sig = inspect.signature(graph._effective_timeout)
+        assert sig.parameters["reserve_s"].default == 0.0
+
+
 class TestTaskScopedStamping:
     def test_run_task_stamps_deadline_into_config(self):
         with open(os.path.join(ROOT, "webapp", "scraper", "tasks.py")) as fh:

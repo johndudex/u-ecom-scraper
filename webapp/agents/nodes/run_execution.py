@@ -418,6 +418,40 @@ def _discovery_proxy_tier(state: ScrapeState) -> str:
     return ""
 
 
+_NAVIGATION_INPUT_MODES = ("navigation", "list_page", "search_term")
+
+
+def _staged_fingerprint_exit_env(state: ScrapeState) -> dict[str, str]:
+    """The fingerprint tier's proxy exit, staged from the recipe [wave-66].
+
+    The probe's winning transport names the exit that measured 200-with-
+    content (``fingerprint_chrome_datacenter``); the ladder's fingerprint
+    rung reads ``SCRAPER_FINGERPRINT_TIER_EXIT`` (src/http_fetch).
+    PER PHASE: navigation-class jobs face the LISTING during discovery (the
+    S17 split-tier class — crocs: listing residential, PDP datacenter), so
+    the DISCOVERY tier travels; url_list jobs have no discovery phase and
+    stage the PDP tier. Two MUSTs (both test-pinned):
+    - omitted entirely when the recipe tier is unset — never an empty
+      string, never a guessed value (test_wave15's exact-dict assert);
+    - DEFERRED to a pre-set process env: the execution lane merges
+      env_overrides over the ambient container env (scraper_runner
+      ``env.update``), so a staged value would clobber an operator's
+      kill-switch override and break the rollback contract.
+    """
+    if os.environ.get("SCRAPER_FINGERPRINT_TIER_EXIT"):
+        return {}
+    sa = state.get("scraper_analysis") or {}
+    recipe = sa.get("access_recipe") if isinstance(sa, dict) else None
+    recipe = recipe if isinstance(recipe, dict) else {}
+    if str(state.get("input_mode") or "") in _NAVIGATION_INPUT_MODES:
+        tier = str(recipe.get("discovery_proxy_tier") or "")
+    else:
+        tier = str(recipe.get("proxy_tier") or "")
+    if tier not in _PROXY_TIERS:
+        return {}
+    return {"SCRAPER_FINGERPRINT_TIER_EXIT": tier}
+
+
 def _stealth_env(state: ScrapeState) -> dict[str, str]:
     env = {"STEALTH_BROWSER": "cloak"} if _needs_cloak(state) else {}
     tier = _scraper_proxy_tier(state)
@@ -428,6 +462,9 @@ def _stealth_env(state: ScrapeState) -> dict[str, str]:
         # Same-tier is the common case; staging the var then would only invite
         # drift between the two values. Stage it when the classes differ.
         env["SCRAPER_DISCOVERY_PROXY_TIER"] = dtier
+    # [wave-66] The fingerprint rung's proxy exit travels with the same
+    # per-phase recipe evidence (helper owns the omit/defer MUSTs).
+    env.update(_staged_fingerprint_exit_env(state))
     return env
 
 

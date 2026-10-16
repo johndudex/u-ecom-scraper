@@ -149,7 +149,7 @@ class TestFinisherInvocation:
         seen = {}
 
         def fake_invoke(agent, messages, cfg, phase, job_id, timeout=None,
-                        allow_activity_extension=True):
+                        allow_activity_extension=True, reserve_s=0.0):
             seen["timeout"] = timeout
             seen["ext"] = allow_activity_extension
             seen["phase"] = phase
@@ -162,12 +162,33 @@ class TestFinisherInvocation:
         assert seen["ext"] is False, "finisher must not extend on activity"
         assert seen["phase"] == "code_writer"
 
+    def test_finisher_reserves_the_tester_floor(self, env, monkeypatch):
+        """[wave-66 F2a] The finisher's fixed window passes
+        reserve_s=TESTER_WINDOW_FLOOR_S — prod 1419: the finisher's 1800s
+        request clamped to 447s because the reserve only lived on the join
+        path; the clamp must leave the tester's floor behind up front."""
+        seen = {}
+
+        def fake_invoke(agent, messages, cfg, phase, job_id, timeout=None,
+                        allow_activity_extension=True, reserve_s=None):
+            seen["reserve"] = reserve_s
+            seen["timeout"] = timeout
+            seen["ext"] = allow_activity_extension
+            return {"messages": [types.SimpleNamespace(content="ok")]}
+
+        monkeypatch.setattr(graph, "create_code_writer", lambda *a, **k: FakeAgent())
+        monkeypatch.setattr(graph, "_invoke_agent_with_timeout", fake_invoke)
+        graph._run_draft_finisher(_state(), {}, SLUG, 569)
+        assert seen["reserve"] == graph.TESTER_WINDOW_FLOOR_S
+        assert seen["timeout"] == 1800, "the fixed window is unchanged"
+        assert seen["ext"] is False, "still no activity extension"
+
     def test_finish_timeout_env_override(self, env, monkeypatch):
         monkeypatch.setenv("WRITER_FINISH_TIMEOUT", "900")
         seen = {}
 
         def fake_invoke(agent, messages, cfg, phase, job_id, timeout=None,
-                        allow_activity_extension=True):
+                        allow_activity_extension=True, reserve_s=0.0):
             seen["timeout"] = timeout
             return {"messages": ["ok"]}
 
