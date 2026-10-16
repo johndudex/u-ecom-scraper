@@ -44,7 +44,7 @@ exactly the failure this system has repeatedly shipped as COMPLETED.
 """
 
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 # [wave-55 C3] Segment tokens that mark a PRODUCT-DETAIL path on the
 # mainstream platforms: ``/products/<slug>``, ``/product/<slug>``, ``/prod/``,
@@ -77,6 +77,17 @@ _NAV_TERMINAL_TOKENS = frozenset({
 # (``/p/12345``, ``/alyshia-black-2``, ``/item/foo-112697.aspx``).
 _DIGIT_RE = re.compile(r"\d")
 _SUFFIX_RE = re.compile(r"\.[a-z0-9]{2,5}$")
+
+# [wave-66] sku-class query params — item identity on flat-PDP sites (job
+# 673: royaldesign PDPs are ``/us/{slug}?p=376355``). ``p``/``id`` are
+# pagination-ambiguous (Magento listings paginate with ``?p=N``), so they
+# need a sku-magnitude value; the dedicated sku params never paginate.
+_SKU_QUERY_PARAMS = frozenset({
+    "pid", "sku", "variant", "variantid", "productid", "product_id",
+    "product", "item", "item_id", "model",
+})
+_SKU_QUERY_PARAMS_MAGNITUDE = frozenset({"p", "id"})
+_SKU_QUERY_MAGNITUDE_FLOOR = 100
 
 
 def row_url_is_item_shaped(url: str) -> bool:
@@ -166,16 +177,39 @@ def _exempt_leaf_item(url: str, segs: list[str]) -> bool:
         _stem = _SUFFIX_RE.sub("", segs[-2].lower())
     if _stem in _NAV_TERMINAL_TOKENS:
         return False
+    # [wave-66] sku-query arm: a digit-bearing sku param is item identity
+    # on flat-PDP sites even when the path slug is bare. The nav-token and
+    # terminal-stem vetoes above outrank it (``/us/sale?p=987654`` stays
+    # suspicious); the gate's 0.8 share threshold contains any per-URL
+    # mis-exemption.
+    for _k, _v in parse_qsl(urlsplit(url).query):
+        _key = _k.lower()
+        if _key in _SKU_QUERY_PARAMS and any(c.isdigit() for c in _v):
+            return True
+        if (_key in _SKU_QUERY_PARAMS_MAGNITUDE and _v.isdigit()
+                and int(_v) >= _SKU_QUERY_MAGNITUDE_FLOOR):
+            return True
     if _SUFFIX_RE.search(last):
         return True
-    if _DIGIT_RE.search(last) and len(segs) >= 3:
+    if _DIGIT_RE.search(last):
         # Digit arm (restored — /catalog/item/12345 and /alyshia-black-2
         # class PDPs carry no suffix; 16% of the promoted corpus exempted
         # through it) with one carve-out: a PAGINATION stem before the
         # digits is a listing counter, not an item identifier
         # (``/fiction/page-2`` stays depth-judged).
         _alpha = re.split(r"\d", last, maxsplit=1)[0].strip("-")
-        if _alpha not in ("page", "pages", "p"):
+        if _alpha in ("page", "pages", "p"):
+            return False
+        # [wave-66] flat namespaces (job 673): royaldesign PDPs are
+        # ``/us/{slug}`` — 2 segments, listing 4 — so the old
+        # ``len(segs) >= 3`` calibration read the whole catalog as a nav
+        # tree. Depth-2 finals exempt when they carry id signal: a pure
+        # numeric id (``/p/12345``) or a hyphenated multi-token slug
+        # (``margrethe-bowls-4-pieces``). Bare alnum counters (``/sec3``)
+        # and single tokens (``/baby``) stay depth-judged.
+        if len(segs) >= 3 or len(segs) == 2 and (
+                last.isdigit()
+                or ("-" in last and len(last.split("-")) >= 2)):
             return True
     return False
 
