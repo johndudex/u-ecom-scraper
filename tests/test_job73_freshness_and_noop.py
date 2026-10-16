@@ -64,6 +64,9 @@ def _load_scan():
         # fallback applies the item-shape floor, so the helper must be in
         # scope or the fallback's broad except reads as False.
         + _grab(src, "_row_url_has_path")
+        # [wave-66] example-row exclusion helper — same swallow rule as the
+        # wave-55 C3 comment above.
+        + _grab(src, "_drop_example_rows")
         + _grab(src, "_scraper_has_real_items")
     )
     from src.content_types import has_substantive_field, output_filter_fields

@@ -718,6 +718,28 @@ def _seed_rows_among(state: ScrapeState, rows) -> tuple:
     return (n_seed, len(urls))
 
 
+def _drop_example_rows(state: ScrapeState, rows: list) -> list:
+    """[wave-66] list_page: rows whose URL is the submitted example page are
+    extraction fixtures, not yield (job 672 — see the caller). Central so
+    the ground-truth predicate and its OUTPUT-AS-TRUTH fallback judge the
+    same way; url_list/navigation keep today's semantics."""
+    st = state or {}
+    if str(st.get("input_mode") or "").strip().lower() != "list_page":
+        return rows
+    try:
+        from .run_execution import _submitted_url_key as _suk
+
+        _example_key = _suk(str(st.get("url") or ""))
+    except Exception:
+        return rows
+    if not _example_key:
+        return rows
+    return [
+        p for p in (rows or [])
+        if _suk(str(p.get("url") or p.get("src_url") or "")) != _example_key
+    ]
+
+
 def _scraper_has_real_items(state: ScrapeState, min_count: int = 3) -> bool:
     """GROUND-TRUTH check: did the scraper extract enough real items to PASS?
 
@@ -895,6 +917,15 @@ def _scraper_has_real_items(state: ScrapeState, min_count: int = 3) -> bool:
             return False
     except Exception:
         pass
+    # [wave-66] The submitted EXAMPLE page is job metadata, not yield. A
+    # list_page run whose only real row is the example PDP itself has
+    # discovered nothing (job 672: discovery probe ended ZERO-YIELD
+    # all_tiers_blocked, the draft re-extracted the submitted example PDP,
+    # and the ≥1-item override promoted a SUCCESS with pc=0 — hollow pass).
+    # In list_page mode the example URL is an extraction fixture; the scope
+    # is the listing the user pointed at. Central helper so the
+    # OUTPUT-AS-TRUTH fallback below judges the same way.
+    live = _drop_example_rows(state, live)
     if fields:
         # F15: when the content type defines filter fields, a "real" item must
         # carry at least one of THEM — not just any substantive field. The old
@@ -951,7 +982,10 @@ def _scraper_has_real_items(state: ScrapeState, min_count: int = 3) -> bool:
                     for _ck in ("products", "jobs", "articles", "results", "items", "threads", "pages"):
                         _items = _out.get(_ck)
                         if isinstance(_items, list) and _items:
-                            _live = [p for p in _items if not _is_dead_product(p)]
+                            _live = _drop_example_rows(
+                                state,
+                                [p for p in _items if not _is_dead_product(p)],
+                            )
                             # F15: same core-field requirement as the primary
                             # predicate — a file full of brand-only rows must
                             # not rescue a failing test (job 337 pattern).

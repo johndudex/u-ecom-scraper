@@ -10,10 +10,10 @@ src.content_types, both importable from the repo root).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
-import json
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -41,10 +41,14 @@ def _load_fn():
         + grab("_is_dead_product")
         + grab("_is_discovery_output")
         + grab("_row_url_has_path")
+        # [wave-66] the predicate delegates the example-row exclusion here —
+        # a missing helper is swallowed by the broad except → silent False.
+        + grab("_drop_example_rows")
         + grab("_scraper_has_real_items")
     )
 
     import logging
+
     from src.content_types import (
         _field_has_value,
         has_substantive_field,

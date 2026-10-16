@@ -33,6 +33,9 @@ def _load_real_items_fn():
         + grab("_is_dead_product")
         + grab("_is_discovery_output")
         + grab("_row_url_has_path")
+        # [wave-66] example-row exclusion helper — must be in scope or the
+        # broad except swallows the NameError and reads as False.
+        + grab("_drop_example_rows")
         + grab("_scraper_has_real_items")
     )
     from src.content_types import (

@@ -51,11 +51,15 @@ def _load():
         # item-shape floor as the primary predicate — a missing helper here
         # is swallowed by the fallback's broad except and reads as False.
         + grab("_row_url_has_path")
+        # [wave-66] example-row exclusion helper — a missing helper is
+        # swallowed by the fallback's broad except and reads as False.
+        + grab("_drop_example_rows")
         + grab("_scraper_has_real_items")
     )
 
     import logging
-    from src.content_types import output_filter_fields, has_substantive_field
+
+    from src.content_types import has_substantive_field, output_filter_fields
 
     ns = {
         "logging": logging,
