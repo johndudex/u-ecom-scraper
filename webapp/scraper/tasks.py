@@ -1474,6 +1474,54 @@ def _exec_heartbeat_loop(job_id, owner: str, lock, stop: threading.Event,
         return
 
 
+# [wave-67 T1] Worker-child liveness telemetry. The exec-lock renew loop above
+# stays at its L1-reviewed 90s cadence; this is a SEPARATE 60s heartbeat whose
+# consumer is the queue watchdog (Q1, Stage 3): it reads lease/heartbeat STATE
+# (the Redis key below), never SessionLog stamps. TTL 180s = 3 missed beats.
+WORKER_ALIVE_INTERVAL_S = 60
+WORKER_ALIVE_TTL_S = 180
+
+
+def _write_worker_alive(job_id: int) -> None:
+    """Best-effort Redis liveness write — a dead broker must never kill the
+    beat (the exec-lock renew loop owns lease semantics; this is telemetry)."""
+    try:
+        store = _RedisSetnxStore.from_broker_url()
+        store._client_ref.set(
+            f"scraper:worker-alive:{job_id}",
+            f"{timezone.now().isoformat()}|pid={os.getpid()}",
+            ex=WORKER_ALIVE_TTL_S,
+        )
+    except Exception as exc:
+        logger.debug(
+            "Job %d: worker-alive key write failed (telemetry only): %s",
+            job_id, exc,
+        )
+
+
+def _worker_alive_loop(job_id: int, stop: threading.Event) -> None:
+    """Emit a ``[WORKER-ALIVE]`` beat every 60s while the job runs: first
+    beat synchronous at t=0 (stamps the receipt moment, mirroring
+    _start_heartbeat's convention), then one line per interval until stopped."""
+    while True:
+        logger.info("Job %d: [WORKER-ALIVE] child alive (pid %d)", job_id, os.getpid())
+        _write_worker_alive(job_id)
+        if stop.wait(WORKER_ALIVE_INTERVAL_S):
+            return
+
+
+def _log_silent_gap(job: ScrapeJob) -> None:
+    """[wave-67 T1] Log the claim→graph silent-gap boundary. Fired right
+    AFTER the graph's started_at stamp — before it the gap is still open."""
+    if not getattr(job, "claimed_at", None):
+        return
+    gap_s = (timezone.now() - job.claimed_at).total_seconds()
+    logger.info(
+        "Job %d: [GRAPH-START] claim→graph silent gap %.1fs",
+        job.id, gap_s,
+    )
+
+
 @shared_task(
     bind=True,
     max_retries=1,
@@ -1520,7 +1568,13 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
         return
     _task_id = getattr(self.request, "id", "") or ""
     _claim_pred = Q(status=ScrapeJob.STATUS_PENDING)
-    _claim_values = {"status": ScrapeJob.STATUS_RUNNING}
+    # [wave-67 T1] claimed_at rides the ATOMIC claim UPDATE — this is the
+    # true task receipt; started_at lags it by the claim→graph gap (8-51min
+    # observed), which the queue watchdogs need to see as data.
+    _claim_values = {
+        "status": ScrapeJob.STATUS_RUNNING,
+        "claimed_at": timezone.now(),
+    }
     if _task_id:  # eager / always_eager test runs have no real task id
         _claim_pred |= Q(status=ScrapeJob.STATUS_RUNNING, celery_task_id=_task_id)
         _claim_values["celery_task_id"] = _task_id
@@ -1598,6 +1652,15 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
         name=f"job-exec-lock-{job_id}", daemon=True,
     )
     _hb_thread.start()
+    # [wave-67 T1] 60s worker-child liveness beats (separate from the 90s
+    # exec-lock renew — L1-reviewed cadence stays untouched).
+    _wa_stop = threading.Event()
+    _wa_thread = threading.Thread(
+        target=_worker_alive_loop,
+        args=(job_id, _wa_stop),
+        name=f"job-worker-alive-{job_id}", daemon=True,
+    )
+    _wa_thread.start()
     try:
         # [wave-40 T11] Registered for the whole generation — `_run_graph_job`
         # ends in _finalize_job, i.e. the workspace disposal runs INSIDE this
@@ -1621,6 +1684,8 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
         # the row always finalizes.
         _finalize_job_failed(job_id, str(exc))
     finally:
+        _wa_stop.set()
+        _wa_thread.join(timeout=5)
         _hb_stop.set()
         _hb_thread.join(timeout=5)
         lease_watch.disarm_execution_lease(_lease_ev)
@@ -1713,6 +1778,13 @@ def _run_graph_job(job: ScrapeJob, rescrape: bool = False, force_full: bool = Fa
     job.graph_thread_id = thread_id
     _publish_job_status(job.id, ScrapeJob.STATUS_RUNNING)
     _emit_running_transition(job)
+    # [wave-67 T1] the claim→graph silent-gap boundary — logged now that the
+    # gap has closed (the claimed_at write happened behind this instance).
+    try:
+        job.refresh_from_db(fields=["claimed_at"])
+        _log_silent_gap(job)
+    except Exception:
+        pass  # telemetry only — never blocks the graph
 
     config = service.get_config(job.id)
     # [wave-22 A3] task-scoped job budget: every phase wall clock clamps to
@@ -1822,10 +1894,20 @@ def resume_scrape_task(self, job_id: int, human_response: Any) -> None:
         name=f"job-exec-lock-resume-{job_id}", daemon=True,
     )
     _hb_thread.start()
+    # [wave-67 T1] same 60s liveness beats for the resume generation.
+    _wa_stop = threading.Event()
+    _wa_thread = threading.Thread(
+        target=_worker_alive_loop,
+        args=(job_id, _wa_stop),
+        name=f"job-worker-alive-resume-{job_id}", daemon=True,
+    )
+    _wa_thread.start()
     job = ScrapeJob.objects.get(pk=job_id)
     try:
         _resume_scrape_locked(job_id, job, human_response)
     finally:
+        _wa_stop.set()
+        _wa_thread.join(timeout=5)
         _hb_stop.set()
         _hb_thread.join(timeout=5)
         lease_watch.disarm_execution_lease(_lease_ev)
@@ -1878,7 +1960,10 @@ def _resume_scrape_locked(job_id: int, job: ScrapeJob, human_response: Any) -> N
             resumed = (
                 ScrapeJob.objects.filter(pk=job.pk)
                 .exclude(status__in=_TERMINAL_JOB_STATUSES)
-                .update(status=ScrapeJob.STATUS_RUNNING)
+                .update(
+                    status=ScrapeJob.STATUS_RUNNING,
+                    claimed_at=timezone.now(),
+                )
             )
             if not resumed:
                 job.refresh_from_db(fields=["status"])

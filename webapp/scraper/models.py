@@ -254,6 +254,10 @@ class ScrapeJob(models.Model):
         default="intake",
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    # [wave-67 T1] When the CURRENT celery task claimed the row (receipt) —
+    # started_at lags this by the claim→graph gap (8-51min observed), which
+    # is exactly the silent window the queue watchdogs need to see.
+    claimed_at = models.DateTimeField(null=True, blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
 
