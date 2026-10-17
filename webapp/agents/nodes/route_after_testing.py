@@ -3141,6 +3141,31 @@ def route_after_testing(state: ScrapeState) -> str:
         )
         _action = "scraper"
 
+    if (
+        _action == "strategy"
+        and assessment == "PASS"
+        and not _cov_reason
+        and state.get("clean_pass_seen")
+    ):
+        # [wave-67 L2] clean-PASS-only escalation gate: once a PASS-terminal
+        # route latched this job (field_confirmation with fix budget remaining
+        # = the clean-PASS arm or the ground-truth override shipped), a later
+        # strategy-class verdict on a PASS-verdict report downgrades to a
+        # targeted code-fix instead of abandoning the strategy that
+        # demonstrably produced a passing scraper. 1307 lyko: two post-PASS
+        # strategy-switch cascades + 3 writer windows + 3 tester cycles
+        # re-derived the IDENTICAL http_navigation artifact — 35.2min of
+        # churn. Scope (pass-rate critic): this arm ONLY, BELOW the
+        # defective-PASS fall-throughs — the field-PASS coverage downgrade
+        # (_cov_reason) keeps today's routing (locumtenens), phase1-untested
+        # and the CLI-contract remand route before this arm is reached, and
+        # mutated-verdict-retest returns long before it. FAIL verdicts never
+        # gate (the ladder stays full for honest failures).
+        _action = "scraper"
+        _reason = (
+            "clean-pass gate: a PASS already shipped this job — the proven "
+            f"strategy stays ({_reason})"
+        )
     if _action == "strategy":
         logger.info(
             "route_after_testing: STRATEGY switch — '%s' failed (%s) → scraper_analyzer "

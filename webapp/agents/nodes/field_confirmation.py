@@ -14,12 +14,31 @@ import subprocess
 
 from langgraph.types import Command, interrupt
 
+from ..constants import MAX_TEST_RETRIES
 from ..decisions import DECISION_APPROVE, _parse_decision, build_decisions
 from ..state import ScrapeState
 
 logger = logging.getLogger(__name__)
 
 MAX_REANALYZE_CYCLES = 2
+
+
+def _pass_terminal_update(state: ScrapeState) -> dict:
+    """[wave-67 L2] The clean-pass latch. A BUDGETED arrival here is a
+    PASS-terminal route: the only arms that route field_confirmation with fix
+    budget remaining are the clean-PASS arm and the ground-truth override
+    (route_after_testing). The exhausted mercy ships arrive at MAX retries —
+    those are not clean passes and must not latch. The test router's strategy
+    cascade reads the latch: once a PASS shipped, a later strategy-class
+    verdict downgrades to a targeted code-fix instead of abandoning the
+    proven strategy (1307: two post-PASS strategy-switch cascades + 3 writer
+    windows re-derived the identical http_navigation artifact, 35min)."""
+    try:
+        if int(state.get("test_retry_count") or 0) < MAX_TEST_RETRIES:
+            return {"clean_pass_seen": True}
+    except Exception:
+        pass
+    return {}
 FIELD_CONFIRMATION_SAMPLE_COUNT = 5
 
 BROWSER_METHODS = {
@@ -357,7 +376,7 @@ def field_confirmation(state: ScrapeState) -> Command:
     # execution. (Homepage jobs still pause here for review.)
     if state.get("skip_approvals", False):
         logger.info("field_confirmation: skip_approvals → auto-approve (job %s)", state.get("job_id"))
-        return Command(goto="run_execution")
+        return Command(update=_pass_terminal_update(state), goto="run_execution")
 
     # (Wave 2 Cut 2) Fold the pre_execution_approval gate's item-count estimate
     # into THIS interrupt so the single gate shows both the sample fields AND
@@ -401,7 +420,7 @@ def field_confirmation(state: ScrapeState) -> Command:
         # (Wave 2 Cut 2) the old second gate (pre_execution_approval) was merged
         # into THIS interrupt — the item-count estimate is now shown above, so an
         # approve routes straight to run_execution.
-        return Command(goto="run_execution")
+        return Command(update=_pass_terminal_update(state), goto="run_execution")
 
     reanalyze = state.get("reanalyze_count", 0) + 1
     logger.info(

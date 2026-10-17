@@ -184,6 +184,13 @@ class ScrapeState(TypedDict, total=False):
     # it to give the cycle edit-over-write framing instead of the
     # template-rewrite hint.
     strategy_rerun: bool
+    # [wave-67 L2] Latched by field_confirmation on a BUDGETED arrival: the
+    # only arms that route there with fix budget remaining are the two
+    # PASS-terminal ones (clean-PASS arm, ground-truth override). The test
+    # router's strategy cascade reads it — once a PASS shipped, a later
+    # strategy-class verdict downgrades to a targeted code-fix instead of
+    # abandoning the proven strategy (1307: 35min of post-PASS churn).
+    clean_pass_seen: bool
     # [wave-22 B3] remediation identity (structural fingerprint of
     # target+field+issue-type set+exception class — NEVER the free-text fix)
     # of every remediation the writer has attempted, and the count of grace
