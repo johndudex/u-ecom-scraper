@@ -5930,6 +5930,47 @@ def _decide_strategy(state: ScrapeState) -> dict[str, Any]:
                 job_id=job_id,
                 skip_approvals=bool(state.get("skip_approvals")),
             )
+        # [wave-67 S2] 0-URL discovery auto-pivot: the first zero-URL
+        # discovery verdict re-ranks DISCOVERY itself — the next window's
+        # phase 1 must attempt the deterministic sitemap rung FIRST
+        # (src/sitemap_discovery; 1309: 6 windows / 7 cycles re-derived
+        # render discovery while the site's sitemap held 9677 locs → 43
+        # PDPs). One-shot: a prior sitemap lane that STILL returned 0 URLs
+        # keeps today's behavior — the lane never loops.
+        if isinstance(_prior_report, dict):
+            _s2cov = _prior_report.get("discovery_coverage")
+            if isinstance(_s2cov, dict):
+                _s2found = _s2cov.get("found")
+                if _s2found is None:
+                    _s2found = _s2cov.get("discovered_urls")
+                _s2_lane_done = (
+                    str(
+                        (state.get("scraper_analysis") or {}).get("discovery_lane")
+                        or ""
+                    ).strip().lower()
+                    == "sitemap"
+                )
+                if (
+                    int(_s2found or 0) == 0
+                    and str(_s2cov.get("stop_reason") or "") in _ZERO_URL_STOP_REASONS
+                    and not _s2_lane_done
+                    and str(analysis.get("discovery_lane") or "") != "sitemap"
+                ):
+                    analysis["discovery_lane"] = "sitemap"
+                    analysis["strategy_justification"] = (
+                        f"{str(analysis.get('strategy_justification') or '').strip()} "
+                        f"| discovery pivot: 0 URLs from render/HTTP discovery "
+                        f"(stop_reason={_s2cov.get('stop_reason')}) — phase 1 "
+                        "must attempt the sitemap rung first "
+                        "(src/sitemap_discovery)"
+                    ).strip()
+                    _log_event_row(
+                        job_id,
+                        "scraper_analyzer",
+                        "[DISCOVERY-PIVOT] 0-URL discovery verdict "
+                        f"(stop_reason={_s2cov.get('stop_reason')}) — stamping "
+                        "the sitemap-first discovery lane onto the next window",
+                    )
         if _exhausted_goto:
             logger.error(
                 "_decide_strategy: all strategies tried+failed — routing to %s "
@@ -6105,6 +6146,12 @@ _REVERIFY_RUNG_PREFIXES = (
     "cloak_",
     "uc_chrome_",
 )
+
+# [wave-67 S2] The zero-URL discovery family — a verdict in this set carried
+# 0 discovered URLs, so the next window's discovery (not just the transport)
+# is the thing that must change. Deliberately NOT the transport walls
+# (navigate_throttled/all_tiers_blocked — own arms) and NOT code-bug labels.
+_ZERO_URL_STOP_REASONS = {"empty_render", "empty_first_page", "dedup_flat"}
 
 
 def _transport_reverify_enabled() -> bool:

@@ -3857,6 +3857,44 @@ def _render_verified_selectors(scraper_analysis: dict) -> str:
     )
 
 
+def _discovery_lane_section(scraper_analysis: dict, state: dict) -> str:
+    """[wave-67 S2] The 0-URL pivot's writer half: when scraper_analysis
+    carries ``discovery_lane: "sitemap"``, render an imperative directive —
+    phase 1 must attempt the deterministic sitemap rung FIRST (1309: the
+    writer only found the sitemap lane at cycle 3, after 4 render-based
+    re-derivations had already returned 0 URLs). Empty when no lane."""
+    sa = scraper_analysis if isinstance(scraper_analysis, dict) else {}
+    if str(sa.get("discovery_lane") or "").strip().lower() != "sitemap":
+        return ""
+    sample = (
+        state.get("product_url") or state.get("sample_url") or state.get("url") or ""
+    )
+    origin = ""
+    try:
+        from urllib.parse import urlsplit as _urlsplit
+
+        _sp = _urlsplit(sample)
+        origin = f"{_sp.scheme}://{_sp.netloc}" if _sp.netloc else ""
+    except Exception:
+        origin = ""
+    return (
+        "\n**DISCOVERY LANE — SITEMAP FIRST (deterministic pivot):** The previous "
+        "cycle's discovery returned 0 URLs. Render/HTTP listing discovery is "
+        "REFUTED for this site. Phase 1 MUST attempt the deterministic sitemap "
+        "rung FIRST, before any render-based discovery:\n"
+        "  from src.sitemap_discovery import discover_item_urls as discover_sitemap\n"
+        f"  result = discover_sitemap({origin!r}, http_get=<your fetch_page>, "
+        f"known_pdp_url={sample!r}, target_urls=<your discovery target>)\n"
+        "It walks robots.txt `Sitemap:` → /sitemap.xml → /sitemap_index.xml → "
+        "child sitemaps (bounded), classifies PDP leaves with the same scorer "
+        "as src.discovery, and returns a DiscoveryResult (urls, stop_reason) "
+        "that feeds metadata.discovery_coverage unchanged. Record its "
+        "stop_reason. Only if the sitemap rung returns 0 URLs may you fall "
+        "back to render discovery — the sitemap attempt itself is NOT "
+        "optional.\n"
+    )
+
+
 def _render_critical_fix(scraper_analysis: dict) -> str:
     """Render `critical_fix` + `retry_adjustments` as a CRITICAL block
     (reused by code_writer AND code_reviewer).
@@ -4896,12 +4934,15 @@ def build_code_writer_message(state: dict) -> list:
         # Rendered via the shared _render_critical_fix helper (also used by
         # code_reviewer) so both agents see identical critical-fix context.
         critical_fix_section = _render_critical_fix(scraper_analysis)
+        # [wave-67 S2] the 0-URL pivot's imperative discovery directive
+        discovery_lane_section = _discovery_lane_section(scraper_analysis, state)
 
         scraper_analysis_section = (
             f"\n### Scraper Analysis (VERIFIED — follow these instructions)\n"
             f"{critical_fix_section}"
             f"**Strategy:** {mechanism}\n"
             f"**Proxy tier:** {proxy_tier}\n"
+            f"{discovery_lane_section}"
             f"{recipe_section}"
             f"**Strategy justification:** {scraper_analysis.get('strategy_justification', '')}\n"
             f"{proxy_instructions}{approach_section}{verified_section}{extras_section}"
