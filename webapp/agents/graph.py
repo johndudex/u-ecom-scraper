@@ -5896,6 +5896,40 @@ def _decide_strategy(state: ScrapeState) -> dict[str, Any]:
                     "proxy tier to %s and re-running %s (job %s)",
                     analysis.get("proxy_tier"), analysis.get("strategy"), job_id,
                 )
+        # [wave-67 S1] Pre-window transport re-verification — RE-ENTRIES only
+        # (the first pick keeps the wave-28 revolve contract verbatim). A
+        # measured block advances the ladder at probe cost; anything
+        # inconclusive (transport error, 404, other 5xx) keeps today's pick.
+        if (
+            job_id
+            and _prior_strategy
+            and not _exhausted_goto
+            and _transport_reverify_enabled()
+        ):
+            _rv_conn = analysis.get("connectivity")
+            _rv_method = (
+                (_rv_conn.get("method_that_worked") if isinstance(_rv_conn, dict) else "")
+                or ""
+            )
+            if not _rv_method:
+                _rv_sa = state.get("site_analysis") or {}
+                _rv_sa_conn = (
+                    _rv_sa.get("connectivity") if isinstance(_rv_sa, dict) else {}
+                ) or {}
+                _rv_method = (
+                    _rv_sa_conn.get("method_that_worked")
+                    if isinstance(_rv_sa_conn, dict)
+                    else ""
+                ) or ""
+            analysis, _new_tried, _exhausted_goto = _reverify_transport(
+                analysis,
+                url=str(state.get("product_url") or state.get("url") or ""),
+                method_that_worked=_rv_method,
+                all_tried=_all_tried,
+                new_tried=_new_tried,
+                job_id=job_id,
+                skip_approvals=bool(state.get("skip_approvals")),
+            )
         if _exhausted_goto:
             logger.error(
                 "_decide_strategy: all strategies tried+failed — routing to %s "
@@ -6044,6 +6078,180 @@ def _escalate_tier_axis(analysis: dict[str, Any]) -> dict[str, Any] | None:
         )
         return analysis
     return None
+
+
+# [wave-67 S1] Pre-window transport re-verification (cascade re-entries only).
+# 1314/1285: the deterministic ladder committed FULL writer windows (23-27min
+# each) + tester cycles to rungs whose transport a ~seconds probe could
+# disprove. Before committing any writer window BEYOND THE FIRST, the picked
+# rung's exact transport is re-measured live; a measured block advances the
+# ladder through the same escalation machinery the cascade uses. First picks
+# stay untouched (wave-28 revolve contract). The probe is advisory on
+# anything inconclusive — the writer window remains the real verdict.
+_TRANSPORT_REVERIFY_MAX_PROBES = 3
+
+# Status codes that mean "this identity was refused" — the measured blocks a
+# re-verification may act on. 404/410 (bad URL) and other 5xx (server noise)
+# are deliberately excluded: advancing a rung cannot fix a missing page.
+_BLOCK_STATUS_CODES = {401, 403, 407, 429, 503}
+
+# A re-verification only arms on evidence that NAMES a real probe rung —
+# the pick must rest on a measured transport for a re-measurement to mean
+# anything. Synthetic/hermetic values ("browser", "") never arm it.
+_REVERIFY_RUNG_PREFIXES = (
+    "direct_http",
+    "fingerprint_",
+    "playwright_",
+    "cloak_",
+    "uc_chrome_",
+)
+
+
+def _transport_reverify_enabled() -> bool:
+    try:
+        return os.environ.get(
+            "SCRAPER_TRANSPORT_REVERIFY", "1"
+        ).strip().lower() not in ("0", "false", "no")
+    except Exception:
+        return False
+
+
+def _is_block_signature(data: Any) -> bool:
+    """Conservative verdict: ONLY a measured block may advance a rung.
+
+    Transport errors (the probe itself failed), successes, 404/410 and
+    non-block 5xx all keep today's pick.
+    """
+    if not isinstance(data, dict) or data.get("success"):
+        return False
+    if data.get("transport_error"):
+        return False
+    if data.get("needs_akamai_bypass") or data.get("blocked"):
+        return True
+    try:
+        return int(data.get("status_code") or 0) in _BLOCK_STATUS_CODES
+    except Exception:
+        return False
+
+
+def _reverify_probe_rung(analysis: dict[str, Any], method_that_worked: str) -> str:
+    """The ``/probe-single`` rung whose success the picked strategy presupposes.
+
+    Empty string = no single rung represents this transport (internal_api's
+    evidence is count-gated DATA evidence, not a transport measurement) —
+    no re-verification is possible and today's behavior stands.
+    """
+    strategy = str(analysis.get("strategy") or "")
+    tier = str(analysis.get("proxy_tier") or "none") or "none"
+    meth = str(method_that_worked or "").strip()
+    if not meth or not (
+        meth.startswith(_REVERIFY_RUNG_PREFIXES) or meth == "browser_none"
+    ):
+        # No measured rung evidence — nothing to re-verify; today's
+        # behavior stands.
+        return ""
+    if strategy == "http_requests":
+        if meth.startswith(FINGERPRINT_METHOD_PREFIXES):
+            # The fingerprint rung IS the pick's load-bearing evidence —
+            # re-measure IT (plain direct_http would false-block a pick
+            # whose whole point is the TLS-impersonation re-issue).
+            return meth
+        return "direct_http" if tier == "none" else f"direct_http_{tier}"
+    if strategy == "http_navigation":
+        if meth.startswith(STEALTH_METHOD_PREFIXES):
+            # /navigate applies the cloak fingerprint server-side — the
+            # cloak rung is the transport this pick presupposes.
+            return f"cloak_{tier}"
+        return f"playwright_{tier}"
+    if strategy == "playwright":
+        return f"playwright_{tier}"
+    return ""
+
+
+def _reverify_transport(
+    analysis: dict[str, Any],
+    *,
+    url: str,
+    method_that_worked: str,
+    all_tried: set,
+    new_tried: list,
+    job_id: int,
+    skip_approvals: bool,
+) -> tuple[dict[str, Any], list, str | None]:
+    """Probe the picked rung; on a block signature, record + advance exactly
+    as the tester-driven cascade would have, then re-verify the next pick.
+
+    Bounded by ``_TRANSPORT_REVERIFY_MAX_PROBES``; when the budget is spent
+    with rungs still standing, the LAST pick stands unverified — the probe
+    never routes a job out on its own. Returns
+    ``(analysis, new_tried, exhausted_goto)`` where ``exhausted_goto`` is
+    the ladder/tier exhaustion handoff for the node's existing routing.
+    """
+    from .tools.probe_tools import probe_single_rung
+
+    for _ in range(max(1, int(_TRANSPORT_REVERIFY_MAX_PROBES))):
+        rung = _reverify_probe_rung(analysis, method_that_worked)
+        pick = str(analysis.get("strategy") or "")
+        if not rung or not url:
+            return analysis, new_tried, None
+        data = probe_single_rung(url, rung, job_id=job_id)
+        if not _is_block_signature(data):
+            if data.get("success"):
+                _log_event_row(
+                    job_id,
+                    "scraper_analyzer",
+                    f"[TRANSPORT-REVERIFY] rung {rung} clean — committing the "
+                    f"{pick} pick to its writer window",
+                )
+            else:
+                logger.info(
+                    "_reverify_transport: probe of %s inconclusive (http=%s, not "
+                    "a block signature) — keeping the %s pick (job %s)",
+                    rung, data.get("status_code"), pick, job_id,
+                )
+            return analysis, new_tried, None
+        status = int(data.get("status_code") or 0)
+        _log_event_row(
+            job_id,
+            "scraper_analyzer",
+            f"[TRANSPORT-REVERIFY] rung {rung} BLOCKED (http={status}"
+            + (", akamai" if data.get("needs_akamai_bypass") else "")
+            + f") — advancing the ladder at probe cost instead of committing "
+            f"a {pick} writer window",
+        )
+        new_tried.append({
+            "strategy": pick,
+            "reason": (
+                f"transport re-verification blocked (probe rung {rung} → "
+                f"http {status})"
+            ),
+            "tier": analysis.get("proxy_tier"),
+        })
+        _all = set(all_tried) | {pick}
+        analysis, exhausted = _escalate_strategy(
+            analysis, _all, skip_approvals=skip_approvals
+        )
+        if exhausted:
+            if _two_dim_ladder_enabled():
+                tiered = _escalate_tier_axis(analysis)
+                if tiered is not None:
+                    analysis = tiered
+                    new_tried.append({
+                        "strategy": analysis.get("strategy"),
+                        "reason": (
+                            "transport re-verification: proxy-tier escalation "
+                            f"to {analysis.get('proxy_tier')} after ladder "
+                            "exhaustion"
+                        ),
+                        "tier": analysis.get("proxy_tier"),
+                    })
+                    continue
+            return analysis, new_tried, exhausted
+    logger.warning(
+        "_reverify_transport: probe budget spent — the %s pick stands "
+        "unverified (job %s)", analysis.get("strategy"), job_id,
+    )
+    return analysis, new_tried, None
 
 
 def _escalate_strategy(

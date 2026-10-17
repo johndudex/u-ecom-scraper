@@ -335,6 +335,53 @@ def _classify_method(step_name: str) -> str:
     return "browser"
 
 
+def probe_single_rung(
+    url: str, method: str, job_id: int = 0, timeout_s: int = 90
+) -> dict:
+    """[wave-67 S1] Bounded single-rung transport re-verification.
+
+    ONE ``/probe-single`` call with ONE named rung (e.g.
+    ``fingerprint_chrome_residential``) — the cheap pre-window check that a
+    strategy pick's presupposed transport still works. NEVER raises: a
+    transport error comes back as ``{"success": False, "transport_error":
+    ...}`` so the caller can tell "the site blocked us" (a block signature)
+    from "the probe itself failed" (advisory — keep the pick).
+    """
+    service_url = _get_browser_service_url()
+    try:
+        from src.geo import detect_country as _detect_country
+
+        country = _detect_country(url)
+    except Exception:
+        country = ""
+    try:
+        resp = httpx.post(
+            f"{service_url}/probe-single",
+            json={
+                "url": url,
+                "method": method,
+                "timeout": min(int(timeout_s), 120),
+                "country": country,
+            },
+            timeout=int(timeout_s) + 10,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        data["_request_url"] = url
+        data["method"] = method
+        return data
+    except Exception as exc:
+        logger.warning(
+            "probe_single_rung: %s probe of %s failed: %s", method, url[:80], exc
+        )
+        return {
+            "success": False,
+            "transport_error": str(exc)[:300],
+            "method": method,
+            "_request_url": url,
+        }
+
+
 def run_probe_with_captcha_check(
     url: str, render_js: bool = True, job_id: int = 0, max_steps: int | None = None
 ) -> dict:
