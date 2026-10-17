@@ -345,20 +345,24 @@ class TestArmWiring:
         assert 'goto="cleanup"' in after_guard or 'goto="human_approval"' in arm
 
     def test_finisher_appears_exactly_once_in_the_node(self):
-        """[wave-59 C4 revised] Exactly TWO call sites, both behind
-        skip_approvals strike-2 arms: the draft-exists salvage (parseable
-        draft — this file's original arm) and the no-draft REPAIR arm
-        (``require_parses=False`` — the unparsable-but-substantial 623
-        class). The human_approval paths still must not burn pre-interrupt
-        LLM spend."""
+        """[wave-59 C4 revised; wave-67 W1 added the third arm] Exactly THREE
+        call sites, all bounded death-window arms: the strike-2 draft-exists
+        salvage (parseable draft — this file's original arm), the no-draft
+        REPAIR arm (``require_parses=False`` — the unparsable-but-substantial
+        623 class), and the wave-67 W1 CONVERGE arm (first window death with
+        a parseable draft — finisher handoff before the test ladder). The
+        human_approval paths still must not burn pre-interrupt LLM spend."""
         src = self._writer_src()
         i_node = src.index("def _invoke_code_writer")
         j = src.index("\ndef ", i_node + 10)
         body = src[i_node:j]
-        assert body.count("_run_draft_finisher(") == 2, (
-            "the finisher must exist ONLY in the two skip_approvals strike-2 "
-            "arms (draft-exists salvage + no-draft repair) — the "
-            "human_approval paths must not burn pre-interrupt LLM spend"
+        assert body.count("_run_draft_finisher(") == 3, (
+            "the finisher must exist ONLY in the three bounded death-window "
+            "arms (strike-2 salvage + no-draft repair + wave-67 W1 converge) "
+            "— the human_approval paths must not burn pre-interrupt LLM spend"
+        )
+        assert body.count("writer_converge_attempted") >= 1, (
+            "the W1 converge arm must latch its once-per-job flag"
         )
         assert body.count("require_parses=False") == 1, (
             "exactly one call site is the repair window (the draft is "

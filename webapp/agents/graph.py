@@ -8821,7 +8821,50 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         except Exception as _exc:
             logger.warning("_invoke_code_writer: failed to write discovery_config.json: %s", _exc)
 
-        messages = build_code_writer_message(state)
+        # [wave-67 W3] Scaffold assembly-at-node (write mode only): the draft
+        # starts life as the SELECTED TEMPLATE — transport/ladder/CLI/env-gate
+        # contract verbatim, site constants filled deterministically. The
+        # writer authors only extraction (1370: the template was IN context
+        # and still got re-typed by hand, then an 18.9min contract remand to
+        # rewire what the template already had). EOW fix cycles keep the
+        # writer's draft; a strategy switch rotates the dead draft aside and
+        # clears last_writer_template, so the next write mode re-scaffolds.
+        _scaffold_active = False
+        try:
+            from .draft_safety import draft_parses
+            from .scaffold import build_scaffold
+
+            _sc_tpl = _select_template_file(state)
+            _sc_draft = os.path.join(
+                _get_project_root(), "workspace", slug, "scraper_draft.py"
+            )
+            _sc_eow_base = str(state.get("last_writer_template") or "") == _sc_tpl and (
+                draft_parses(_sc_draft)
+            )
+            if _sc_tpl and not _sc_eow_base:
+                with open(
+                    os.path.join(_get_project_root(), "templates", _sc_tpl),
+                    encoding="utf-8",
+                ) as _sf:
+                    _sc_code = build_scaffold(_sf.read(), _sc_tpl, state)
+                os.makedirs(os.path.dirname(_sc_draft), exist_ok=True)
+                with open(_sc_draft, "w", encoding="utf-8") as _df:
+                    _df.write(_sc_code)
+                _scaffold_active = True
+                logger.info(
+                    "[SCAFFOLD] pre-assembled draft from %s (%d chars) — "
+                    "writer authors extraction only", _sc_tpl, len(_sc_code),
+                )
+        except Exception as _sc_exc:
+            logger.warning(
+                "[SCAFFOLD] assembly skipped (%s) — writer starts from scratch",
+                _sc_exc,
+            )
+            _scaffold_active = False
+
+        messages = build_code_writer_message(
+            {**state, "scaffold_active": _scaffold_active}
+        )
         _log_agent_context(state, "code-writer", messages)
 
         # Read the selected template file + inject into the system prompt (so the

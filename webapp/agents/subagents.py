@@ -5735,6 +5735,32 @@ def build_code_writer_message(state: dict) -> list:
             f"- Deviate from the template's input/output structure\n\n"
         )
 
+    # [wave-67 W3] Scaffold mode swaps the tail directive: the draft is
+    # pre-assembled at node level — the writer EDITS it, it does not
+    # write_file the whole file. Write mode keeps today's prose
+    # byte-identical (pinned by test_cli_contract_prompt et al.).
+    if state.get("scaffold_active"):
+        _writer_tail_directive = (
+            f"**SCAFFOLD MODE: workspace/{slug}/scraper_draft.py is PRE-ASSEMBLED "
+            "from the selected template — transport, proxy/fingerprint ladder, "
+            "CLI argparse and SCRAPER_* env-gate reads are template CONTRACT and "
+            "already correct. NEVER rewrite them; NEVER hand-roll httpx/requests "
+            "transport (the shared src.http_fetch ladder is wired). Author ONLY "
+            "the site-specific work: the CONFIGURATION constants, the extraction "
+            "region between the two [WAVE67-SCAFFOLD] marker lines (when present), "
+            "and Phase-1 discovery selectors if the site needs them. Use edit_file "
+            "on the draft — do NOT write_file the whole file, and the marker lines "
+            "MUST survive in the final draft."
+            f"{' Also call write_file to save input URLs to workspace/' + slug + '/input_urls.json' if not site_input_urls and not navigation_section else ''}.**\n\n"
+        )
+    else:
+        _writer_tail_directive = (
+            f"**CRITICAL: You MUST call write_file to save the scraper to "
+            f"workspace/{slug}/scraper_draft.py"
+            f"{' AND call write_file to save input URLs to workspace/' + slug + '/input_urls.json' if not site_input_urls and not navigation_section else ''}. "
+            f"Do NOT just print code.**"
+        )
+
     content += (
         "### Field Formatting Rules (CRITICAL)\n"
         '- **price**: Must include the currency symbol, e.g. `"$1,795.00"` not `"1,795.00"`\n'
@@ -5789,10 +5815,11 @@ def build_code_writer_message(state: dict) -> list:
         "- Do NOT rename, merge, or delete any flag the template's main() declares "
         "(`--query`→`--search`, `--listing-url`→`--start-url` both break execution). "
         "Keep the template's add_argument block; ADD to it, never replace it.\n\n"
-        f"**CRITICAL: You MUST call write_file to save the scraper to "
-        f"workspace/{slug}/scraper_draft.py"
-        f"{' AND call write_file to save input URLs to workspace/' + slug + '/input_urls.json' if not site_input_urls and not navigation_section else ''}. "
-        f"Do NOT just print code.**"
+        # [wave-67 W3] Scaffold mode swaps the directive: the draft is
+        # pre-assembled at node level — the writer EDITS it, it does not
+        # write_file the whole file. Write mode keeps today's prose
+        # byte-identical (pinned by test_cli_contract_prompt et al.).
+        f"{_writer_tail_directive}"
     )
 
     # Inject COMPLETE summaries of the analysis JSONs so code_writer does NOT
