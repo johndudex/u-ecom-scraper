@@ -30,6 +30,7 @@ from django.conf import settings
 from django.db.models import F, Q
 from django.utils import timezone
 
+from . import lease_watch
 from .models import (
     _TERMINAL_JOB_STATUSES,
     Approval,
@@ -1210,14 +1211,27 @@ class JobExecutionLock:
 
     def renew(self, job_id, owner: str) -> bool:
         try:
-            if self.cache.get(self._key(job_id)) != owner:
-                return False
+            current = self.cache.get(self._key(job_id))
         except Exception:
-            return False
-        # Owner-only delete+add: the ms-scale window beats a non-atomic
-        # stomp, and a lost renew is logged loudly by the caller.
-        self.cache.delete(self._key(job_id))
-        return self.acquire(job_id, owner)
+            # [wave-67 L1] A backend blip must not read as "superseded":
+            # re-raise so the heartbeat warns and retries next beat. A frozen
+            # broker cannot expire the key behind our back — expiry math
+            # resumes when it recovers, so the key is still ours or provably
+            # vacant (reclaimed then).
+            raise
+        if current == owner:
+            # Owner-only delete+add: the ms-scale window beats a non-atomic
+            # stomp, and a lost renew is logged loudly by the caller.
+            self.cache.delete(self._key(job_id))
+            return self.acquire(job_id, owner)
+        if current is None:
+            # [wave-67 L1] Vacant (TTL lapse, eviction, broker restart):
+            # reclaim if still alone. Prod 1371 died of the opposite — a
+            # vanished key left the live run unprotected and re-enterable.
+            # NX semantics mean a rival that raced in first wins the key and
+            # this returns False → definitive supersession for the caller.
+            return self.acquire(job_id, owner)
+        return False
 
     def release(self, job_id, owner: str) -> None:
         try:
@@ -1430,6 +1444,36 @@ def _invocation_scope(job: ScrapeJob):
         invocation_registry.unregister(slug, job.id, token)
 
 
+def _exec_heartbeat_loop(job_id, owner: str, lock, stop: threading.Event,
+                         lease_ev: threading.Event) -> None:
+    """[wave-67 L1] Renew the execution lock until stopped.
+
+    A DEFINITIVE loss (foreign owner / lost reclaim race) sets *lease_ev* —
+    the process-global event the tool wrappers check — and exits: a
+    superseded run must hard-exit at the next tool boundary, not keep
+    writing (prod 1371's zombie overwrote a VERIFIED draft mid-test). Backend
+    blips warn and retry: ``renew`` re-raises them, and a frozen broker
+    cannot expire the key behind our back.
+    """
+    while not stop.wait(JOB_EXEC_LOCK_RENEW_S):
+        try:
+            ok = lock.renew(job_id, owner=owner)
+        except Exception:
+            logger.warning(
+                "Job %d: exec-lock renew backend error — retrying next beat",
+                job_id,
+            )
+            continue
+        if ok:
+            continue
+        lease_ev.set()
+        logger.error(
+            "Job %d: execution lease LOST (expired/superseded) — zombie "
+            "hard-exit armed at the next tool boundary", job_id,
+        )
+        return
+
+
 @shared_task(
     bind=True,
     max_retries=1,
@@ -1544,18 +1588,14 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
     # renews every JOB_EXEC_LOCK_RENEW_S; process death stops the renew and
     # the key self-expires (reclaim stays possible). The finally below
     # releases on EVERY exit path — pass, soft-limit finalize, exception.
+    # [wave-67 L1] A definitive renewal loss arms the lease-lost event: the
+    # tool wrappers then hard-exit this run at its next tool boundary.
     _hb_stop = threading.Event()
-
-    def _renew_exec_lock() -> None:
-        while not _hb_stop.wait(JOB_EXEC_LOCK_RENEW_S):
-            if not _exec_lock.renew(job_id, owner=_exec_token):
-                logger.warning(
-                    "Job %d: execution lock renew failed — another owner may "
-                    "hold it", job_id,
-                )
-
+    _lease_ev = lease_watch.arm_execution_lease()
     _hb_thread = threading.Thread(
-        target=_renew_exec_lock, name=f"job-exec-lock-{job_id}", daemon=True
+        target=_exec_heartbeat_loop,
+        args=(job_id, _exec_token, _exec_lock, _hb_stop, _lease_ev),
+        name=f"job-exec-lock-{job_id}", daemon=True,
     )
     _hb_thread.start()
     try:
@@ -1583,6 +1623,7 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
     finally:
         _hb_stop.set()
         _hb_thread.join(timeout=5)
+        lease_watch.disarm_execution_lease(_lease_ev)
         _exec_lock.release(job_id, owner=_exec_token)
 
 
@@ -1769,10 +1810,25 @@ def resume_scrape_task(self, job_id: int, human_response: Any) -> None:
             "resume dispatch", job_id,
         )
         return
+    # [wave-67 L1] The resume drives the graph INLINE and can outlive the
+    # 300s TTL many times over — without a heartbeat its lock self-expires
+    # mid-flight and the resume becomes re-enterable (1371's shape, one
+    # approval later). Same heartbeat + lease-loss arm as dispatch.
+    _lease_ev = lease_watch.arm_execution_lease()
+    _hb_stop = threading.Event()
+    _hb_thread = threading.Thread(
+        target=_exec_heartbeat_loop,
+        args=(job_id, _exec_token, _exec_lock, _hb_stop, _lease_ev),
+        name=f"job-exec-lock-resume-{job_id}", daemon=True,
+    )
+    _hb_thread.start()
     job = ScrapeJob.objects.get(pk=job_id)
     try:
         _resume_scrape_locked(job_id, job, human_response)
     finally:
+        _hb_stop.set()
+        _hb_thread.join(timeout=5)
+        lease_watch.disarm_execution_lease(_lease_ev)
         _exec_lock.release(job_id, owner=_exec_token)
 
 

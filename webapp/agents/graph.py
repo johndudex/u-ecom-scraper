@@ -54,6 +54,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
+# [wave-67 L1] stdlib-only leaf; safe at import time (no Django models).
+from scraper.lease_watch import ExecutionLeaseLostError
+
 from src.field_mapping import union_output_fields
 from src.seed_urls import first_criteria_url
 
@@ -3475,6 +3478,10 @@ def _invoke_agent_async(agent, messages, agent_cfg, phase, job_id, timeout):
                            f"(thread stopped at {_waited:.0f}s)"),
                 "_error_class": "WallClockTimeout",
                 "_waited_s": round(_waited, 1)}
+    except ExecutionLeaseLostError:
+        # [wave-67 L1] async twin of the sync arm's re-raise: a superseded
+        # run unwinds the graph instead of returning an _error dict.
+        raise
     except Exception as exc:
         import traceback
 
@@ -3750,6 +3757,15 @@ def _invoke_agent_with_timeout(
         stamp_invocation(invocation_id)
         try:
             result_box[0] = agent.invoke({"messages": messages}, agent_cfg)
+        except ExecutionLeaseLostError as exc:
+            # [wave-67 L1] Preserve the instance: the return site re-raises
+            # it — a superseded run must unwind the graph, not continue to
+            # the next phase as if the agent merely erred.
+            result_box[0] = {
+                "_error": str(exc)[:200],
+                "_error_class": "ExecutionLeaseLostError",
+                "_error_exc": exc,
+            }
         except Exception as exc:
             # Preserve the exception CLASS alongside the message: str(exc)
             # alone laundered provider outages (429 code 1302) into
@@ -3866,7 +3882,14 @@ def _invoke_agent_with_timeout(
                            f"(thread stopped at {_waited:.0f}s)"),
                 "_error_class": "WallClockTimeout",
                 "_waited_s": round(_waited, 1)}
-    return result_box[0] or {"messages": []}
+    # [wave-67 L1] A superseded run does not continue: re-raise so the node,
+    # the graph, and the celery task unwind to the honest-failure finalize
+    # (which writes status/error only — never artifacts).
+    _result = result_box[0]
+    if isinstance(_result, dict) and _result.get("_error_class") == "ExecutionLeaseLostError":
+        raise (_result.get("_error_exc") or ExecutionLeaseLostError(
+            str(_result.get("_error") or "execution lease lost")))
+    return _result or {"messages": []}
 
 
 def _run_budgeted_agent(

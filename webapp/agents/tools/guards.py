@@ -264,10 +264,26 @@ def _catch_tool_errors_sync(func: Callable) -> Callable:
     message); this restores the forgiving v0.6 behavior so an agent whose tool
     errors gets a ``[tool error: ...]`` message + can recover, instead of the
     whole agent crashing. Generic — applies to every tool. [v1 tool-error handling]
+
+    [wave-67 L1] EXCEPTION: a lost execution lease is not a tool error the
+    agent can recover from — it means this whole run was superseded (prod
+    1371's zombie wrote over a VERIFIED draft). Raise before the forgiving
+    conversion; ``_invoke_agent_with_timeout`` re-raises the class and the
+    graph unwinds to the task's honest-failure finalize.
     """
 
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        from scraper.lease_watch import (
+            ExecutionLeaseLostError,
+            execution_lease_lost,
+        )
+
+        if execution_lease_lost():
+            raise ExecutionLeaseLostError(
+                "execution lease lost — superseded by a newer invocation; "
+                "hard exit at tool boundary"
+            )
         try:
             return func(*args, **kwargs)
         except Exception as e:
@@ -285,6 +301,16 @@ def _catch_tool_errors_sync(func: Callable) -> Callable:
 def _catch_tool_errors_async(coro: Callable) -> Callable:
     @functools.wraps(coro)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        from scraper.lease_watch import (
+            ExecutionLeaseLostError,
+            execution_lease_lost,
+        )
+
+        if execution_lease_lost():
+            raise ExecutionLeaseLostError(
+                "execution lease lost — superseded by a newer invocation; "
+                "hard exit at tool boundary"
+            )
         try:
             return await coro(*args, **kwargs)
         except Exception as e:
