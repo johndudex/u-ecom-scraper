@@ -19,6 +19,7 @@ cloak-escalation class).
 from __future__ import annotations
 
 import logging
+import os
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,11 @@ SCAFFOLD_BEGIN = (
 SCAFFOLD_END = (
     "# [WAVE67-SCAFFOLD] ===== EXTRACTION AUTHORSHIP — EDIT ABOVE THIS LINE ====="
 )
+
+# [wave-67 review m1] A draft at least this many lines is treated as the
+# wave-59 strike-2 salvage seed (~1000 correct lines, one bad regex) rather
+# than scratch.
+SALVAGE_SEED_MIN_LINES = 200
 
 # Per-template (extraction-start, extraction-end) banner anchors for the
 # authorship markers. Templates without an entry — or whose banners drifted —
@@ -82,7 +88,12 @@ def _fill_constants(template_code: str, state: dict) -> str:
     # the scaffold is F821-dead on arrival — every writer edit would then be
     # rejected by the undefined-name gate until they were hand-fixed.
     fills = {
-        "{SITE_NAME}": str(state.get("site_name") or slug),
+        # [wave-67 review m7] SITE_NAME lands inside a double-quoted literal —
+        # a quote or backslash in the site title would shear the string and
+        # break the scaffold's syntax. Escape for that context.
+        "{SITE_NAME}": str(state.get("site_name") or slug)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"'),
         "{SITE_URL}": _site_origin(str(state.get("url") or "")),
         "{PLATFORM}": str(state.get("platform") or "custom"),
         "{SITE_SLUG}": slug,
@@ -138,6 +149,27 @@ def build_scaffold(template_code: str, template_file: str, state: dict) -> str:
     reasons; callers wrap in their own try/except for file IO."""
     code = _fill_constants(template_code, state)
     return _insert_markers(code, template_file)
+
+
+def is_salvage_seed(state: dict, template_file: str, draft_path: str) -> bool:
+    """Same-template draft that is substantial on disk → leave it alone.
+
+    [wave-67 review m1] The scaffold overwrites ``scraper_draft.py`` before
+    every fresh write. But a same-template UNPARSEABLE draft of real length
+    is the wave-59 strike-2 salvage seed — the repair finisher seeds from it.
+    Parseability is composed by the caller (a parseable same-template draft
+    short-circuits earlier as the EOW base); this predicate only judges
+    provenance (template match) and substance (line count).
+    """
+    if str(state.get("last_writer_template") or "") != template_file:
+        return False
+    if not draft_path or not os.path.exists(draft_path):
+        return False
+    try:
+        with open(draft_path, encoding="utf-8", errors="replace") as fh:
+            return sum(1 for _ in fh) >= SALVAGE_SEED_MIN_LINES
+    except OSError:
+        return False
 
 
 def is_scaffolded(code: str) -> bool:

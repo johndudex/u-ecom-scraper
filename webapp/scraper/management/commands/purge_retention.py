@@ -9,8 +9,10 @@ older than ``--days-failed`` and completed jobs older than
 
 Dry-run by default (reports counts); ``--write`` applies. Parked/live
 statuses (pending, running, waiting_approval, captcha_blocked,
-akamai_blocked, browser_unavailable, provider_dead) are never touched —
-resumable jobs need their checkpoints.
+akamai_blocked, browser_unavailable, provider_dead, parked) are never
+touched — resumable jobs need their checkpoints. [wave-67 Q4: parked =
+admission-parked walls, re-probed every 15min, auto-promoted or honestly
+failed at the 24h TTL — never purged.]
 """
 from __future__ import annotations
 

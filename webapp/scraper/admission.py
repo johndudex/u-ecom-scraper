@@ -28,6 +28,11 @@ _CHALLENGE_MARKERS = ("captcha", "akamai")
 # submission lanes refuse a second job behind it (422 + force escape).
 ADMISSION_DEDUPE_WINDOW_S = 30 * 60
 
+# [Q4 part 1] A park older than this is failed by the resumer (the wall had
+# its day). Lives HERE (not tasks.py) so the scheduler's candidate skip and
+# the resumer's TTL share one number — review m3.
+ADMISSION_PARK_TTL_S = 24 * 3600
+
 
 def _rung_is_challenge(rung: str) -> bool:
     low = str(rung).lower()
@@ -80,14 +85,26 @@ def admission_parked_dedupe(
     """
     import time
 
+    from src.content_types import resolve_page_type
     from src.registrable import registrable_of
 
     from .models import ScrapeJob
+
+    def _ct(page_type: str) -> str:
+        # [wave-67 review m5] The two submission lanes use different
+        # vocabularies (intake stores "product_navigation", the API stores
+        # bare "product") — compare the resolved CONTENT type so the lanes
+        # see each other's parks. Unknown page types pass through unchanged.
+        try:
+            return resolve_page_type(page_type or "")[0]
+        except Exception:
+            return page_type or ""
 
     reg = registrable_of(url)
     if not reg:
         return None
     cutoff = time.time() - ADMISSION_DEDUPE_WINDOW_S
+    want_ct = _ct(page_type)
     # Parks are rare (bounded by the wall rate) — a recent-window scan over
     # them is cheap; Python-side registrable matching keeps the schema free
     # of a denormalized host column.
@@ -100,7 +117,7 @@ def admission_parked_dedupe(
     for row in candidates:
         if (
             registrable_of(row.url) == reg
-            and row.page_type == page_type
+            and _ct(row.page_type) == want_ct
             and row.input_mode == input_mode
         ):
             return {
@@ -109,3 +126,34 @@ def admission_parked_dedupe(
                 "error_message": row.error_message or "",
             }
     return None
+
+
+def admission_site_parked(url: str) -> bool:
+    """Any LIVE admission park on the same registrable host, scope-agnostic.
+
+    [wave-67 review m3] The FM auto-scheduler uses this to skip a walled
+    site at candidate-pick time INSTEAD of holding the scheduler globally:
+    a park means one site is walled, not that the system is sick. Scope
+    (page_type/input_mode) is deliberately ignored here — the scheduler
+    doesn't know the next job's shape, and a walled product site says
+    nothing about which lane will be walled next. Expired parks (past
+    ADMISSION_PARK_TTL_S) read as not-parked: the resumer has already
+    failed that job and the site re-enters the pool.
+    """
+    import time
+
+    from src.registrable import registrable_of
+
+    from .models import ScrapeJob
+
+    reg = registrable_of(url)
+    if not reg:
+        return False
+    cutoff = time.time() - ADMISSION_PARK_TTL_S
+    candidates = (
+        ScrapeJob.objects.filter(
+            status=ScrapeJob.STATUS_PARKED, last_parked_at__gte=cutoff
+        )
+        .order_by("-last_parked_at")[:50]
+    )
+    return any(registrable_of(row.url) == reg for row in candidates)

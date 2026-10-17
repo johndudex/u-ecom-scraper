@@ -31,6 +31,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from . import lease_watch
+from .admission import ADMISSION_PARK_TTL_S, admission_site_parked  # [wave-67 m3]
 from .micro_lane import MICRO_QUEUE, _micro_worker_alive, route_queue_for_job
 from .models import (
     _TERMINAL_JOB_STATUSES,
@@ -4917,7 +4918,9 @@ def _absent_error_msg(task_id: str, idle_minutes: int) -> str:
 # [wave-67 Q4] Admission gate — park-not-kill for walled sites
 # ═══════════════════════════════════════════════════════════════════════════
 
-ADMISSION_PARK_TTL_S = 24 * 3600
+# [wave-67 review m3] The park TTL lives in scraper.admission next to
+# admission_site_parked — the scheduler's candidate skip and the resumer's
+# fail-after-TTL must share one number.
 ADMISSION_FULL_REPROBE_AFTER_S = 6 * 3600
 ADMISSION_RESUME_BATCH = 2
 
@@ -5970,9 +5973,12 @@ def _do_schedule_next_site() -> dict:
         # [wave-53 candidate 10] Parked-on-provider rows are the resumer's
         # work — hold the auto-scheduler while they wait out the delay.
         ScrapeJob.STATUS_PROVIDER_DEAD,
-        # [wave-67 Q4] Admission-parked rows are the wall re-probe beat's
-        # work — hold the auto-scheduler off the walled site.
-        ScrapeJob.STATUS_PARKED,
+        # [wave-67 review m3] Admission PARKED is deliberately NOT in the
+        # hold set: a park means ONE site is walled, not that the system is
+        # sick — holding for the 24h park TTL froze FM auto-scheduling
+        # fleet-wide per walled site. The walled site itself is skipped at
+        # candidate-pick time below (admission_site_parked), so the wave-16
+        # B3 hammer — re-picking the walled site every tick — stays dead.
     }
     active_count = ScrapeJob.objects.filter(status__in=active_statuses).count()
     if active_count:
@@ -5982,26 +5988,29 @@ def _do_schedule_next_site() -> dict:
             "(RUNNING/PENDING/WAITING_APPROVAL/BROWSER_UNAVAILABLE)",
         }
 
-    new_site = (
-        Site.objects.filter(status="new")
-        .exclude(input_urls=[])
-        .order_by("created_at")
-        .first()
-    )
+    def _pick_site(status: str) -> Site | None:
+        # [wave-67 review m3] Bounded sweep: skip candidates with a live
+        # admission park (the resumer owns those sites). Walls are rare —
+        # 5 candidates cover any realistic parked cluster.
+        for candidate in (
+            Site.objects.filter(status=status)
+            .exclude(input_urls=[])
+            .order_by("created_at" if status == "new" else "updated_at")[:5]
+        ):
+            if admission_site_parked(candidate.url):
+                continue
+            return candidate
+        return None
+
+    new_site = _pick_site("new")
 
     if new_site is None:
-        failed_site = (
-            Site.objects.filter(status="failed")
-            .exclude(input_urls=[])
-            .order_by("updated_at")
-            .first()
-        )
-        if failed_site is None:
+        new_site = _pick_site("failed")
+        if new_site is None:
             return {
                 "action": "idle",
                 "reason": "no new or failed sites with input_urls",
             }
-        new_site = failed_site
 
     slug = new_site.slug or _generate_slug(new_site.url)
     if new_site.input_urls:

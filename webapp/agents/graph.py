@@ -2783,7 +2783,12 @@ _ACTIVITY_EXTENDABLE_PHASES = frozenset({"code_writer"})
 # a zombie parked mid-LLM-call outlives the grace and still leaks (daemon,
 # reclaimed at task time limit). Prod 1307: the abandoned window's in-flight
 # run_scraper consumed the live writer's draft-run cap.
-_ZOMBIE_JOIN_GRACE_S = float(os.environ.get("ZOMBIE_JOIN_GRACE_S", "60"))
+try:
+    _ZOMBIE_JOIN_GRACE_S = float(os.environ.get("ZOMBIE_JOIN_GRACE_S", "60"))
+except ValueError:
+    _ZOMBIE_JOIN_GRACE_S = 60.0  # [wave-67 review m4] a malformed value must
+    # never crash the agents.graph import — i.e. every worker and web process
+    logger.warning("ZOMBIE_JOIN_GRACE_S is not a number — using 60s")
 
 
 def _writer_invoke_timeout() -> int:
@@ -5955,7 +5960,7 @@ def _decide_strategy(state: ScrapeState) -> dict[str, Any]:
                     == "sitemap"
                 )
                 if (
-                    int(_s2found or 0) == 0
+                    _safe_found_count(_s2found) == 0
                     and str(_s2cov.get("stop_reason") or "") in _ZERO_URL_STOP_REASONS
                     and not _s2_lane_done
                     and str(analysis.get("discovery_lane") or "") != "sitemap"
@@ -6158,6 +6163,43 @@ _REVERIFY_RUNG_PREFIXES = (
 _ZERO_URL_STOP_REASONS = {"empty_render", "empty_first_page", "dedup_flat"}
 
 
+def _should_scaffold(state: dict, template_file: str, draft_path: str) -> bool:
+    """[wave-67 W3] The write-mode scaffold decision, composed.
+
+    Scaffold only when a template is selected AND the existing draft is not
+    already the work we want to keep:
+    - EOW base — same-template draft that PARSES (fix cycles continue it);
+    - [wave-67 review m1] salvage seed — same-template draft that is
+      UNPARSEABLE but substantial (wave-59 strike-2 repair finisher seeds
+      from it; the scaffold must not eat the proven mechanism).
+    """
+    from .draft_safety import draft_parses
+    from .scaffold import is_salvage_seed
+
+    if not template_file:
+        return False
+    if str(state.get("last_writer_template") or "") == template_file and draft_parses(
+        draft_path
+    ):
+        return False  # EOW base — parseable continuation
+    if is_salvage_seed(state, template_file, draft_path):
+        return False  # strike-2 salvage seed — leave it for the finisher
+    return True
+
+
+def _safe_found_count(value: object) -> int:
+    """[wave-67 review M1] Lenient ``found`` coercion — some producers emit
+    ``discovered_urls`` as a LIST (route_after_testing.py:1612 defends the
+    same field). A malformed count must degrade to the pivot's 0-arm, never
+    crash ``_decide_strategy`` at the fix-cycle boundary."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        if isinstance(value, (list, tuple, set, dict)):
+            return len(value)
+        return 0
+
+
 def _transport_reverify_enabled() -> bool:
     try:
         return os.environ.get(
@@ -6264,7 +6306,10 @@ def _reverify_transport(
                     rung, data.get("status_code"), pick, job_id,
                 )
             return analysis, new_tried, None
-        status = int(data.get("status_code") or 0)
+        try:
+            status = int(data.get("status_code") or 0)
+        except (TypeError, ValueError):
+            status = 0  # block-signature without a usable code — log it as 0
         _log_event_row(
             job_id,
             "scraper_analyzer",
@@ -8831,17 +8876,13 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # clears last_writer_template, so the next write mode re-scaffolds.
         _scaffold_active = False
         try:
-            from .draft_safety import draft_parses
             from .scaffold import build_scaffold
 
             _sc_tpl = _select_template_file(state)
             _sc_draft = os.path.join(
                 _get_project_root(), "workspace", slug, "scraper_draft.py"
             )
-            _sc_eow_base = str(state.get("last_writer_template") or "") == _sc_tpl and (
-                draft_parses(_sc_draft)
-            )
-            if _sc_tpl and not _sc_eow_base:
+            if _should_scaffold(state, _sc_tpl, _sc_draft):
                 with open(
                     os.path.join(_get_project_root(), "templates", _sc_tpl),
                     encoding="utf-8",

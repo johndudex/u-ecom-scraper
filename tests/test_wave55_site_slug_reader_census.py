@@ -51,7 +51,9 @@ WALK_ROOTS = ("webapp", "src")
 EXPECTED_UNORDERED = {
     "webapp/agents/graph.py": 1,
     "webapp/scraper/dedupe.py": 1,
-    "webapp/scraper/tasks.py": 2,
+    # [wave-67 Q3] +1: dispatch's micro-lane seed counter reads
+    # Site.input_urls by slug (best-effort; unknown → route main).
+    "webapp/scraper/tasks.py": 3,
     "webapp/scraper/views.py": 2,
     "webapp/scraper/api/extractors.py": 1,
     "webapp/scraper/api/writers.py": 1,
@@ -114,7 +116,8 @@ class TestSiteSlugReaderCensus:
     def test_twelve_non_migration_slug_readers(self):
         ordered, unordered = _collect()
         total = sum(ordered.values()) + sum(unordered.values())
-        assert total == 12, f"expected 12 filter(slug=) readers, found {total}: {ordered} + {unordered}"
+        # [wave-67 Q3] 12 → 13: dispatch's micro-lane seed counter.
+        assert total == 13, f"expected 13 filter(slug=) readers, found {total}: {ordered} + {unordered}"
 
     def test_unordered_readers_are_exactly_the_banked_set(self):
         _, unordered = _collect()

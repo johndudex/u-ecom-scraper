@@ -29,6 +29,9 @@ _STATE_MAP = {
     # [wave-53 candidate 10] Provider-dead park is transient the same way —
     # the beat resumer re-dispatches after the 25-min delay window.
     "provider_dead": "inprogress",
+    # [wave-67 Q4] Admission park is transient too — the 15-min beat re-probe
+    # auto-promotes on any method success (or honestly fails at the 24h TTL).
+    "parked": "inprogress",
     "completed": "scraper_ready",
     "failed": "failed",
     "cancelled": "failed",

@@ -283,6 +283,10 @@ CELERY_TASK_ROUTES = {
     "scraper.tasks.resume_browser_unavailable_jobs": "events",
     # [wave-53 candidate 10] Same reasoning as the park resumer above.
     "scraper.tasks.resume_provider_dead_jobs": "events",
+    # [wave-67 Q4] The admission-park resumer polices the scrape pool the
+    # same way (DB + one out-of-band probe per row) — never queue behind
+    # the jobs it would promote.
+    "scraper.tasks.resume_parked_jobs": "events",
     # [wave-35] Retention purge is maintenance — must not occupy a scrape slot.
     "scraper.tasks.purge_retention": "events",
     # [wave-55 L1] The auto-scheduler tick is the same class of maintenance: it
