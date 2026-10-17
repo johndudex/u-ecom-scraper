@@ -3694,6 +3694,29 @@ def intake_create_job(request):
                 status=422,
             )
 
+    # [wave-67 Q4] Parked-site dedupe: an admission-parked row on this
+    # registrable host (<30min) means the wall was confirmed minutes ago —
+    # a second submission would just queue another doomed job behind it.
+    # 422 with the parked job id; force=1 escapes (dup-modal pattern) and
+    # stamps admission_override so the runtime gate never parks this job.
+    from .admission import admission_parked_dedupe
+
+    _parked = admission_parked_dedupe(url, page_type, input_mode, scope)
+    if _parked and request.POST.get("force") != "1":
+        return JsonResponse(
+            {
+                "error": (
+                    "This site is parked: the admission probe found a wall "
+                    "(captcha / edge block) on every access method. It is "
+                    "re-probed automatically every 15 minutes — or resubmit "
+                    "with force to run anyway."
+                ),
+                "admission_parked": True,
+                "parked_job_id": _parked["parked_job_id"],
+            },
+            status=422,
+        )
+
     job = ScrapeJob.objects.create(
         url=url,
         product_url=url,
@@ -3711,6 +3734,9 @@ def intake_create_job(request):
         skip_approvals=True,  # intake jobs run unattended — skip approval gates
         # Opt-in only — the intake checkbox posts '1' when ticked. [dagster-opt-in]
         dagster_enabled=request.POST.get("dagster_enabled") == "1",
+        # [wave-67 Q4] set only when the dedupe matched and the user forced
+        # through — the runtime admission gate then skips this job.
+        admission_override=bool(_parked),
         user=request.user,
     )
 

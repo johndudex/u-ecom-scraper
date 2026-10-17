@@ -300,6 +300,36 @@ def create_job(request):
             )
 
     scope = str(body.get("scope", "all")).strip() or "all"
+
+    # [wave-67 Q4] Parked-site dedupe — same rule as the intake lane: a
+    # minutes-old admission park on this registrable host means the site is
+    # walled NOW; a second submission would queue another doomed job behind
+    # it. force=true escapes (strict parse, same as site_already_processed)
+    # and stamps admission_override so the runtime gate skips this job.
+    from ..admission import admission_parked_dedupe
+
+    _parked = admission_parked_dedupe(url, content_type, input_mode, scope)
+    if _parked and body.get("force") is not True:
+        import time as _time
+
+        raise errors.ApiError(
+            422,
+            "admission_parked",
+            "This site is parked: the admission probe found a wall on every "
+            "access method. It is re-probed automatically — re-send with "
+            '"force": true to run anyway.',
+            {
+                "parked_job_id": _parked["parked_job_id"],
+                "parked_minutes_ago": max(
+                    0,
+                    int(
+                        (_time.time() - (_parked["parked_at"] or _time.time()))
+                        / 60
+                    ),
+                ),
+            },
+        )
+
     with transaction.atomic():
         job = models.ScrapeJob.objects.create(
             url=url,
@@ -320,6 +350,9 @@ def create_job(request):
             # Opt-in like the intake checkbox ([dagster-opt-in]) — partners post
             # dagster_enabled=true only when they want the asset generated.
             dagster_enabled=bool(body.get("dagster_enabled", False)),
+            # [wave-67 Q4] set only when the dedupe matched and the partner
+            # forced through — the runtime admission gate then skips this job.
+            admission_override=bool(_parked),
             created_via="api",
             user=request.api_user,
         )

@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 _EDGE_BLOCK_RE = re.compile(r"http=(401|403|429|503)\b")
 _CHALLENGE_MARKERS = ("captcha", "akamai")
 
+# [Q4 part 2] A park younger than this means the wall is MINUTES old — both
+# submission lanes refuse a second job behind it (422 + force escape).
+ADMISSION_DEDUPE_WINDOW_S = 30 * 60
+
 
 def _rung_is_challenge(rung: str) -> bool:
     low = str(rung).lower()
@@ -54,3 +58,54 @@ def admission_conviction(probe: dict | None) -> tuple[bool, str]:
         if not _rung_is_challenge(rung):
             return False, f"clean rung: {rung}"
     return True, f"all {len(rungs)} rungs challenged"
+
+
+def admission_parked_dedupe(
+    url: str,
+    page_type: str = "product",
+    input_mode: str = "url_list",
+    scope: str = "all",
+) -> dict | None:
+    """Active admission park on the same registrable host (<30min), else None.
+
+    Both submission lanes call this before creating a job: a fresh park means
+    the wall was confirmed minutes ago, so a second submission would queue
+    another doomed job behind it (the doomed census burned avg 191min of
+    queue per walled job). Host comparator is the pipeline's own
+    ``registrable_of`` rule (wave-32 B3): subdomains + www are the SAME
+    domain. Scope-shape mismatch (page_type/input_mode) degrades to allowed —
+    a walled product site says nothing about the same host's articles lane.
+
+    Returns ``{"parked_job_id", "parked_at", "error_message"}``.
+    """
+    import time
+
+    from src.registrable import registrable_of
+
+    from .models import ScrapeJob
+
+    reg = registrable_of(url)
+    if not reg:
+        return None
+    cutoff = time.time() - ADMISSION_DEDUPE_WINDOW_S
+    # Parks are rare (bounded by the wall rate) — a recent-window scan over
+    # them is cheap; Python-side registrable matching keeps the schema free
+    # of a denormalized host column.
+    candidates = (
+        ScrapeJob.objects.filter(
+            status=ScrapeJob.STATUS_PARKED, last_parked_at__gte=cutoff
+        )
+        .order_by("-last_parked_at")[:50]
+    )
+    for row in candidates:
+        if (
+            registrable_of(row.url) == reg
+            and row.page_type == page_type
+            and row.input_mode == input_mode
+        ):
+            return {
+                "parked_job_id": row.id,
+                "parked_at": row.last_parked_at,
+                "error_message": row.error_message or "",
+            }
+    return None
