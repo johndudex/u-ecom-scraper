@@ -185,6 +185,10 @@ class ScrapeJob(models.Model):
     # submission when the caller forces past a parked-dedupe 422 — the gate
     # never re-judges an explicitly forced submission.
     admission_override = models.BooleanField(default=False)
+    # [wave-67 Q3] Broker queue this job's task was published to ("micro" or
+    # "" = main). Stamp travels WITH celery_task_id in the same atomic
+    # update; the watchdog's micro-stranded rescue discriminates on it.
+    queue_name = models.CharField(max_length=32, blank=True, default="")
 
     site_name = models.CharField(max_length=200, blank=True, default="")
     platform = models.CharField(max_length=100, blank=True, default="")

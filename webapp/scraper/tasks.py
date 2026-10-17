@@ -31,6 +31,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from . import lease_watch
+from .micro_lane import MICRO_QUEUE, _micro_worker_alive, route_queue_for_job
 from .models import (
     _TERMINAL_JOB_STATUSES,
     Approval,
@@ -1358,17 +1359,64 @@ def dispatch_scrape_job(job_id: int, **kwargs) -> str:
         )
         return ""
     task_id = str(uuid4())
-    ScrapeJob.objects.filter(pk=job_id).update(celery_task_id=task_id)
+    # [wave-67 Q3] Micro-lane route decided at this mandated choke point:
+    # url_list with a known, tiny seed list AND a fresh micro-worker
+    # heartbeat → "micro"; every miss (mode, unknown count, oversize, dead
+    # heartbeat) → "" = main queue, today's behavior. Static task_routes
+    # cannot see the payload, so the mapping lives here where the job row is
+    # at hand and the consumer guard is testable.
+    _route = ""
     try:
-        run_scrape_task.apply_async(
-            args=(job_id,), kwargs=kwargs, task_id=task_id
+        _job_row = (
+            ScrapeJob.objects.filter(pk=job_id)
+            .only("id", "url", "input_mode")
+            .first()
         )
+        _route = route_queue_for_job(
+            (_job_row.input_mode if _job_row else None),
+            _url_list_seed_count(_job_row),
+        )
+    except Exception as _route_exc:  # routing must never block a dispatch
+        logger.warning("Job %d: micro-lane route skipped: %s", job_id, _route_exc)
+        _route = ""
+    ScrapeJob.objects.filter(pk=job_id).update(
+        celery_task_id=task_id, queue_name=_route
+    )
+    try:
+        if _route:
+            run_scrape_task.apply_async(
+                args=(job_id,), kwargs=kwargs, task_id=task_id, queue=_route
+            )
+        else:
+            run_scrape_task.apply_async(
+                args=(job_id,), kwargs=kwargs, task_id=task_id
+            )
     except Exception:
         ScrapeJob.objects.filter(pk=job_id, celery_task_id=task_id).update(
-            celery_task_id=""
+            celery_task_id="", queue_name=""
         )
         raise
     return task_id
+
+
+def _url_list_seed_count(job: ScrapeJob | None) -> int | None:
+    """[wave-67 Q3] Seed count for the micro-lane predicate, DB-side.
+
+    ``Site.input_urls`` is the row-mirror of the FM's input_urls.json
+    (kept in sync by the model's save hook), so no file I/O lands on the
+    dispatch path. No usable site/list → None → route main (degrade).
+    """
+    if job is None or (job.input_mode or "") != "url_list":
+        return None
+    try:
+        from .models import Site
+
+        site = Site.objects.filter(slug=_generate_slug(job.url or "")).first()
+        urls = (site.input_urls if site else None) or []
+        return len(urls) if urls else None
+    except Exception as exc:
+        logger.debug("Job %s: seed count unavailable: %s", job.id, exc)
+        return None
 
 
 def _reuse_eligible(job: ScrapeJob) -> bool:
@@ -5444,6 +5492,75 @@ def cleanup_stuck_jobs() -> None:
         )
     if failed:
         logger.warning("Stuck-job watchdog: marked %d job(s) as failed", failed)
+    # [wave-67 Q3] The micro lane's consumer-guard inverse: a worker that
+    # died AFTER tasks were published to its queue. Rows stranded there are
+    # invisible to the abandoned-PENDING sweep (their task id is stamped) —
+    # this arm owns them.
+    _rescue_micro_stranded_jobs()
+
+
+MICRO_RESCUE_BATCH = 5
+
+
+def _rescue_micro_stranded_jobs() -> None:
+    """[wave-67 Q3] Re-publish tasks stranded in the micro queue to main.
+
+    Fires only when the micro heartbeat is STALE (dead worker — a live one
+    owns its queue). Each stranded row is rescued under a FRESH task id,
+    stamped on the row atomically BEFORE the re-publish: the stale message,
+    if a zombie later consumes it, now carries an id that mismatches the
+    row at the wave-15 entry claim ("second, different dispatch") and is
+    discarded — double-delivery is impossible by construction. A failed
+    re-publish leaves the row exactly as found (still micro-stamped) for
+    the next tick.
+    """
+    if _micro_worker_alive():
+        return
+    stranded = list(
+        ScrapeJob.objects.filter(
+            status=ScrapeJob.STATUS_PENDING,
+            queue_name=MICRO_QUEUE,
+        )
+        .exclude(celery_task_id="")
+        .order_by("id")[:MICRO_RESCUE_BATCH]
+    )
+    if not stranded:
+        return
+    rescued = 0
+    for job in stranded:
+        old_id = job.celery_task_id
+        new_id = str(uuid4())
+        stamped = ScrapeJob.objects.filter(
+            pk=job.pk,
+            queue_name=MICRO_QUEUE,
+            celery_task_id=old_id,
+        ).update(celery_task_id=new_id, queue_name="")
+        if not stamped:
+            continue  # lost the race — next tick re-reads the row
+        try:
+            run_scrape_task.apply_async(args=(job.id,), task_id=new_id)
+        except Exception as exc:
+            ScrapeJob.objects.filter(
+                pk=job.pk, celery_task_id=new_id
+            ).update(celery_task_id=old_id, queue_name=MICRO_QUEUE)
+            logger.warning(
+                "Job %d: micro-stranded rescue re-publish failed (%s) — "
+                "row kept micro-stamped for the next tick",
+                job.id, exc,
+            )
+            continue
+        rescued += 1
+        logger.warning(
+            "[MICRO-QUEUE-STRANDED] Job %d re-published to the main queue "
+            "under a fresh task id (stale micro heartbeat; old message %s "
+            "renders inert at the entry claim)",
+            job.id, old_id,
+        )
+    if rescued:
+        logger.warning(
+            "Micro-stranded rescue: re-queued %d job(s) to main "
+            "([wave-67 Q3])", rescued,
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
