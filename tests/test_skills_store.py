@@ -188,3 +188,75 @@ class TestCreateSkill:
     def test_reserved_name_rejected(self):
         r = store.create_skill("impeccable", "d", "b")
         assert not r["ok"]
+
+
+class TestSeedStampContract:
+    """[wave-67 gate fix] The wave-55 FM contract (template_path_anchor)
+    requires EVERY FM skill to carry a .seed.yaml — seed_from_image cannot
+    tell stale from learned otherwise. create_skill gave birth UNSTAMPED, so
+    every agent-created skill was born unclassifiable (6 accumulated in the
+    local mirror before this fix). Birth stamps the body; seed heals the
+    pre-stamp-era population."""
+
+    def test_create_skill_stamps_the_body(self):
+        import hashlib
+
+        state = {}
+        art = _fm_stub(state)
+        art.list_keys = mock.Mock(return_value=[])
+        with _PkgAttrPatch(art):
+            store._invalidate_snapshot()
+            r = store.create_skill("stamp-birth-skill", "desc", "the body")
+            assert r["ok"], r
+            stamp_key = "skills/stamp-birth-skill/.seed.yaml"
+            assert stamp_key in state, "create_skill left the skill unsealed"
+            stamp = __import__("json").loads(state[stamp_key])
+            body = state["skills/stamp-birth-skill/SKILL.md"]
+            assert stamp["sha256"] == hashlib.sha256(body.encode()).hexdigest()
+
+    def test_seed_heals_unstamped_fm_skills(self):
+        import hashlib
+        import json as _json
+
+        from pathlib import Path
+
+        state = {
+            "skills/orphan-x/SKILL.md": "---\nname: orphan-x\n---\n\norphan body\n",
+        }
+        art = _fm_stub(state)
+        art.list_keys = mock.Mock(return_value=list(state.keys()))
+        image = Path(
+            __import__("tempfile").mkdtemp()
+        ) / "img" / "fresh-one"
+        image.mkdir(parents=True)
+        (image / "SKILL.md").write_text(
+            "---\nname: fresh-one\n---\n\nfresh baseline\n", encoding="utf-8"
+        )
+        with _PkgAttrPatch(art):
+            store._invalidate_snapshot()
+            with mock.patch.object(store, "_image_skills_dir", return_value=image.parent):
+                stats = store.seed_from_image(git_sha="testsha")
+            assert "orphan-x" in stats.get("healed", []), stats
+            stamp = _json.loads(state["skills/orphan-x/.seed.yaml"])
+            body = state["skills/orphan-x/SKILL.md"]
+            assert stamp["sha256"] == hashlib.sha256(body.encode()).hexdigest()
+            assert "fresh-one" in stats["seeded"]
+
+    def test_append_leaves_the_stamp_stale(self):
+        """Staleness is the SIGNAL (kept_learned arm) — an append must not
+        refresh the birth stamp."""
+        import json as _json
+
+        state = {}
+        art = _fm_stub(state)
+        art.list_keys = mock.Mock(return_value=[])
+        with _PkgAttrPatch(art):
+            store._invalidate_snapshot()
+            assert store.create_skill("append-stale-skill", "d", "base")["ok"]
+            before = _json.loads(state["skills/append-stale-skill/.seed.yaml"])
+            r = store.append_learned(
+                "append-stale-skill", "T1", "src", "app", "learned text"
+            )
+            assert r["ok"], r
+            after = _json.loads(state["skills/append-stale-skill/.seed.yaml"])
+            assert after == before, "append refreshed the stamp — staleness is the signal"

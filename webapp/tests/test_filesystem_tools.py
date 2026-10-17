@@ -69,10 +69,17 @@ class TestSearchContentOnFiles:
 
 class TestReadFilePaging:
     def test_oversized_file_mentions_offset(self, ws):
+        # [wave-67 gate fix] Re-pinned to the current contract: an UNTARGETED
+        # oversized read returns head+tail with the wave-25 W25-a SNIPPED
+        # marker (job 404: sequential paging burned ~100 calls per draft) —
+        # the old sequential "TRUNCATED … re-call with offset" shape now
+        # applies only to targeted windows (offset reads, pinned below).
         rf = _tools(ws)["read_file"]
         out = rf.invoke({"path": str(ws / "templates" / "big_template.py")})
-        assert "TRUNCATED" in out
-        assert "offset" in out
+        assert "SNIPPED" in out
+        assert "offset=" in out          # the marker still names the pager
+        assert "def snippet_0():" in out  # head present
+        assert "def snippet_3999():" in out  # tail present
 
     def test_offset_reads_the_later_portion(self, ws):
         rf = _tools(ws)["read_file"]

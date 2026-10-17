@@ -46,12 +46,39 @@ class TestTruncation(TestCase):
         kept = _run(msgs)
         self.assertEqual(len(kept), len(msgs))
 
-    # ── (A) tool_calls counted in budget ─────────────────────────────────────
-    def test_tool_calls_counted_so_step2_fires(self):
-        msgs = [HumanMessage(content="seed"), _big_tool_call(200_000), ToolMessage(content="ok", tool_call_id="call_1")]
+    # ── (A) big write_file args never ride the history ──────────────────────
+    def test_big_history_args_elided_so_the_budget_fits(self):
+        # [wave-67 gate fix] Re-pinned for the CURRENT contract. The old shape
+        # ("200k tool_call dropped by the budget walk") is superseded twice
+        # over: wave-58 2b ELIDES args older than the latest tool-call turn
+        # before any budget math (only the newest turn keeps full args — the
+        # writer reads its own latest edit from history), and wave-59 C1's
+        # hard floor (newest 6 regardless of budget) would resurrect a
+        # latest-turn drop anyway. What protects the budget today is the
+        # elision — pin THAT.
+        msgs = [HumanMessage(content="seed")]
+        msgs.append(_big_tool_call(200_000, call_id="call_1"))
+        msgs.append(ToolMessage(content="ok", tool_call_id="call_1"))
+        for i in range(7):
+            cid = f"small{i}"
+            msgs.append(AIMessage(content="", tool_calls=[{"name": "note", "args": {"s": "y" * 1_000}, "id": cid}]))
+            msgs.append(ToolMessage(content="ok", tool_call_id=cid))
         kept = _run(msgs)
         self.assertIn(HumanMessage, [type(m) for m in kept])  # seed retained
-        self.assertLess(len(kept), len(msgs))                  # Step 2 fired
+        ai = [m for m in kept if isinstance(m, AIMessage)]
+        big = next(m for m in ai if any(
+            isinstance(tc, dict) and tc.get("id") == "call_1"
+            for tc in (m.tool_calls or [])
+        ))
+        big_arg = big.tool_calls[0]["args"]["content"]
+        self.assertIn("[elided 200000 chars", big_arg)         # stub, not the body
+        self.assertLess(len(big_arg), 400)
+        latest = next(m for m in ai if any(
+            isinstance(tc, dict) and tc.get("id") == "small6"
+            for tc in (m.tool_calls or [])
+        ))
+        # the LATEST tool-call turn keeps its full args (elision-exempt)
+        self.assertEqual(latest.tool_calls[0]["args"]["s"], "y" * 1_000)
         _assert_pair_safe(kept)
 
     # ── seed retained AND never capped ───────────────────────────────────────
@@ -73,11 +100,22 @@ class TestTruncation(TestCase):
         self.assertEqual(len(seeds[0].content), 20_000)  # NOT capped to 8000
 
     def test_non_seed_message_IS_capped(self):
-        big = ToolMessage(content="B" * 20_000, tool_call_id="c1")
+        # [wave-67 gate fix] Sized for the CURRENT tool cap: tool RESULT
+        # messages cap at LLM_TRUNCATION_TOOL_MSG_CAP (default 24000) since
+        # wave-23 W23-3 (the 22-read paging spiral) — a 20k body under that
+        # cap passes through untouched, which the old assertion treated as a
+        # failure. 30k must land capped.
+        from agents.subagents import _tool_msg_cap
+
+        big = ToolMessage(content="B" * 30_000, tool_call_id="c1")
         msgs = [HumanMessage(content="seed"), AIMessage(content="", tool_calls=[{"name": "t", "args": {}, "id": "c1"}]), big]
         kept = _run(msgs)
         tools = [m for m in kept if isinstance(m, ToolMessage)]
-        self.assertTrue(any(len(m.content) < 20_000 for m in tools))  # capped to ~8000
+        self.assertTrue(tools)
+        for m in tools:
+            self.assertLessEqual(
+                len(m.content), _tool_msg_cap() + 200
+            )  # head+tail preview around the cap, never the full 30k
 
     def test_seed_not_duplicated(self):
         msgs = [HumanMessage(content="seed"), _big_tool_call(200_000, call_id="c1"), ToolMessage(content="ok", tool_call_id="c1")]

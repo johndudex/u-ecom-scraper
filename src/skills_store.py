@@ -297,6 +297,22 @@ def append_learned(name: str, title: str, source: str, applicability: str, body:
     return {"ok": True, "skill": _name, "appended": True}
 
 
+def _stamp_skill(name: str, content: str, git_sha: str = "") -> None:
+    """Write the .seed.yaml bookkeeping for a body just written.
+
+    [wave-67 gate fix] create_skill gave birth UNSTAMPED — the wave-55 FM
+    contract (test_wave55_template_path_anchor) then flagged every
+    agent-created skill as unsealed: seed_from_image can never tell stale
+    from learned without a stamp. Birth = clean baseline; stamp it.
+    """
+    import src.artifacts as artifacts
+
+    artifacts.write_text(
+        _SEED_KEY.format(name=name),
+        json.dumps({"sha256": _sha256_text(content), "git": git_sha, "at": int(time.time())}),
+    )
+
+
 def create_skill(name: str, description: str, body: str, *, actor: str = "") -> dict:
     """Create a brand-new skill. Fails if it already exists anywhere."""
     _name = _validate_name(name)
@@ -308,8 +324,10 @@ def create_skill(name: str, description: str, body: str, *, actor: str = "") -> 
         return {"ok": False, "error": f"'{_name}' is reserved (image-only)"}
     front = "---\nname: {n}\ndescription: {d}\n---\n\n".format(
         n=_name, d=(description or _name).replace("\n", " ").strip())
+    content = front + (body or "").rstrip() + "\n"
     with _skills_lock():
-        _fm_write(_name, front + (body or "").rstrip() + "\n")
+        _fm_write(_name, content)
+        _stamp_skill(_name, content)
         _audit("create", _name, description[:80], actor)
         _invalidate_snapshot()
     return {"ok": True, "skill": _name}
@@ -402,7 +420,7 @@ def seed_from_image(git_sha: str = "") -> dict:
     import hashlib
 
     base = _image_skills_dir()
-    stats = {"seeded": [], "refreshed": [], "kept_learned": [], "errors": []}
+    stats = {"seeded": [], "refreshed": [], "kept_learned": [], "healed": [], "errors": []}
     if not base.is_dir():
         stats["errors"].append("no image skills dir")
         return stats
@@ -441,10 +459,33 @@ def seed_from_image(git_sha: str = "") -> dict:
                 stats["kept_learned"].append(name)
         except Exception as exc:
             stats["errors"].append(f"{name}: {exc}")
+
+    # [wave-67 gate fix] Heal pre-stamp-era skills: skills created by
+    # create_skill before birth-stamping existed carry no .seed.yaml, and
+    # seed_from_image can never classify them (the wave-55 contract calls
+    # them "unsealed"). Agent-created skills have no image counterpart —
+    # their body AS IT STANDS is the baseline, so stamp it. Learned-tail
+    # skills are unaffected: append_learned only touches image-seeded
+    # (already stamped) skills, and its staleness is the kept_learned signal.
+    try:
+        import src.artifacts as _heal_art
+
+        for key in _heal_art.list_keys("skills/"):
+            if not key.endswith("/SKILL.md"):
+                continue
+            name = key.split("/")[1]
+            if _heal_art.exists(_SEED_KEY.format(name=name)):
+                continue
+            _stamp_skill(name, _heal_art.read_text(key), git_sha)
+            stats["healed"].append(name)
+    except Exception as exc:
+        stats["errors"].append(f"heal walk: {exc}")
+
     logger.info(
-        "skills_store seed: %d seeded, %d refreshed, %d kept-learned, %d errors",
+        "skills_store seed: %d seeded, %d refreshed, %d kept-learned, "
+        "%d healed, %d errors",
         len(stats["seeded"]), len(stats["refreshed"]),
-        len(stats["kept_learned"]), len(stats["errors"]),
+        len(stats["kept_learned"]), len(stats["healed"]), len(stats["errors"]),
     )
     return stats
 

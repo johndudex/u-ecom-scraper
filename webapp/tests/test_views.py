@@ -360,14 +360,25 @@ class TestAdminJobVisibility(TestCase):
         self.assertIn(self.job.id, ids)
         self.assertIn(self.other_job.id, ids)
 
-    def test_regular_intake_jobs_lists_own_only(self):
+    def test_regular_intake_jobs_lists_shared_team_view(self):
+        # [wave-67 gate fix] Re-pinned to the SHIPPED contract: 09cfc81
+        # (2026-09-06) made the intake library a shared team view — every
+        # user sees all jobs, ?user=<username> narrows by owner (the deep
+        # contract lives in tests/test_intake_jobs_cross_user.py). The old
+        # own-jobs-only pin predates that product change and has been red
+        # since. Owner-field hiding (admin-only) is pinned above.
         c = Client()
         c.force_login(self.owner)
         resp = c.get(reverse("intake_jobs"))
         self.assertEqual(resp.status_code, 200)
         ids = {j["id"] for j in resp.json()["jobs"]}
         self.assertIn(self.job.id, ids)
-        self.assertNotIn(self.other_job.id, ids)
+        self.assertIn(self.other_job.id, ids)  # shared team view
+        resp = c.get(reverse("intake_jobs"), {"user": "owner"})
+        self.assertEqual(resp.status_code, 200)
+        ids = {j["id"] for j in resp.json()["jobs"]}
+        self.assertIn(self.job.id, ids)
+        self.assertNotIn(self.other_job.id, ids)  # ?user= still narrows
 
 
 class TestIntakeValidateSchemaView(TestCase):
