@@ -2775,6 +2775,14 @@ def _tester_invoke_timeout() -> int:
 # browser runs; extension would blur that contract).
 _ACTIVITY_EXTENDABLE_PHASES = frozenset({"code_writer"})
 
+# [wave-67 L3] Grace the abandon arm waits after latching a zombie, so the
+# latch can kill it at its NEXT tool boundary (the refusal propagates out of
+# agent.invoke and the thread exits) before the pipeline moves on. Bounded —
+# a zombie parked mid-LLM-call outlives the grace and still leaks (daemon,
+# reclaimed at task time limit). Prod 1307: the abandoned window's in-flight
+# run_scraper consumed the live writer's draft-run cap.
+_ZOMBIE_JOIN_GRACE_S = float(os.environ.get("ZOMBIE_JOIN_GRACE_S", "60"))
+
 
 def _writer_invoke_timeout() -> int:
     """[wave-30 W30-1] The code_writer's wall clock, per the tester idiom.
@@ -3866,6 +3874,35 @@ def _invoke_agent_with_timeout(
         # global flag alone was re-armed by the very next set_tool_context
         # (prod 395: zombie edit_file 2s into the tester's run).
         mark_invocation_cancelled(phase, invocation_id=invocation_id)
+        # [wave-67 L3] Join the zombie OFF the hot path: a daemon reaper waits
+        # a bounded grace for the latch to kill the zombie at its NEXT tool
+        # boundary (the refusal propagates out of agent.invoke) and reaps the
+        # thread. An INLINE join here would block the abandon path on a zombie
+        # that cannot die until the pipeline moves on (circular wait — the
+        # next window needs the return). Either way the zombie's remaining
+        # tool calls are refused (no draft-run budget burn, no file writes —
+        # 1307 s209); the reaper only bounds the thread's lifetime and says
+        # so loudly when the grace is outlived.
+        def _reap_zombie() -> None:
+            try:
+                thread.join(timeout=_ZOMBIE_JOIN_GRACE_S)
+                if thread.is_alive():
+                    logger.warning(
+                        "_invoke_agent_with_timeout[%s]: zombie outlived the "
+                        "%.0fs join grace — still latched (tools refuse), "
+                        "leaks until the task time limit (job %s)",
+                        phase, _ZOMBIE_JOIN_GRACE_S, job_id,
+                    )
+            except Exception as _join_exc:
+                logger.warning(
+                    "_invoke_agent_with_timeout[%s]: zombie join failed "
+                    "(job %s): %s", phase, job_id, _join_exc,
+                )
+
+        threading.Thread(
+            target=_reap_zombie, daemon=True,
+            name=f"zombie-reaper-{phase}-{job_id}",
+        ).start()
         # [wave-40 T11] The abandoned thread cannot be killed either — it keeps
         # walking (and can re-create a deleted workspace via run_scraper's
         # makedirs), so it must stay counted against workspace disposal.
