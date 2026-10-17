@@ -1319,6 +1319,9 @@ PENDING_REDISPATCH_CAP = 2
 # [wave-15 R1] How long a claimed-but-never-started row may sit before the
 # stuck-job watchdog fails it on first sighting (see cleanup_stuck_jobs).
 PRE_GRAPH_FAIL_GRACE_SECONDS = 300
+# [wave-67 Q5] Pre-graph auto re-drives before the honest fast-fail wins
+# (2-strikes: a dispatch path that never reaches the graph is systemic).
+PRE_GRAPH_REDRIVE_CAP = 2
 
 
 def dispatch_scrape_job(job_id: int, **kwargs) -> str:
@@ -1482,13 +1485,17 @@ WORKER_ALIVE_INTERVAL_S = 60
 WORKER_ALIVE_TTL_S = 180
 
 
+def _worker_alive_key(job_id: int) -> str:
+    return f"scraper:worker-alive:{job_id}"
+
+
 def _write_worker_alive(job_id: int) -> None:
     """Best-effort Redis liveness write — a dead broker must never kill the
     beat (the exec-lock renew loop owns lease semantics; this is telemetry)."""
     try:
         store = _RedisSetnxStore.from_broker_url()
         store._client_ref.set(
-            f"scraper:worker-alive:{job_id}",
+            _worker_alive_key(job_id),
             f"{timezone.now().isoformat()}|pid={os.getpid()}",
             ex=WORKER_ALIVE_TTL_S,
         )
@@ -1497,6 +1504,18 @@ def _write_worker_alive(job_id: int) -> None:
             "Job %d: worker-alive key write failed (telemetry only): %s",
             job_id, exc,
         )
+
+
+def _worker_alive_recent(job_id: int) -> bool:
+    """[wave-67 Q5] True when the T1 beat key is live — i.e. a worker child
+    exists RIGHT NOW (the first beat is synchronous at claim, so a child
+    between claim and graph start is visible here even though celery's
+    inspect may not see it). Redis-dead → False (no evidence ≠ live)."""
+    try:
+        store = _RedisSetnxStore.from_broker_url()
+        return bool(store._client_ref.exists(_worker_alive_key(job_id)))
+    except Exception:
+        return False
 
 
 def _worker_alive_loop(job_id: int, stop: threading.Event) -> None:
@@ -1762,6 +1781,7 @@ def _run_graph_job(job: ScrapeJob, rescrape: bool = False, force_full: bool = Fa
             status=ScrapeJob.STATUS_RUNNING,
             started_at=_started_at,
             graph_thread_id=thread_id,
+            redrive_count=0,  # [wave-67 Q5] graph reached — pre-graph counter done
         )
     )
     if not stamped:
@@ -4835,6 +4855,58 @@ def _absent_error_msg(task_id: str, idle_minutes: int) -> str:
     )
 
 
+def _redrive_pre_graph_job(job: ScrapeJob, task_id: str) -> bool:
+    """[wave-67 Q5] Re-queue a provably pre-graph dead child: atomic
+    RUNNING→PENDING (a live re-claim wins the race), counter bumped with F(),
+    stale task id revoked + cleared (restores the redispatch sweep's ""
+    signature), then re-dispatch through the standard helper. A broker hiccup
+    on the dispatch leaves a clean PENDING/"" row the sweep owns — never a
+    crash."""
+    from django.db.models import F
+
+    n = job.redrive_count + 1
+    updated = ScrapeJob.objects.filter(
+        id=job.id, status=ScrapeJob.STATUS_RUNNING
+    ).update(
+        status=ScrapeJob.STATUS_PENDING,
+        redrive_count=F("redrive_count") + 1,
+        celery_task_id="",
+        started_at=None,
+        completed_at=None,
+        error_message=(
+            f"[auto re-drive {n}/{PRE_GRAPH_REDRIVE_CAP}] worker died before "
+            f"graph start (no logs, task provably gone) — re-queued "
+            f"automatically."
+        ),
+    )
+    if not updated:
+        logger.warning(
+            "Stuck job %d: re-drive lost the race (row no longer RUNNING) — "
+            "skipping", job.id,
+        )
+        return False
+    if task_id:
+        try:
+            from celery import current_app
+
+            current_app.control.revoke(task_id, terminate=True, signal="SIGKILL")
+        except Exception as exc:
+            logger.warning("Stuck job %d: re-drive revoke failed: %s", job.id, exc)
+    logger.warning(
+        "Stuck job %d: pre-graph auto re-drive %d/%d (task %s provably gone, "
+        "zero graph activity) — re-queued PENDING",
+        job.id, n, PRE_GRAPH_REDRIVE_CAP, task_id or "n/a",
+    )
+    try:
+        dispatch_scrape_job(job.id)
+    except Exception as exc:
+        logger.error(
+            "Stuck job %d: re-drive dispatch failed (%s) — the redispatch "
+            "sweep owns the clean PENDING row", job.id, exc,
+        )
+    return True
+
+
 @shared_task
 def cleanup_stuck_jobs() -> None:
     """Detect and fail jobs whose worker has crashed (no recent activity).
@@ -4877,6 +4949,7 @@ def cleanup_stuck_jobs() -> None:
         return
 
     failed = 0
+    redriven = 0
     _exec_lock_for_watchdog = JobExecutionLock()
     for job in stuck_jobs:
         _task_id = getattr(job, "celery_task_id", "") or ""
@@ -4940,21 +5013,45 @@ def cleanup_stuck_jobs() -> None:
             )
             continue
         if _pre_graph:
-            error_msg = (
-                f"Job was claimed by celery task {_task_id} but never started "
-                f"the graph (no started_at and no session logs after "
-                f"{PRE_GRAPH_FAIL_GRACE_SECONDS}s grace): the worker process "
-                f"died between the dispatch claim and graph start. Failed by "
-                f"the stuck-job watchdog (pre-graph fast-fail)."
-            )
-            logger.error(
-                "Stuck job %d: pre-graph fast-fail (age %ds, task %s)",
-                job.id,
-                _pre_graph_age,
-                _task_id,
-            )
-            _liveness = "pre-graph"
-            idle_minutes = _pre_graph_age // 60
+            # [wave-67 Q5] The T1 belt first: a fresh worker-alive beat means
+            # a LIVE child the celery inspect cannot see between the claim and
+            # the started_at stamp (the 1222 shape) — keep it.
+            if _worker_alive_recent(job.id):
+                logger.warning(
+                    "Stuck job %d: pre-graph shaped but the worker-alive beat "
+                    "is fresh — a live child, keeping it",
+                    job.id,
+                )
+                continue
+            # [wave-67 Q5] A provably-absent child with ZERO graph activity is
+            # structurally safe to re-drive: zero nodes ran, so there is no
+            # checkpoint to corrupt and no scrape subprocess to orphan (1396:
+            # 3.5h of queue spent on a child that died seconds after the
+            # claim). Re-queue PENDING — cap 2, then the honest fast-fail
+            # keeps its verdict.
+            if job.redrive_count >= PRE_GRAPH_REDRIVE_CAP:
+                error_msg = (
+                    f"Job was claimed by celery task {_task_id} but never "
+                    f"started the graph (no started_at and no session logs "
+                    f"after {PRE_GRAPH_FAIL_GRACE_SECONDS}s grace); "
+                    f"{PRE_GRAPH_REDRIVE_CAP} automatic pre-graph re-drives "
+                    f"did not reach graph start. Failed by the stuck-job "
+                    f"watchdog (pre-graph, re-drives exhausted)."
+                )
+                logger.error(
+                    "Stuck job %d: pre-graph fast-fail (age %ds, task %s, "
+                    "re-drives exhausted at cap %d)",
+                    job.id,
+                    _pre_graph_age,
+                    _task_id,
+                    PRE_GRAPH_REDRIVE_CAP,
+                )
+                _liveness = "pre-graph"
+                idle_minutes = _pre_graph_age // 60
+            else:
+                if _redrive_pre_graph_job(job, _task_id):
+                    redriven += 1
+                continue
         else:
             latest_activity_qs = (
                 SessionLog.objects
@@ -5119,6 +5216,11 @@ def cleanup_stuck_jobs() -> None:
         _fail_stuck_job(job, _task_id, error_msg)
         failed += 1
 
+    if redriven:
+        logger.warning(
+            "Stuck-job watchdog: re-drove %d pre-graph dead-child job(s) "
+            "([wave-67 Q5])", redriven,
+        )
     if failed:
         logger.warning("Stuck-job watchdog: marked %d job(s) as failed", failed)
 

@@ -167,6 +167,12 @@ class ScrapeJob(models.Model):
     # (tasks.redispatch_abandoned_pending). Claimed with F() increment so two
     # racing sweeps can't both fire a republish; cap = PENDING_REDISPATCH_CAP.
     redispatch_count = models.IntegerField(default=0)
+    # [wave-67 Q5] Pre-graph re-drives spent by the stuck-job watchdog
+    # (cleanup_stuck_jobs): a claimed child that provably died before graph
+    # start is re-queued PENDING instead of failed — cap 2, then honest
+    # FAILED. Reset to 0 by the graph-start stamp (reaching the graph proves
+    # the dispatch path works).
+    redrive_count = models.IntegerField(default=0)
 
     site_name = models.CharField(max_length=200, blank=True, default="")
     platform = models.CharField(max_length=100, blank=True, default="")

@@ -285,8 +285,12 @@ class TestRunningStampGuard:
         )
 
         # Now the honest corpse shape: nothing anywhere owns the task.
+        # [wave-67 Q5] the re-drive cap is spent so this pass delivers the
+        # FAILED verdict the stamp-refusal guard needs (a first death would
+        # re-queue PENDING instead — T1's worker-alive belt covers the
+        # live-child window the probe can't see).
         ScrapeJob.objects.filter(pk=job.pk).update(
-            status=ScrapeJob.STATUS_RUNNING, started_at=None
+            status=ScrapeJob.STATUS_RUNNING, started_at=None, redrive_count=2
         )
         _set_inspect(
             monkeypatch, {"celery-worker@railway": [{"id": "other-999"}]}
@@ -294,7 +298,7 @@ class TestRunningStampGuard:
         _run_watchdog()
         job.refresh_from_db()
         assert job.status == ScrapeJob.STATUS_FAILED
-        assert "pre-graph fast-fail" in (job.error_message or "")
+        assert "re-drives exhausted" in (job.error_message or "")
 
         wt._run_graph_job(job)
         job.refresh_from_db()
@@ -358,10 +362,14 @@ class TestPreGraphDiscriminator:
     @pytest.mark.django_db
     def test_a_dead_child_still_fast_fails(self, monkeypatch):
         """The arm's original purpose stands: a worker that died between the
-        claim and graph start owns no task, so absence is still a verdict."""
+        claim and graph start owns no task, so absence is still a verdict —
+        [wave-67 Q5] for a first death the verdict is now a PENDING re-drive
+        (see test_wave67_q5_predrive); with the re-drive cap exhausted the
+        honest fast-fail keeps the corpse."""
         from scraper.models import ScrapeJob
 
         job = _make_claimed_job()
+        ScrapeJob.objects.filter(pk=job.pk).update(redrive_count=2)
         _set_inspect(
             monkeypatch, {"celery-worker@railway": [{"id": "other-999"}]}
         )
@@ -370,7 +378,7 @@ class TestPreGraphDiscriminator:
 
         job.refresh_from_db()
         assert job.status == ScrapeJob.STATUS_FAILED
-        assert "pre-graph fast-fail" in (job.error_message or "")
+        assert "re-drives exhausted" in (job.error_message or "")
         assert "never started" in (job.error_message or "")
 
 

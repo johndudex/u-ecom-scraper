@@ -375,12 +375,15 @@ class TestPreGraphFastFail:
 
     @pytest.mark.django_db
     def test_claimed_never_started_row_fails_fast(self, monkeypatch):
+        """[wave-67 Q5] A first pre-graph death re-drives (cap 2); the
+        fast-fail verdict below is what a re-drives-exhausted corpse gets."""
         from scraper.models import ScrapeJob
 
         import scraper.tasks as wt
 
         job = _make_job(status=ScrapeJob.STATUS_RUNNING, celery_task_id="claimed")
         _backdate(job, 10)  # well past the 300s grace, well short of 30 min
+        ScrapeJob.objects.filter(pk=job.pk).update(redrive_count=2)
         # [wave-55 H2 job-1222] the shape is the candidate set, the probe is
         # the verdict — absence is what makes this a corpse (a live child
         # reporting ACTIVE keeps waiting; see test_wave55_watchdog_guards).
@@ -388,7 +391,7 @@ class TestPreGraphFastFail:
         self._run_watchdog(monkeypatch)
         job.refresh_from_db()
         assert job.status == ScrapeJob.STATUS_FAILED
-        assert "pre-graph fast-fail" in (job.error_message or "")
+        assert "re-drives exhausted" in (job.error_message or "")
         assert "never started" in (job.error_message or "")
 
     @pytest.mark.django_db
