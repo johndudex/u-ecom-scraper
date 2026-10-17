@@ -9046,6 +9046,76 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                     if update.get("writer_recursion_deaths") is not None
                     else state.get("writer_recursion_deaths") or 0
                 )
+                # [wave-67 W1] Converge-on-complete + finisher handoff: a
+                # FIRST wall-clock death that left a PARSEABLE draft is a
+                # converge candidate — hand the bounded DRAFT-FINISHER the
+                # verification pass before the test ladder (1372: draft FINAL
+                # at 12:38, window still ran to 2700s expiry; 1368: a full
+                # 45min re-window duplicated what the finisher verified in
+                # 1min with zero edits). Guards (plan W1, all four): the
+                # tester stays SOLE verdict authority (a salvage rides the
+                # normal usable-draft path); converge artifacts stay
+                # job-generation-scoped (the finisher snapshots
+                # scraper-draft-{job_id}.py) and the arm is refused while
+                # draft_mutated_during_test is live; no converge while a
+                # repair loop is mid-flight; ships after L1's lease
+                # semantics. Recursion deaths keep their own routing; the
+                # arm fires once per job.
+                if (
+                    not _writer_recursion_death(_cw_err, _cw_class)
+                    and _wc + _rec_deaths == 1
+                    and int(state.get("test_retry_count") or 0) == 0
+                    and not state.get("draft_mutated_during_test")
+                    and not state.get("writer_converge_attempted")
+                    # "valid on-disk draft" is the trigger verbatim — an
+                    # unparsable draft is a rewrite case, not a verification
+                    # case (the finisher's own gate would refuse it).
+                    and draft_parses(os.path.join(
+                        _get_project_root(), "workspace", slug,
+                        "scraper_draft.py"))
+                ):
+                    update["writer_converge_attempted"] = True
+                    _log_event_row(
+                        job_id, "code_writer",
+                        "[WRITER-CONVERGE] first window death with a parseable "
+                        "draft — arming the bounded DRAFT-FINISHER verification "
+                        "pass before the test ladder",
+                    )
+                    _conv = _run_draft_finisher(state, config, slug, job_id)
+                    if _conv is not None:
+                        # Salvage: the converge pass verified/landed the draft
+                        # — treat as a healthy writer cycle (same contract as
+                        # the escalation salvage): clean ledgers, fall through
+                        # to the usable-draft path (the tester decides).
+                        result = _conv
+                        _cw_dead = False
+                        _cw_err = ""
+                        _wc = 0
+                        _rec_deaths = 0
+                        update["writer_wall_clock_timeouts"] = 0
+                        update["writer_recursion_deaths"] = 0
+                        logger.warning(
+                            "_invoke_code_writer: WRITER-CONVERGE pass salvaged "
+                            "the draft — handing it to the test ladder (job %s)",
+                            job_id,
+                        )
+                    elif not state.get("writer_converge_fallback_used"):
+                        # Fallback: a TRUE full window that does NOT consume a
+                        # retry count — fresh graph re-entry through the
+                        # cascade (scraper_analyzer rebuilds strategy context
+                        # and routes back here); the strike stays ledged so a
+                        # second death is strike-2. Once per job.
+                        update["writer_converge_fallback_used"] = True
+                        _log_event_row(
+                            job_id, "code_writer",
+                            "[WRITER-CONVERGE] finisher pass did not salvage — "
+                            "fallback to a TRUE full window via the cascade "
+                            "(retry count untouched)",
+                        )
+                        update["messages"] = []
+                        return Command(goto="scraper_analyzer", update=update)
+                    # else: the fallback window was already spent — today's
+                    # behavior stands (test the draft as-is).
                 if _wc + _rec_deaths >= 2:
                     # [wave-58 S3] recursion strikes NEVER buy the T12 grant —
                     # only wall-clock strikes do. The honest abort arms below

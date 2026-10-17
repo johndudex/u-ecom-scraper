@@ -142,6 +142,14 @@ class ScrapeState(TypedDict, total=False):
     # budget-clamped writer window (WRITER_PROGRESS_ESCALATION=1, default
     # OFF); the gate reads it so a second strike never escalates.
     writer_escalation_used: bool
+    # [wave-67 W1] Converge-on-complete latch: the FIRST wall-clock death
+    # with a parseable draft arms the bounded DRAFT-FINISHER verification
+    # pass — once per job, whether or not it salvages.
+    writer_converge_attempted: bool
+    # [wave-67 W1] The converge fallback (TRUE full window via the cascade
+    # re-entry, retry count untouched) was already spent — a later first-form
+    # death tests the draft as-is instead of re-windowing again.
+    writer_converge_fallback_used: bool
     # [wave-37 W37-NEW-D] Ladder-repair budget: ONE deterministic proxy-ladder
     # re-injection per job, applied by _invoke_code_tester at entry (before
     # the window is spent) when the draft violates

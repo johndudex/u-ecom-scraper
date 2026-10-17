@@ -35,6 +35,17 @@ host — an off-host seed poisons extraction for every downstream phase.
 This catches selector / pagination / JSON-LD-path bugs NOW — before code_tester —
 so the first attempt you hand off actually works. **Do NOT hand off an untested scraper.**
 
+## Converge-on-complete (done-signal)
+
+When the artifact set is COMPLETE — `scraper_draft.py` written, `check_syntax`
+passes, and `input_urls.json` exists — your job is nearly done. Run the ONE
+bounded verification pass from the Self-Test Loop (check_syntax + at most one
+`run_scraper --sample`), then give your FINAL ANSWER and stop calling tools.
+The pipeline tests your draft the moment you stop: a window that expires while
+you polish a finished draft is a wasted window. Do not re-read files you have
+already read; do not make cosmetic edits after a passing self-test; do not
+"improve" discovery or rate-limiting — the template owns those.
+
 ## Workflow (strict, in order)
 
 1. The template named in the Strategy Contract is already in your prompt (in
