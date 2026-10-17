@@ -132,6 +132,13 @@ class ScrapeJob(models.Model):
     # after PROVIDER_REDRIVE_DELAY_S; provider outages are time-slices, and the
     # re-run resumes from the preserved probe/traverse/strategy artifacts.
     STATUS_PROVIDER_DEAD = "provider_dead"
+    # [wave-67 Q4] Admission park: the submission-time conviction probe found
+    # a challenge wall on EVERY rung — the site is walled, not the queue.
+    # Park-not-kill: the beat resumer (tasks.resume_parked_jobs) re-probes
+    # cheaply, auto-promotes on any method success, honest-FAILs at the 24h
+    # TTL. Walls persist days; 0/7 of the doomed census re-submitted within
+    # the window. NOT terminal.
+    STATUS_PARKED = "parked"
 
     STATUS_CHOICES = [
         (STATUS_PENDING, "Pending"),
@@ -144,6 +151,7 @@ class ScrapeJob(models.Model):
         (STATUS_AKAMAI_BLOCKED, "Akamai Blocked"),
         (STATUS_BROWSER_UNAVAILABLE, "Browser Service Unavailable"),
         (STATUS_PROVIDER_DEAD, "Provider Dead (auto re-drive)"),
+        (STATUS_PARKED, "Parked (wall detected, auto re-probe)"),
     ]
 
     # 1000 per sync_api.yaml (was default 200) — catalog-only widen on Postgres
@@ -173,6 +181,10 @@ class ScrapeJob(models.Model):
     # FAILED. Reset to 0 by the graph-start stamp (reaching the graph proves
     # the dispatch path works).
     redrive_count = models.IntegerField(default=0)
+    # [wave-67 Q4] User override for the admission gate: stamped at
+    # submission when the caller forces past a parked-dedupe 422 — the gate
+    # never re-judges an explicitly forced submission.
+    admission_override = models.BooleanField(default=False)
 
     site_name = models.CharField(max_length=200, blank=True, default="")
     platform = models.CharField(max_length=100, blank=True, default="")

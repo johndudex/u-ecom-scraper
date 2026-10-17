@@ -221,6 +221,14 @@ CELERY_BEAT_SCHEDULE = {
         "task": "scraper.tasks.resume_provider_dead_jobs",
         "schedule": 120.0,
     },
+    # [wave-67 Q4] Admission-park wall re-probe (park-not-kill): cheap
+    # single-rung re-probe per tick, auto-promote on any method success,
+    # honest FAILED at the 24h TTL, one canary re-probe of the most recently
+    # completed host per tick (the measured false-positive guard).
+    "resume-parked-jobs": {
+        "task": "scraper.tasks.resume_parked_jobs",
+        "schedule": 900.0,
+    },
     # Partner event delivery (async_api.yaml): 30s sweep drives the < 1m
     # backoff legs + lost-task recovery; >= 1m legs self-schedule exact.
     "dispatch-pending-callbacks": {

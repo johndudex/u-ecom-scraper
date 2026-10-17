@@ -1555,6 +1555,13 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
     """
     job = ScrapeJob.objects.get(pk=job_id)
 
+    # [wave-67 Q4] Admission gate — park-not-kill for walled sites. Sits
+    # BEFORE the exec-lock/claim on purpose: a convicted row never occupies
+    # a claim slot (the doomed census: 7/160 jobs, avg 191min queue each).
+    # Degrades to "proceed as today" on every ambiguity.
+    if _admission_gate(job, rescrape=rescrape):
+        return  # parked — resume_parked_jobs owns the re-drive
+
     # Record this task's id so external monitors (e.g. the regression monitor)
     # can revoke+terminate it on a per-phase timeout — otherwise a DB-only
     # "cancel" leaves the celery task running as a zombie, clogging the worker.
@@ -3917,6 +3924,9 @@ def _finalize_job(job: ScrapeJob) -> None:
         # [wave-53 candidate 10] A parked row is resumable work, not a
         # terminal outcome — the provider-park resumer owns it.
         ScrapeJob.STATUS_PROVIDER_DEAD,
+        # [wave-67 Q4] Admission-parked rows are the wall re-probe beat's
+        # work — they never entered the graph and must never finalize here.
+        ScrapeJob.STATUS_PARKED,
     ):
         logger.info("Job %d: %s, skipping _finalize_job", job.id, job.status)
         return
@@ -4855,6 +4865,217 @@ def _absent_error_msg(task_id: str, idle_minutes: int) -> str:
     )
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# [wave-67 Q4] Admission gate — park-not-kill for walled sites
+# ═══════════════════════════════════════════════════════════════════════════
+
+ADMISSION_PARK_TTL_S = 24 * 3600
+ADMISSION_FULL_REPROBE_AFTER_S = 6 * 3600
+ADMISSION_RESUME_BATCH = 2
+
+
+def _admission_conviction_probe(url: str, job_id: int = 0) -> dict:
+    """Out-of-band full-ladder probe for the admission verdict. NEVER raises
+    — a transport/dependency failure returns an unconvictable dict (empty
+    census → the classifier degrades to not-convicted)."""
+    try:
+        from agents.tools.probe_tools import run_probe_with_captcha_check
+
+        return run_probe_with_captcha_check(url, render_js=True, job_id=job_id) or {}
+    except Exception as exc:
+        logger.warning(
+            "Job %d: admission probe transport failure (%s) — not convicting",
+            job_id, exc,
+        )
+        return {"success": False, "rung_outcomes": [], "error": str(exc)[:300]}
+
+
+def _host_has_completed_job(url: str) -> bool:
+    """A host with a COMPLETED job is canary-proven — its wall state is
+    known-workable and the graph's own ladder owns it. No admission probe."""
+    from urllib.parse import urlparse
+
+    from django.db.models import Q
+
+    try:
+        host = (urlparse(url).netloc or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    return ScrapeJob.objects.filter(status=ScrapeJob.STATUS_COMPLETED).filter(
+        Q(url__istartswith=f"http://{host}/")
+        | Q(url__istartswith=f"https://{host}/")
+    ).exists()
+
+
+def _admission_gate(job: ScrapeJob, rescrape: bool = False) -> bool:
+    """Judge a first-generation submission BEFORE the claim. Returns True
+    when the row was PARKED (the caller returns; resume_parked_jobs owns the
+    re-drive). Degrades to False (proceed exactly as today) on every
+    ambiguity — the gate never blocks a submission on a guess."""
+    try:
+        import os as _os
+
+        if _os.environ.get("ADMISSION_PROBE_ENABLED", "1") != "1":
+            return False
+        if rescrape or job.admission_override:
+            return False
+        if job.status != ScrapeJob.STATUS_PENDING or job.redispatch_count:
+            return False  # redeliveries / re-drives / resumes already survived entry
+        if _host_has_completed_job(job.url):
+            return False
+        from .admission import admission_conviction
+
+        probe = _admission_conviction_probe(job.url, job_id=job.id)
+        convicted, reason = admission_conviction(probe)
+        if not convicted:
+            logger.info(
+                "Job %d: admission probe not convicted (%s) — proceeding",
+                job.id, reason or "n/a",
+            )
+            return False
+        n_rungs = len(probe.get("rung_outcomes") or [])
+        updated = ScrapeJob.objects.filter(
+            pk=job.pk, status=ScrapeJob.STATUS_PENDING
+        ).update(
+            status=ScrapeJob.STATUS_PARKED,
+            error_message=(
+                f"[admission] wall detected at submission — all {n_rungs} "
+                f"probe rungs challenged ({str(reason)[:200]}). Park-not-kill: "
+                f"the re-probe beat retries cheaply and auto-promotes when "
+                f"the wall lifts; honest FAILED after the 24h TTL."
+            ),
+            last_parked_at=float(time.time()),
+        )
+        if not updated:
+            return False
+        logger.warning("Job %d: [ADMISSION-PARK] %s", job.id, reason)
+        _publish_job_status(job.id, ScrapeJob.STATUS_PARKED)
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Job %d: admission gate errored (%s) — proceeding", job.id, exc
+        )
+        return False
+
+
+def _parked_site_probe(url: str, job_id: int = 0, full: bool = False) -> dict:
+    """The re-probe behind a park: CHEAP single rung (direct_http) while the
+    park is young; the full conviction ladder once it is old enough that a
+    browser-only wall-lift matters. NEVER raises."""
+    if full:
+        return _admission_conviction_probe(url, job_id=job_id)
+    try:
+        from agents.tools.probe_tools import probe_single_rung
+
+        return probe_single_rung(url, "direct_http", job_id=job_id) or {}
+    except Exception as exc:
+        logger.warning(
+            "Job %d: parked-site re-probe failed (%s) — staying parked",
+            job_id, exc,
+        )
+        return {"success": False, "error": str(exc)[:300]}
+
+
+@shared_task
+def resume_parked_jobs() -> None:
+    """[wave-67 Q4] Beat resumer for admission-parked rows.
+
+    Oldest-first batch per tick (beat cadence 15min = the ≤15min re-probe
+    plan): TTL-expired rows convert to an honest FAILED; live rows re-probe
+    (cheap single rung, full ladder after 6h) and AUTO-PROMOTE on any method
+    success. Closes with one canary re-probe of the most recently-completed
+    host judged by the SAME conviction rule — the measured false-positive
+    rate the pass-rate scoreboard needs.
+    """
+    if os.environ.get("ADMISSION_RESUME_ENABLED", "1") != "1":
+        return
+    now = time.time()
+    promoted = 0
+    failed_ttl = 0
+    rows = list(
+        ScrapeJob.objects.filter(status=ScrapeJob.STATUS_PARKED)
+        .order_by("last_parked_at")
+        .values("id", "url", "last_parked_at")[:ADMISSION_RESUME_BATCH]
+    )
+    for row in rows:
+        try:
+            job = ScrapeJob.objects.get(pk=row["id"])
+            age_s = now - float(job.last_parked_at or now)
+            if age_s > ADMISSION_PARK_TTL_S:
+                _fail_stuck_job(
+                    job, "",
+                    "[admission] wall persisted past the 24h TTL — the "
+                    "re-probe beat never saw it lift. Park converted to an "
+                    "honest FAILED.",
+                )
+                failed_ttl += 1
+                continue
+            full = age_s >= ADMISSION_FULL_REPROBE_AFTER_S
+            result = _parked_site_probe(job.url, job_id=job.id, full=full)
+            if result.get("success"):
+                updated = ScrapeJob.objects.filter(
+                    pk=job.pk, status=ScrapeJob.STATUS_PARKED
+                ).update(status=ScrapeJob.STATUS_PENDING, error_message="")
+                if updated:
+                    promoted += 1
+                    logger.warning(
+                        "Job %d: [ADMISSION-PROMOTE] wall lifted (age %.1fh) "
+                        "— re-queued", job.id, age_s / 3600,
+                    )
+                    _publish_job_status(job.id, ScrapeJob.STATUS_PENDING)
+                    try:
+                        dispatch_scrape_job(job.id, rescrape=_reuse_eligible(job))
+                    except Exception as exc:
+                        logger.error(
+                            "Job %d: admission promote dispatch failed (%s) — "
+                            "the redispatch sweep owns the clean PENDING row",
+                            job.id, exc,
+                        )
+            else:
+                logger.info(
+                    "Job %d: parked re-probe still walled (age %.1fh, full=%s)",
+                    job.id, age_s / 3600, full,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Job %d: parked-row resume errored (%s) — skipping",
+                row.get("id"), exc,
+            )
+    if promoted or failed_ttl:
+        logger.warning(
+            "Admission resumer: promoted %d, TTL-failed %d, batch %d",
+            promoted, failed_ttl, len(rows),
+        )
+    _admission_canary()
+
+
+def _admission_canary() -> None:
+    """One recently-completed host re-judged by the SAME conviction rule,
+    logged per tick — a convicted canary is a MEASURED false positive (the
+    classifier's unmeasured-error guard). Telemetry only; never acts."""
+    try:
+        from .admission import admission_conviction
+
+        recent = (
+            ScrapeJob.objects.filter(status=ScrapeJob.STATUS_COMPLETED)
+            .order_by("-completed_at")
+            .values("id", "url")
+            .first()
+        )
+        if not recent:
+            return
+        probe = _admission_conviction_probe(recent["url"], job_id=recent["id"])
+        convicted, reason = admission_conviction(probe)
+        logger.info(
+            "[ADMISSION-CANARY] host probe convicted=%s (%s) — job %d",
+            convicted, reason or "n/a", recent["id"],
+        )
+    except Exception as exc:
+        logger.debug("admission canary skipped: %s", exc)
+
+
 def _redrive_pre_graph_job(job: ScrapeJob, task_id: str) -> bool:
     """[wave-67 Q5] Re-queue a provably pre-graph dead child: atomic
     RUNNING→PENDING (a live re-claim wins the race), counter bumped with F(),
@@ -5632,6 +5853,9 @@ def _do_schedule_next_site() -> dict:
         # [wave-53 candidate 10] Parked-on-provider rows are the resumer's
         # work — hold the auto-scheduler while they wait out the delay.
         ScrapeJob.STATUS_PROVIDER_DEAD,
+        # [wave-67 Q4] Admission-parked rows are the wall re-probe beat's
+        # work — hold the auto-scheduler off the walled site.
+        ScrapeJob.STATUS_PARKED,
     }
     active_count = ScrapeJob.objects.filter(status__in=active_statuses).count()
     if active_count:
