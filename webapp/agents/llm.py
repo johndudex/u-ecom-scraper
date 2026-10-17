@@ -122,7 +122,37 @@ def _no_chunk_timeout(client=None) -> float:
         return 240.0
 
 
-def _consume_with_no_chunk_deadline(stream_iter, timeout: float, poll: float = 0.5) -> list:
+# [wave-67 W2] Writer-window stream telemetry cadence (log lines ONLY — no
+# actuation, no re-dispatch; the no-progress threshold is pinned in wave-68
+# from one batch day of this data).
+_WRITER_STREAM_PROGRESS_S = 60.0
+
+_AUTO = object()
+"""Sentinel default for ``telemetry_job``: resolve the writer scope in the
+consumer's CALLER thread at entry (raw threads don't inherit contextvars)."""
+
+
+def _writer_stream_job():
+    """Job id when the calling frame is a code_writer invocation, else None.
+    Writer windows are the only scope carrying stream telemetry (W2). Never
+    raises — telemetry must not be able to break a stream."""
+    try:
+        from .tools.context import get_agent_name, get_state
+
+        if get_agent_name() != "code_writer":
+            return None
+        return (get_state() or {}).get("job_id")
+    except Exception:
+        return None
+
+
+def _consume_with_no_chunk_deadline(
+    stream_iter,
+    timeout: float,
+    poll: float = 0.5,
+    model_tag: str = "",
+    telemetry_job: object = _AUTO,
+) -> list:
     """Buffer ``stream_iter`` with a hard bound on the no-chunk interval.
 
     WHY A WORKER THREAD: the blocking SSE read runs in the CALLER's frame — a
@@ -135,7 +165,20 @@ def _consume_with_no_chunk_deadline(stream_iter, timeout: float, poll: float = 0
     retry budget (transient_max + 1 workers per call) and holding only its
     socket. A monotone counter (not an Event) can't lose a progress signal to
     a clear/set race between worker and waiter.
+
+    [wave-67 W2] Writer-window stream telemetry (instrumentation ONLY — the
+    no-progress re-dispatch is deliberately NOT here; threshold unpinned until
+    one batch day of data): when the call is scoped to a code_writer window
+    (``telemetry_job``), the worker logs a first-chunk TTFB line, periodic
+    ``[LLM-STREAM-PROGRESS]`` lines (``_WRITER_STREAM_PROGRESS_S``), and a
+    final ``dur/chunks/chars`` summary — including on mid-stream failure.
+    ``telemetry_job`` resolves in the CALLER's thread by default (raw threads
+    don't inherit contextvars); all telemetry is failure-isolated and touches
+    no window, timeout, retry, or budget. The ``timeout <= 0`` kill-switch
+    path keeps its exact pre-watchdog behavior (no telemetry).
     """
+    if telemetry_job is _AUTO:
+        telemetry_job = _writer_stream_job()  # caller thread — scope once
     if timeout <= 0:
         return list(stream_iter)  # kill-switch: exact pre-watchdog behavior
     import threading
@@ -146,13 +189,52 @@ def _consume_with_no_chunk_deadline(stream_iter, timeout: float, poll: float = 0
     done = threading.Event()
 
     def _worker():
+        t0 = time.monotonic()
+        ttfb: float | None = None
+        n_chars = 0
+        next_progress = t0 + _WRITER_STREAM_PROGRESS_S
+
+        def _note_chunk(chunk):
+            nonlocal ttfb, n_chars, next_progress
+            try:
+                now = time.monotonic()
+                if ttfb is None:
+                    ttfb = now - t0
+                    logger.info(
+                        "[LLM-STREAM] job=%s model=%s first chunk ttfb=%.1fs",
+                        telemetry_job, model_tag, ttfb,
+                    )
+                content = getattr(chunk, "content", "")
+                n_chars += len(content if isinstance(content, str) else str(content))
+                if now >= next_progress:
+                    logger.info(
+                        "[LLM-STREAM-PROGRESS] job=%s t=%.0fs chunks=%d chars=%d",
+                        telemetry_job, now - t0, counter[0], n_chars,
+                    )
+                    next_progress = now + _WRITER_STREAM_PROGRESS_S
+            except Exception:
+                pass  # telemetry never breaks a stream
+
         try:
             for chunk in stream_iter:
                 chunks.append(chunk)
                 counter[0] += 1
+                if telemetry_job is not None:
+                    _note_chunk(chunk)
         except BaseException as exc:  # re-raised on the waiter below
             errors.append(exc)
         finally:
+            if telemetry_job is not None:
+                try:
+                    logger.info(
+                        "[LLM-STREAM] job=%s model=%s dur=%.1fs chunks=%d "
+                        "chars=%d ttfb=%s",
+                        telemetry_job, model_tag, time.monotonic() - t0,
+                        counter[0], n_chars,
+                        f"{ttfb:.1f}s" if ttfb is not None else "none",
+                    )
+                except Exception:
+                    pass
             done.set()
 
     threading.Thread(
@@ -607,6 +689,8 @@ class ClassifiedRetryChatOpenAI(ChatOpenAI):
                 lambda: _consume_with_no_chunk_deadline(
                     _super_stream(messages, stop=stop, run_manager=run_manager, **kwargs),
                     _no_chunk_timeout(self),
+                    model_tag=self._breaker_key(),
+                    telemetry_job=_writer_stream_job(),
                 ),
                 cfg,
                 model=self._breaker_key(),
