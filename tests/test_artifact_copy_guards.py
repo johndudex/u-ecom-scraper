@@ -162,11 +162,15 @@ class TestFinalizeJobCopyGuard:
         assert sent and sent[0] == raw, "valid file must pass through byte-identical"
 
 
-# ─── 2. _invoke_skill_learner: learning reports → FM ─────────────────────────
+# ─── 2. skill learning: learning reports → FM ────────────────────────────────
+# [wave-67 L4] the FM preservation moved from the in-graph _invoke_skill_learner
+# node into the post-terminal celery task scraper.tasks.run_skill_learning —
+# these guards now pin the task.
 
 class TestSkillLearnerCopyGuard:
     def _run(self, tmp_path, monkeypatch, body):
         import agents.graph as g
+        import scraper.tasks as tasks
         import src.artifacts as artifacts
 
         ws = tmp_path / "workspace" / "s"
@@ -176,29 +180,21 @@ class TestSkillLearnerCopyGuard:
         )
         written = {}
         monkeypatch.setattr(artifacts, "write", lambda key, data: written.setdefault(key, data))
-        monkeypatch.setattr(g, "_get_project_root", lambda: str(tmp_path))
         from django.conf import settings as dj_settings
         monkeypatch.setattr(dj_settings, "PROJECT_ROOT", str(tmp_path))
 
-        class _Stub:
-            def invoke(self, *a, **k):
-                return {"messages": []}
-
         monkeypatch.setattr(g, "build_skill_learner_message", lambda state: [])
-        monkeypatch.setattr(g, "create_skill_learner", lambda site_slug="": _Stub())
-        monkeypatch.setattr(g, "_notify_phase", lambda *a, **k: None)
-        monkeypatch.setattr(g, "_persist_agent_logs", lambda *a, **k: None)
-        monkeypatch.setattr(g, "_log_agent_context", lambda *a, **k: None)
-        from langgraph.types import RunnableConfig
-
-        g._invoke_skill_learner(
-            {"job_id": 0, "site_slug": "s", "execution_status": "SUCCESS"},
-            RunnableConfig(),
+        monkeypatch.setattr(
+            g, "_invoke_agent_with_timeout",
+            lambda agent, messages, cfg, name, job_id: {"messages": []},
         )
+        monkeypatch.setattr(g, "create_skill_learner", lambda site_slug="": object())
+
+        tasks.run_skill_learning(0, {"job_id": 0, "site_slug": "s"})
         return written
 
     def test_unrepairable_report_skipped(self, tmp_path, monkeypatch, caplog):
-        with caplog.at_level(logging.ERROR, logger="agents.graph"):
+        with caplog.at_level(logging.ERROR, logger="scraper.tasks"):
             written = self._run(tmp_path, monkeypatch, b"<<<garbage>>>")
         assert not [k for k in written if "learning_report" in k], (
             "unrepairable report must not be copied to the FM"

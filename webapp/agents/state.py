@@ -191,6 +191,10 @@ class ScrapeState(TypedDict, total=False):
     # strategy-class verdict downgrades to a targeted code-fix instead of
     # abandoning the proven strategy (1307: 35min of post-PASS churn).
     clean_pass_seen: bool
+    # [wave-67 L4] Latched by _invoke_cleanup on success; a re-entry (1309
+    # ran cleanup twice) is a pure no-op — the first pass already promoted
+    # the scraper and archived the evidence.
+    cleanup_done: bool
     # [wave-22 B3] remediation identity (structural fingerprint of
     # target+field+issue-type set+exception class — NEVER the free-text fix)
     # of every remediation the writer has attempted, and the count of grace

@@ -132,4 +132,7 @@ def test_cleanup_timeout_marks_phase_without_hanging(monkeypatch):
     monkeypatch.setattr(g, "_stop_heartbeat", lambda *a, **k: None)
 
     out = g._invoke_cleanup({"job_id": 1, "site_slug": "x"}, {})
-    assert out == {"messages": []}
+    # [wave-67 L4] the latch rides every completed cleanup pass — including a
+    # wall-clock-timeout one (cleanup itself finished; the scrape's honesty is
+    # carried by execution_status, not by the cleanup LLM).
+    assert out == {"messages": [], "cleanup_done": True}

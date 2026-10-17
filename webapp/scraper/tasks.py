@@ -5825,6 +5825,113 @@ AGENT_MAX_ITERATIONS_LOOKUP: dict[str, int] = {
 }
 
 
+@shared_task(bind=True, max_retries=0)
+def run_skill_learning(self, job_id: int, payload: dict | None = None) -> str:
+    """[wave-67 L4] Post-terminal skill learning.
+
+    Dispatched by ``agents.graph._invoke_skill_learner`` AFTER the graph's
+    SUCCESS guards pass, so the job is already terminal when this runs: a
+    crash here can never fail the job. Owns what the in-graph node used to
+    do inline (1309: a 7.6min tail, ran 3x) — the learner agent invoke, the
+    guarded FM preservation of the learning reports, and the high-confidence
+    proposal auto-apply. Fully failure-isolated: any exception logs and
+    returns "error".
+    """
+    payload = payload or {}
+    slug = str(payload.get("site_slug") or "")
+    try:
+        from agents import graph as agent_graph
+
+        state = {
+            "job_id": job_id,
+            "site_slug": slug,
+            "url": payload.get("url", ""),
+            "platform": payload.get("platform", "custom"),
+            "nav_learning_report": payload.get("nav_learning_report"),
+        }
+        messages = agent_graph.build_skill_learner_message(state)
+        agent = agent_graph.create_skill_learner(site_slug=slug)
+        agent_graph._invoke_agent_with_timeout(
+            agent,
+            messages,
+            agent_graph._agent_config({}, "skill_learner"),
+            "skill_learner",
+            job_id,
+        )
+        logger.info(
+            "run_skill_learning: agent finished (job %s, slug %s)", job_id, slug
+        )
+
+        # Guarded FM preservation (moved verbatim from the node — the report
+        # only exists after the agent runs). M4 copy-path guard: never
+        # publish corrupt bytes (they are re-hydrated into later jobs by
+        # setup_workspace).
+        try:
+            import os
+
+            from agents.tools.filesystem_tools import guard_json_bytes
+
+            import src.artifacts as artifacts
+
+            ws = os.path.join(settings.PROJECT_ROOT, "workspace", slug)
+            for _name in ("learning_report.json", "nav_learning_report.json"):
+                _src = os.path.join(ws, _name)
+                if os.path.isfile(_src):
+                    with open(_src, "rb") as _f:
+                        _bytes = _f.read()
+                    _guarded, _note = guard_json_bytes(_bytes)
+                    if _guarded is None:
+                        logger.error(
+                            "run_skill_learning: %s is corrupt and unrepairable "
+                            "(%s) — SKIPPED, not published to the File Master",
+                            _name, _note,
+                        )
+                        continue
+                    if _note:
+                        logger.warning(
+                            "run_skill_learning: %s was corrupt — publishing "
+                            "REPAIRED version (%s)", _name, _note,
+                        )
+                    _key = artifacts.scrapers_key(slug, "analysis", _name)
+                    artifacts.write(_key, _guarded)
+                    logger.info(
+                        "run_skill_learning: copied %s -> scrapers/%s/analysis/",
+                        _name, slug,
+                    )
+        except Exception as exc:
+            logger.debug(
+                "run_skill_learning: failed to preserve reports: %s", exc
+            )
+
+        # [wave-55 H6] Replay high-confidence proposals through the
+        # skills_store write path (actor "skill_learner:auto", capped at 2).
+        try:
+            from agents.nodes.skill_learner import apply_learning_proposals
+
+            _auto = apply_learning_proposals(state)
+            if _auto:
+                logger.info(
+                    "run_skill_learning: auto-applied %d learning proposal(s), "
+                    "%d skipped (job %s)",
+                    len(_auto.get("applied", [])),
+                    len(_auto.get("skipped", [])),
+                    job_id,
+                )
+        except Exception as exc:
+            logger.warning(
+                "run_skill_learning: skill auto-apply failed (job %s): %s",
+                job_id, exc,
+            )
+        return "ok"
+    except Exception as exc:
+        # Post-terminal: nothing downstream to protect — log and stop.
+        logger.error(
+            "run_skill_learning: post-terminal learning failed (job %s, "
+            "slug %s): %s", job_id, slug, exc,
+        )
+        return "error"
+
+
 def _summarize_agent_result(result: dict | None) -> str:
     """Extract a short text summary from an agent result."""
     if not result:

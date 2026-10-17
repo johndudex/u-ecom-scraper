@@ -307,12 +307,15 @@ class TestRobustness:
 
 
 class TestNodeWiring:
-    """``_invoke_skill_learner`` must actually call the applier — the audit's
-    defect is a report nobody reads."""
+    """The skill-learning tail must actually call the applier — the audit's
+    defect is a report nobody reads. [wave-67 L4] the invoke + auto-apply moved
+    from the in-graph node into the post-terminal task
+    ``scraper.tasks.run_skill_learning``, so the wiring is pinned there."""
 
     @pytest.mark.django_db
     def test_the_skill_learner_node_calls_the_auto_apply(self, monkeypatch, tmp_path):
         import agents.graph as graph
+        import scraper.tasks as tasks
         from agents.nodes import skill_learner as mod
 
         _write_report(tmp_path, SLUG, [APPLIED_APPEND])
@@ -322,8 +325,8 @@ class TestNodeWiring:
         monkeypatch.setattr(
             mod, "apply_learning_proposals", lambda state: calls.append(state) or {}
         )
-        # Stub every collaborator the node touches; the node is a tail phase
-        # and must never block on them.
+        # Stub every collaborator the task touches; the tail is advisory and
+        # must never block on them.
         monkeypatch.setattr(graph, "build_skill_learner_message", lambda state: [])
         monkeypatch.setattr(
             graph, "create_skill_learner", lambda site_slug="": mock.Mock()
@@ -332,26 +335,19 @@ class TestNodeWiring:
             graph, "_invoke_agent_with_timeout",
             lambda *a, **k: {"output_text": "done"},
         )
-        monkeypatch.setattr(graph, "_persist_agent_logs", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "_start_heartbeat", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "_stop_heartbeat", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "_record_writer_memory", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "_notify_phase", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "set_tool_context", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "clear_tool_context", lambda *a, **k: None)
 
-        out = graph._invoke_skill_learner(
-            {"job_id": 7, "site_slug": SLUG, "url": f"https://{SLUG}/p/1",
-             "execution_status": "SUCCESS"},
-            {},
+        out = tasks.run_skill_learning(
+            7,
+            {"job_id": 7, "site_slug": SLUG, "url": f"https://{SLUG}/p/1"},
         )
 
-        assert out == {"messages": []}
+        assert out == "ok"
         assert calls and calls[0]["site_slug"] == SLUG
 
     @pytest.mark.django_db
     def test_a_failing_auto_apply_never_fails_the_job(self, monkeypatch, tmp_path):
         import agents.graph as graph
+        import scraper.tasks as tasks
 
         monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
 
@@ -367,16 +363,11 @@ class TestNodeWiring:
             graph, "_invoke_agent_with_timeout",
             lambda *a, **k: {"output_text": "done"},
         )
-        monkeypatch.setattr(graph, "_persist_agent_logs", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "_start_heartbeat", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "_stop_heartbeat", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "_record_writer_memory", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "_notify_phase", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "set_tool_context", lambda *a, **k: None)
-        monkeypatch.setattr(graph, "clear_tool_context", lambda *a, **k: None)
 
-        out = graph._invoke_skill_learner(
-            {"job_id": 7, "site_slug": SLUG, "execution_status": "SUCCESS"}, {}
+        # Post-terminal task: an applier blowup is logged and contained — the
+        # task itself must never raise (the job is already terminal).
+        out = tasks.run_skill_learning(
+            7, {"job_id": 7, "site_slug": SLUG}
         )
 
-        assert out == {"messages": []}
+        assert out in ("ok", "error")

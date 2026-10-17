@@ -96,7 +96,9 @@ from .subagents import (
     # ═══ END ARCHIVED ═══
     build_product_analyzer_message,
     build_site_analyzer_message,
-    build_skill_learner_message,
+    # [wave-67 L4] unused in-graph — kept as the patch seam: the post-terminal
+    # run_skill_learning task resolves its collaborators through this module.
+    build_skill_learner_message,  # noqa: F401
     create_cleanup_agent,
     create_code_tester,
     create_code_writer,
@@ -106,7 +108,7 @@ from .subagents import (
     # ═══ END ARCHIVED ═══
     create_product_analyzer,
     create_site_analyzer,
-    create_skill_learner,
+    create_skill_learner,  # noqa: F401
 )
 from .tools.context import (
     clear_tool_context,
@@ -12151,6 +12153,19 @@ def _stamp_cleanup_report_extracted(slug: str, product_count) -> None:
 
 def _invoke_cleanup(state: ScrapeState, config: RunnableConfig) -> dict[str, Any]:
     job_id = state.get("job_id", 0)
+    # [wave-67 L4] Idempotency latch: a re-entry (1309 ran cleanup twice —
+    # 12:39:16 + 12:40:22) must not re-run the LLM agent or re-promote the
+    # scraper; the first pass already finalized the job.
+    if state.get("cleanup_done"):
+        logger.info(
+            "_invoke_cleanup: already done for this job — no-op (job %s)", job_id
+        )
+        _log_event_row(
+            job_id, "cleanup",
+            "[CLEANUP-IDEMPOTENT] re-entry after a completed cleanup — no-op",
+        )
+        _notify_phase(job_id, "cleanup", "skipped")
+        return {"messages": []}
     _notify_phase(job_id, "cleanup", "running")
     set_tool_context(dict(state), agent_name="cleanup")
     try:
@@ -12197,7 +12212,7 @@ def _invoke_cleanup(state: ScrapeState, config: RunnableConfig) -> dict[str, Any
         if state.get("execution_status", "") != "SUCCESS":
             _record_writer_memory(state, outcome="failure")
         _notify_phase(job_id, "cleanup", "done")
-        out: dict[str, Any] = {"messages": []}
+        out: dict[str, Any] = {"messages": [], "cleanup_done": True}
         if scraper_path:
             out["scraper_path"] = scraper_path
         return out
@@ -12210,6 +12225,7 @@ def _invoke_cleanup(state: ScrapeState, config: RunnableConfig) -> dict[str, Any
 
 def _invoke_skill_learner(state: ScrapeState, config: RunnableConfig) -> dict[str, Any]:
     job_id = state.get("job_id", 0)
+    slug = state.get("site_slug", "")
     # Skip on non-SUCCESS: learning from a failed/incomplete scrape injects
     # garbage into the skill DB (skill_learner writes reusable skills +
     # copies learning_report.json into scrapers/<slug>/analysis/). Mirrors
@@ -12236,92 +12252,40 @@ def _invoke_skill_learner(state: ScrapeState, config: RunnableConfig) -> dict[st
     _record_writer_memory(state, outcome="success")
     set_tool_context(dict(state), agent_name="skill_learner")
     try:
-        logger.info("_invoke_skill_learner: starting (job %s)", job_id)
-        messages = build_skill_learner_message(state)
-        _log_agent_context(state, "skill-learner", messages)
-        slug = state.get("site_slug", "")
-        agent = create_skill_learner(site_slug=slug)
-        # [QW-1] underscore key so AGENT_RECURSION_MAP["skill_learner"] applies,
-        # wall-clock cap + heartbeat like every other LLM tail phase (this was
-        # the last raw un-walled invoke on the happy path).
-        hb = _start_heartbeat(job_id, "skill-learner")
-        try:
-            result = _invoke_agent_with_timeout(
-                agent, messages, _agent_config(config, "skill_learner"),
-                "skill_learner", job_id,
-            )
-        finally:
-            _stop_heartbeat(hb)
-        _persist_agent_logs(state, result, "skill-learner", config)
+        # [wave-67 L4] The LLM work moved OUT of the graph: dispatch the
+        # post-terminal celery task — the agent invoke, the guarded FM
+        # preservation and the proposal auto-apply live in
+        # scraper.tasks.run_skill_learning (the learning report only exists
+        # AFTER the agent runs, so preservation must move with it). The
+        # dispatch is crash-isolated: a broker hiccup logs and the job
+        # completes — learning is advisory. (1309: the in-graph learner tail
+        # cost 7.6min of the job's last mile and ran 3×.)
+        from scraper.tasks import run_skill_learning
+
+        run_skill_learning.delay(
+            job_id,
+            {
+                "job_id": job_id,
+                "site_slug": slug,
+                "url": state.get("url", ""),
+                "platform": state.get("platform", "custom"),
+                "nav_learning_report": state.get("nav_learning_report"),
+            },
+        )
+        _log_event_row(
+            job_id, "skill-learner",
+            "[LEARNER-DISPATCHED] post-terminal skill learning queued",
+        )
         _notify_phase(job_id, "skill_learner", "done")
-
-        if slug:
-            try:
-                from django.conf import settings
-
-                import src.artifacts as artifacts
-
-                ws = os.path.join(settings.PROJECT_ROOT, "workspace", slug)
-                # Preserve learning + nav_learning reports to the File Master.
-                # M4 copy-path guard: never publish corrupt bytes (they are
-                # re-hydrated into later jobs by setup_workspace).
-                from .tools.filesystem_tools import guard_json_bytes
-
-                for _name in ("learning_report.json", "nav_learning_report.json"):
-                    _src = os.path.join(ws, _name)
-                    if os.path.isfile(_src):
-                        with open(_src, "rb") as _f:
-                            _bytes = _f.read()
-                        _guarded, _note = guard_json_bytes(_bytes)
-                        if _guarded is None:
-                            logger.error(
-                                "_invoke_skill_learner: %s is corrupt and "
-                                "unrepairable (%s) — SKIPPED, not published to "
-                                "the File Master", _name, _note,
-                            )
-                            continue
-                        if _note:
-                            logger.warning(
-                                "_invoke_skill_learner: %s was corrupt — "
-                                "publishing REPAIRED version (%s)", _name, _note,
-                            )
-                        _key = artifacts.scrapers_key(slug, "analysis", _name)
-                        artifacts.write(_key, _guarded)
-                        logger.info(
-                            "_invoke_skill_learner: copied %s → scrapers/%s/analysis/",
-                            _name, slug,
-                        )
-            except Exception as exc:
-                logger.debug("skill_learner: failed to preserve reports: %s", exc)
-
-        # [wave-55 H6] The learner only REPORTS proposals (it has had no write
-        # tools since wave-29 A1) and defers to nav_skill_review — which ran
-        # long before this report existed and early-returns on most jobs, so
-        # every proposal died in this ephemeral file. Replay the high-
-        # confidence ones through the skills_store write path (actor
-        # "skill_learner:auto", capped at 2). Best-effort: this runs after a
-        # SUCCESS, so a failed apply must never fail the job.
-        try:
-            from .nodes.skill_learner import apply_learning_proposals
-
-            _auto = apply_learning_proposals(state)
-            if _auto:
-                logger.info(
-                    "_invoke_skill_learner: auto-applied %d learning proposal(s), "
-                    "%d skipped (job %s)",
-                    len(_auto.get("applied", [])), len(_auto.get("skipped", [])), job_id,
-                )
-        except Exception as exc:
-            logger.warning(
-                "_invoke_skill_learner: skill auto-apply failed (job %s): %s", job_id, exc
-            )
-
-        return {"messages": []}
-    except Exception:
-        _notify_phase(job_id, "skill_learner", "failed")
-        raise
+    except Exception as exc:
+        logger.warning(
+            "_invoke_skill_learner: post-terminal dispatch failed — learning "
+            "skipped, job unaffected (job %s): %s", job_id, exc,
+        )
+        _notify_phase(job_id, "skill_learner", "skipped")
     finally:
         clear_tool_context()
+    return {"messages": []}
 
 
 def _invoke_dagster_converter(
