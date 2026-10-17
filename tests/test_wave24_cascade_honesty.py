@@ -47,7 +47,7 @@ def _decide(monkeypatch, tmp_path, prior_strategy, derived_strategy):
     monkeypatch.setattr(graph, "_PATCHES_ENABLED", False)
     monkeypatch.setattr(
         graph, "_escalate_strategy",
-        lambda analysis, tried, skip_approvals=False: (analysis, None),
+        lambda analysis, tried, skip_approvals=False, **kw: (analysis, None),
     )
     monkeypatch.setattr(graph, "_notify_phase", lambda *a, **k: None)
     monkeypatch.setattr(graph, "_get_project_root", lambda: str(tmp_path))

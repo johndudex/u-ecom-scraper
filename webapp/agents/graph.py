@@ -5875,7 +5875,8 @@ def _decide_strategy(state: ScrapeState) -> dict[str, Any]:
             for _t in (tried + _new_tried)
         }
         analysis, _exhausted_goto = _escalate_strategy(
-            analysis, _all_tried, skip_approvals=bool(state.get("skip_approvals"))
+            analysis, _all_tried, skip_approvals=bool(state.get("skip_approvals")),
+            input_mode=str(state.get("input_mode") or ""),
         )
         # [T2.1/wave-13] Before routing out on an exhausted strategy ladder,
         # spend the SECOND axis: escalate the proxy tier and re-run the
@@ -5929,6 +5930,7 @@ def _decide_strategy(state: ScrapeState) -> dict[str, Any]:
                 new_tried=_new_tried,
                 job_id=job_id,
                 skip_approvals=bool(state.get("skip_approvals")),
+                input_mode=str(state.get("input_mode") or ""),
             )
         # [wave-67 S2] 0-URL discovery auto-pivot: the first zero-URL
         # discovery verdict re-ranks DISCOVERY itself — the next window's
@@ -6224,9 +6226,12 @@ def _reverify_transport(
     new_tried: list,
     job_id: int,
     skip_approvals: bool,
+    input_mode: str = "",
 ) -> tuple[dict[str, Any], list, str | None]:
     """Probe the picked rung; on a block signature, record + advance exactly
     as the tester-driven cascade would have, then re-verify the next pick.
+    Advances through the SAME honesty rules as the tester cascade — including
+    the wave-67 S3 url_list skip of ``http_navigation``.
 
     Bounded by ``_TRANSPORT_REVERIFY_MAX_PROBES``; when the budget is spent
     with rungs still standing, the LAST pick stands unverified — the probe
@@ -6276,7 +6281,7 @@ def _reverify_transport(
         })
         _all = set(all_tried) | {pick}
         analysis, exhausted = _escalate_strategy(
-            analysis, _all, skip_approvals=skip_approvals
+            analysis, _all, skip_approvals=skip_approvals, input_mode=input_mode
         )
         if exhausted:
             if _two_dim_ladder_enabled():
@@ -6306,6 +6311,7 @@ def _escalate_strategy(
     all_tried: set,
     *,
     skip_approvals: bool = False,
+    input_mode: str = "",
 ) -> tuple[dict[str, Any], str | None]:
     """Escalate a tried+failed strategy, honestly.
 
@@ -6314,12 +6320,17 @@ def _escalate_strategy(
     skip_approvals (intake jobs — human_approval would auto-approve and loop),
     else "human_approval".
 
-    Two job-12 honesty rules on top of the old ladder:
+    Honesty rules on top of the old ladder:
     - Never escalate INTO ``internal_api``. Evidence-backed internal_api is
       CHOSEN directly by _derive_strategy's count gate; the old code let a
       failed playwright escalate into it with no evidence check
       (_ESCALATION[3:] hole) — manufacturing the doomed strategy the gate
       just declined.
+    - [wave-67 S3] Never escalate INTO ``http_navigation`` for
+      ``input_mode="url_list"``. User-supplied item URLs leave nothing to
+      discover — the rung can only replay the same PDP fetches (1285
+      discogs: a full 32.3min writer window spent on remaps=0 before the
+      ladder reached the playwright rung that passed on its first draft).
     - Never re-pick the tried+failed strategy when the ladder is exhausted.
       The old code fell through and returned the SAME strategy (job-12
       cycle 3: 10 min / 49 tool calls / zero writes). Downward rungs are
@@ -6329,9 +6340,12 @@ def _escalate_strategy(
     chosen = analysis.get("strategy")
     if chosen not in all_tried:
         return analysis, None
+    _skip_nav = input_mode.strip().lower() == "url_list"
     idx = _STRATEGY_ESCALATION.index(chosen) if chosen in _STRATEGY_ESCALATION else -1
     for nxt in _STRATEGY_ESCALATION[idx + 1:]:
         if nxt == "internal_api":
+            continue
+        if _skip_nav and nxt == "http_navigation":
             continue
         if nxt not in all_tried:
             for k in ("strategy", "scraping_mechanism", "scraping_method", "recommended_strategy"):
@@ -7771,17 +7785,21 @@ def _noop_should_escalate(
     return test_retry_count >= MAX_TEST_RETRIES
 
 
-def _next_strategy_rung(cur: str, tried: set) -> str:
+def _next_strategy_rung(cur: str, tried: set, input_mode: str = "") -> str:
     """[wave-57] The next UNTRIED strategy rung after ``cur`` (never
-    internal_api), or "" when none exists. Read-only — used to NAME the axis
-    in the writer directive; the rung itself is spent by scraper_analyzer's
+    internal_api; [wave-67 S3] never http_navigation for url_list), or ""
+    when none exists. Read-only — used to NAME the axis in the writer
+    directive; the rung itself is spent by scraper_analyzer's
     ``_escalate_strategy`` off ``strategies_tried``."""
+    _skip_nav = input_mode.strip().lower() == "url_list"
     if cur not in _STRATEGY_ESCALATION:
         return ""
     for nxt in _STRATEGY_ESCALATION[
         _STRATEGY_ESCALATION.index(cur) + 1:
     ]:
         if nxt == "internal_api":
+            continue
+        if _skip_nav and nxt == "http_navigation":
             continue
         if nxt not in tried:
             return nxt
@@ -7873,8 +7891,13 @@ def _strategy_axis_escape(state: ScrapeState, update: dict) -> dict | None:
         # strategy ladder; a burnt one must not re-test identical bytes.
         _rung_already_tried = cur in all_tried
         all_tried.add(cur)  # the no-op strike IS this strategy's failed cycle
-        _esc, goto = _escalate_strategy(dict(_analysis), all_tried)
-        _next = _next_strategy_rung(cur, all_tried - {cur})
+        _esc, goto = _escalate_strategy(
+            dict(_analysis), all_tried,
+            input_mode=str(state.get("input_mode") or ""),
+        )
+        _next = _next_strategy_rung(
+            cur, all_tried - {cur}, input_mode=str(state.get("input_mode") or "")
+        )
         if goto or _rung_already_tried:
             # [wave-56b F2b] Strategy axis exhausted at strike 1 — the top
             # rung (playwright always gotos: internal_api is skipped) or the
