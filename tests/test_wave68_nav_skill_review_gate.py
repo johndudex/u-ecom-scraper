@@ -122,6 +122,87 @@ class TestGateSplit:
 
 
 @pytest.mark.django_db
+class TestPrimaryPathArtifact:
+    """[wave-68 e2e job-684 catch] The primary navigation path —
+    _accessibility_goto → browser_traverse — never produces
+    navigation_findings.json (only the MCP-unavailable fallback arm runs
+    navigate_explore). Its discovery contract lands in
+    navigation_analysis.json (graph.py persists it after the walk). The
+    findings gate must accept EITHER; the prompt must only name files that
+    exist, or the agent burns calls reading ghosts (site_analysis.json is
+    also absent on the browser path — site_analyzer is skipped)."""
+
+    @pytest.fixture
+    def analysis_only_ws(self, tmp_path, monkeypatch):
+        ws = tmp_path / "workspace" / "gate-test-com"
+        ws.mkdir(parents=True)
+        (ws / "navigation_analysis.json").write_text(
+            '{"search": {"working_url": "https://gate-test-com/collections/all"},'
+            ' "item_links": {"url_examples": ["https://gate-test-com/p/1"]}}'
+        )
+        from django.conf import settings
+
+        monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
+        return ws
+
+    def test_analysis_only_nav_job_runs_agent(
+        self, analysis_only_ws, caplog, quiet_node
+    ):
+        with mock.patch("agents.subagents.create_nav_skill_review") as factory:
+            factory.return_value = mock.MagicMock()
+            with caplog.at_level("INFO"):
+                out = navigate_skill_review(_nav_state(skip_site_analysis=True))
+        assert factory.called, (
+            "the primary browser_traverse path persists navigation_analysis.json, "
+            "not navigation_findings.json — a fresh nav job with ONLY the "
+            "analysis artifact must still review (job 684 bailed here)"
+        )
+        assert not any("not found" in r.message for r in caplog.records)
+        assert isinstance(out, dict)
+
+    def test_message_builder_names_only_existing_files(self, analysis_only_ws):
+        from agents.subagents import build_nav_skill_review_message
+
+        msg = build_nav_skill_review_message(_nav_state(skip_site_analysis=True))
+        text = "".join(getattr(m, "content", str(m)) for m in msg)
+        assert "navigation_analysis.json" in text, (
+            "the existing primary-path artifact must be named for the agent"
+        )
+        assert "navigation_findings.json" not in text, (
+            "the prompt must not send the agent to read a file that does "
+            "not exist (wasted read + confusion)"
+        )
+        assert "site_analysis.json" not in text, (
+            "site_analyzer is skipped on the browser path — the file is a "
+            "ghost there too"
+        )
+
+    def test_message_builder_keeps_full_list_when_all_present(
+        self, tmp_path, monkeypatch
+    ):
+        from agents.subagents import build_nav_skill_review_message
+        from django.conf import settings
+
+        ws = tmp_path / "workspace" / "gate-test-com"
+        ws.mkdir(parents=True)
+        for name in (
+            "navigation_findings.json",
+            "navigation_analysis.json",
+            "site_analysis.json",
+        ):
+            (ws / name).write_text("{}")
+        monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
+        msg = build_nav_skill_review_message(_nav_state())
+        text = "".join(getattr(m, "content", str(m)) for m in msg)
+        for name in (
+            "navigation_findings.json",
+            "navigation_analysis.json",
+            "site_analysis.json",
+        ):
+            assert name in text, f"{name} exists — the prompt must list it"
+
+
+@pytest.mark.django_db
 class TestCheckTrackerWritesMarker:
     def test_rescrape_branch_writes_known_site_rerun(self, db, monkeypatch):
         """The writer side: a known-site rescrape Command carries

@@ -3313,6 +3313,37 @@ def build_nav_skill_review_message(state: dict) -> list:
     url = state.get("url", "")
     platform = state.get("platform", "custom")
 
+    # [wave-68 e2e job-684] Name only the artifacts that actually exist. The
+    # primary browser_traverse path produces navigation_analysis.json (the
+    # fallback arm adds navigation_findings.json), and site_analyzer is
+    # skipped on the browser path — a static list sent the agent to read
+    # ghosts, burning calls and trust.
+    from django.conf import settings
+
+    root = getattr(settings, "PROJECT_ROOT", "")
+    ws_dir = os.path.join(root, "workspace", slug)
+    has_findings = os.path.isfile(os.path.join(ws_dir, "navigation_findings.json"))
+    has_analysis = os.path.isfile(os.path.join(ws_dir, "navigation_analysis.json"))
+    has_site = os.path.isfile(os.path.join(ws_dir, "site_analysis.json"))
+
+    files_lines: list[str] = []
+    if has_findings:
+        files_lines.append(
+            f"- `workspace/{slug}/navigation_findings.json` — raw explorer data "
+            f"(category links, search form, pagination, item links, platform signals)"
+        )
+    if has_analysis:
+        files_lines.append(
+            f"- `workspace/{slug}/navigation_analysis.json` — the traversal "
+            f"discovery contract (working_url, item_links url_examples, pagination, "
+            f"data_source/mechanism, api_endpoint, traverse notes)"
+        )
+    if has_site:
+        files_lines.append(
+            f"- `workspace/{slug}/site_analysis.json` — platform info, connectivity"
+        )
+    files_block = "\n".join(files_lines) if files_lines else "(no artifact files)"
+
     content = (
         f"## OBJECTIVE\n"
         f"Review navigation findings for {url} against existing skills and "
@@ -3321,27 +3352,22 @@ def build_nav_skill_review_message(state: dict) -> list:
         f"**Site URL:** {url}\n"
         f"**Site slug:** {slug}\n"
         f"**Detected platform:** {platform}\n\n"
-        f"## Files to Read\n"
-        f"1. `workspace/{slug}/navigation_findings.json` — raw explorer data "
-        f"(category links, search form, pagination, item links, platform signals)\n"
-        f"2. `workspace/{slug}/site_analysis.json` — platform info, connectivity\n"
-        f"3. `workspace/{slug}/navigation_analysis.json` — structured analysis "
-        f"from synthesize (optional, for reference)\n\n"
+        f"## Files to Read (ONLY these exist — do not read anything else)\n"
+        f"{files_block}\n\n"
         f"## Workflow\n"
-        f"1. READ navigation_findings.json (1 call)\n"
-        f"2. READ site_analysis.json (1 call)\n"
-        f"3. LIST existing skills (1 call)\n"
-        f"4. LOAD 'navigation-patterns' skill — this is the PRIMARY skill to "
+        f"1. READ each navigation artifact listed above (1-2 calls)\n"
+        f"2. LIST existing skills (1 call)\n"
+        f"3. LOAD 'navigation-patterns' skill — this is the PRIMARY skill to "
         f"compare against (1 call)\n"
-        f"5. Optionally LOAD platform-specific skills if the site matches "
+        f"4. Optionally LOAD platform-specific skills if the site matches "
         f"(shopify-detection, sfcc-detection, etc.) — 0-2 calls\n"
-        f"6. COMPARE findings against skills — identify 0-3 genuinely new patterns\n"
-        f"7. APPLY learnings: for each new pattern, call learn_skill (ONE call "
+        f"5. COMPARE findings against skills — identify 0-3 genuinely new patterns\n"
+        f"6. APPLY learnings: for each new pattern, call learn_skill (ONE call "
         f"per pattern) — it appends the '## Learned:' section to the File "
         f"Master for you (format enforced, duplicate-safe). Use "
         f"create_new_skill ONLY for a genuinely new skill (rare). Direct "
         f"write_file/edit_file on skill files are DISABLED.\n"
-        f"8. WRITE your report to workspace/{slug}/nav_learning_report.json "
+        f"7. WRITE your report to workspace/{slug}/nav_learning_report.json "
         f"(1 call — your LAST action)\n\n"
         f"## BUDGET: 15 tool calls maximum.\n\n"
         f"## ⚠️ Safe Auto-Apply Rules\n"

@@ -67,14 +67,19 @@ def navigate_skill_review(state: dict, config=None) -> dict[str, Any]:
         )
         return {}
 
-    # Bail out early if there are no navigation findings to review. This
-    # node only makes sense after a successful navigation_explore run.
+    # Bail out early if there is no navigation evidence to review. Two
+    # producers exist: navigate_explore writes navigation_findings.json (the
+    # MCP-unavailable fallback arm), and the PRIMARY browser_traverse path
+    # persists navigation_analysis.json (the walk's discovery contract).
+    # [wave-68 e2e job-684] the gate used to require findings — dead on the
+    # primary path, so first-run review never ran for modern nav jobs.
     findings_path = os.path.join(root, "workspace", slug, "navigation_findings.json")
-    if not os.path.isfile(findings_path):
+    analysis_path = os.path.join(root, "workspace", slug, "navigation_analysis.json")
+    if not os.path.isfile(findings_path) and not os.path.isfile(analysis_path):
         logger.info(
-            "navigate_skill_review: navigation_findings.json not found at %s "
-            "— skipping skill review (job %s)",
-            findings_path,
+            "navigate_skill_review: no navigation artifacts (navigation_findings.json "
+            "/ navigation_analysis.json) under %s — skipping skill review (job %s)",
+            os.path.join(root, "workspace", slug),
             job_id,
         )
         return {}
