@@ -223,18 +223,22 @@ class TestBootLine:
 
 class TestTesterSkipCounter:
     def test_record_increments_in_shared_cache(self):
+        # [wave-68-bonus re-pin] the counter lives in RAW Redis now (the
+        # LocMem backend made the /health gauge read 0 forever); cleanup
+        # must hit the same backend or the next test inherits the count —
+        # exactly how this file's health test broke post-migration.
         from agents.tools.browser_http import (
             TESTER_SKIP_CACHE_KEY,
             browser_tester_skips_total,
             record_browser_tester_skip,
         )
-        from django.core.cache import cache
+        from scraper.redis_store import get_shared
 
-        cache.delete(TESTER_SKIP_CACHE_KEY)
+        get_shared().delete(TESTER_SKIP_CACHE_KEY)
         assert record_browser_tester_skip("preflight_unhealthy") == 1
         assert record_browser_tester_skip("preflight_unhealthy") == 2
         assert browser_tester_skips_total() == 2
-        cache.delete(TESTER_SKIP_CACHE_KEY)
+        get_shared().delete(TESTER_SKIP_CACHE_KEY)
 
     def test_graph_preflight_skip_records(self):
         src = open(
@@ -247,17 +251,19 @@ class TestTesterSkipCounter:
         )
 
     def test_health_api_surfaces_the_counter(self):
+        # [wave-68-bonus re-pin] same raw-Redis backend for writer and the
+        # dashboard reader — see the record test above for the cleanup rule.
         from agents.tools.browser_http import (
             TESTER_SKIP_CACHE_KEY,
             record_browser_tester_skip,
         )
-        from django.core.cache import cache
+        from scraper.redis_store import get_shared
         from scraper.views import _browser_tester_skips_total
 
-        cache.delete(TESTER_SKIP_CACHE_KEY)
+        get_shared().delete(TESTER_SKIP_CACHE_KEY)
         record_browser_tester_skip("health_api_test")
         assert _browser_tester_skips_total() == 1
-        cache.delete(TESTER_SKIP_CACHE_KEY)
+        get_shared().delete(TESTER_SKIP_CACHE_KEY)
 
     def test_views_check_embeds_counter(self):
         src = open(
