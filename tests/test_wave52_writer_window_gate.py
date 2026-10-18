@@ -186,8 +186,8 @@ class TestGateIsWired:
         import webapp.agents.graph as g
 
         src = inspect.getsource(g._invoke_code_writer)
-        assert "_writer_window_gate(job_id)" in src
-        gate_at = src.index("_writer_window_gate(job_id)")
+        assert "_writer_window_gate(job_id, agent=agent)" in src
+        gate_at = src.index("_writer_window_gate(job_id, agent=agent)")
         invoke_at = src.index("_invoke_agent_with_timeout(")
         assert gate_at < invoke_at
 
@@ -199,7 +199,7 @@ class TestGateIsWired:
         import webapp.agents.graph as g
 
         src = inspect.getsource(g._invoke_code_writer)
-        assert src.index("_writer_window_gate(job_id)") < src.index(
+        assert src.index("_writer_window_gate(job_id, agent=agent)") < src.index(
             "_start_heartbeat(job_id"
         )
 

@@ -152,7 +152,7 @@ class TestLlmAdapter:
 
         captured = {}
 
-        def fake_get_small_llm(temperature=0.3, timeout=None):
+        def fake_get_field_map_llm(temperature=0.3, timeout=None):
             captured["temp"] = temperature
             captured["timeout"] = timeout
 
@@ -167,7 +167,8 @@ class TestLlmAdapter:
             }))
             return llm
 
-        monkeypatch.setattr("agents.llm.get_small_llm", fake_get_small_llm)
+        monkeypatch.setattr("agents.llm.get_field_map_llm",
+                            fake_get_field_map_llm)
         out = t._llm_field_map_adapter(
             ["maker label"], "product", registry_block="- title\n- brand",
         )
@@ -180,7 +181,7 @@ class TestLlmAdapter:
         def boom(**kw):
             raise RuntimeError("down")
 
-        monkeypatch.setattr("agents.llm.get_small_llm", boom)
+        monkeypatch.setattr("agents.llm.get_field_map_llm", boom)
         assert t._llm_field_map_adapter(["x"], "product") == {}
 
     def test_fenced_reply_stripped(self, monkeypatch):
@@ -194,7 +195,7 @@ class TestLlmAdapter:
                 return r
 
         monkeypatch.setattr(
-            "agents.llm.get_small_llm", lambda **kw: _LLM()
+            "agents.llm.get_field_map_llm", lambda **kw: _LLM()
         )
         assert t._llm_field_map_adapter(["a"], "product")["a"]["target"] == (
             "title"
