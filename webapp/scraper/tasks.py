@@ -6400,10 +6400,13 @@ def run_skill_learning(self, job_id: int, payload: dict | None = None) -> str:
         # [wave-68 D6.2] skill-learner was the one agent with NO [MODEL] row
         # ever — the L4 move to post-terminal left its result discarded and
         # nothing called _persist_agent_logs. Persist the trail + the
-        # universal model row like every in-graph agent.
+        # universal model row like every in-graph agent. agent_key uses the
+        # HYPHENATED stem — the [MODEL] row's agent= token and SessionLog
+        # column group by it in the report page (underscore would split the
+        # bucket away from every other row).
         try:
             agent_graph._persist_agent_logs(
-                state, _result or {}, "skill_learner",
+                state, _result or {}, "skill-learner",
                 agent_graph._agent_config({}, "skill_learner"),
             )
         except Exception as _pl_exc:
