@@ -279,12 +279,18 @@ def check_tracker(state: ScrapeState) -> Command:
         if site.status != "in_progress":
             site.status = "in_progress"
             site.save(update_fields=["status"])
+        # [wave-68 e2e RCA] known_site_rerun is the TRUE known-site marker —
+        # nav_skill_review's only gate signal. It mirrors skip_site here
+        # (force_full regenerates navigation, so its skills re-review) and is
+        # deliberately NOT set by _accessibility_goto, whose skip_site_analysis
+        # is a nav-mode latency optimization with no known-site semantics.
         return Command(
             update={
                 "site_status": "in_progress",
                 "skip_site_analysis": skip_site,
                 "skip_product_analysis": skip_product,
                 "skip_code_generation": skip_code,
+                "known_site_rerun": skip_site,
             },
             goto="setup_workspace",
         )
@@ -485,6 +491,7 @@ def _handle_in_progress(site, slug: str, root: str, input_mode: str = "",
                 "site_status": "in_progress",                "skip_site_analysis": True,
                 "skip_product_analysis": True,
                 "skip_code_generation": True,
+                "known_site_rerun": True,
             },
             goto="setup_workspace",
         )
@@ -496,6 +503,7 @@ def _handle_in_progress(site, slug: str, root: str, input_mode: str = "",
                 "site_status": "in_progress",                "skip_site_analysis": True,
                 "skip_product_analysis": True,
                 "skip_code_generation": False,
+                "known_site_rerun": True,
             },
             goto="setup_workspace",
         )
@@ -507,6 +515,7 @@ def _handle_in_progress(site, slug: str, root: str, input_mode: str = "",
                 "site_status": "in_progress",                "skip_site_analysis": True,
                 "skip_product_analysis": False,
                 "skip_code_generation": False,
+                "known_site_rerun": True,
             },
             goto="setup_workspace",
         )

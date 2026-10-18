@@ -49,15 +49,19 @@ def navigate_skill_review(state: dict, config=None) -> dict[str, Any]:
 
     root = getattr(settings, "PROJECT_ROOT", os.getcwd())
 
-    # [QW-2] Known-site re-run marker: skip_site_analysis means this job is a
-    # RE-scrape of an already-analyzed site. The navigation skills were already
-    # reviewed on the first run (learned sections persist in the skill files),
-    # so an LLM re-review re-derives the same sections every re-scrape —
-    # minutes of tail latency for zero new knowledge. NEVER gate fresh sites:
-    # first-run learning is the point of this node.
-    if state.get("skip_site_analysis"):
+    # [QW-2] Known-site re-run marker: known_site_rerun is stamped ONLY by
+    # check_tracker when this job re-runs an already-analyzed site. The
+    # navigation skills were already reviewed on the first run (learned
+    # sections persist in the skill files), so an LLM re-review re-derives the
+    # same sections every re-scrape — minutes of tail latency for zero new
+    # knowledge. NEVER gate fresh sites: first-run learning is the point of
+    # this node. (Wave-68 e2e RCA: this guard used to read skip_site_analysis,
+    # which _accessibility_goto sets on EVERY nav-mode job as a latency
+    # optimization — the router's flag shadowed the marker and nav_skill_review
+    # self-skipped on all fresh navigation/list_page/search_term jobs.)
+    if state.get("known_site_rerun"):
         logger.info(
-            "navigate_skill_review: known-site re-run (skip_site_analysis) — "
+            "navigate_skill_review: known-site re-run (known_site_rerun) — "
             "skills already reviewed on the first run, skipping (job %s)",
             job_id,
         )
