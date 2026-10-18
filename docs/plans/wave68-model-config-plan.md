@@ -1,123 +1,156 @@
 # Wave-68 Plan: Runtime per-agent LLM model config (Django-editable, no restart)
 
-**Status:** v2 — mapper evidence (3 deep-dives) + critic fleet (3 adversarial reviews: 7/10, 6/10, 6/10) applied. Awaiting user review. Not built.
-**Goal:** Choose which LLM model each agent uses from Django admin, effective within seconds (next agent build — no worker restart), current env-selected models visible as defaults, all models routed through the existing LiteLLM proxy, and telemetry that makes model A/B comparisons honest.
-**Non-goals this wave:** admin-editable temperatures/timeouts/retries (follow-up wave — same seam makes it mechanical), per-job model pinning, dollar-cost dashboards (tokens only), prompt changes, playground multi-run benchmarking.
+**Status:** v3 — full replan per user direction (2026-10-18): user-approved build + e2e. Critic fleet round 2 (3 lenses: wiring 6/10, telemetry+admin 6/10, e2e 5/10) folded in; every load-bearing claim re-verified against the pinned container (langchain-openai 1.6.2 / langchain-core 1.6.3) and the user's live LiteLLM proxy (litellm.env). D9/D10 already shipped in wave-68-bonus (80a345a..4b27b9b).
+**Goal:** Choose which LLM model each agent uses from Django admin, effective at next agent build (no restart), current env-selected models visible as defaults, models routable through a LiteLLM proxy, and telemetry that makes model A/B comparisons honest.
+**Non-goals this wave:** admin-editable temperatures/timeouts/retries (follow-up — same seam makes it mechanical); putting all 8 stems on the stretched retry ladder (DECLARED NEXT WAVE, behind the same admin surface — not a side effect here); per-job model pinning; dollar-cost dashboards; prompt changes.
 
 ---
 
-## 0. Critic verdicts (what changed from v1)
+## 0. What round-2 critique changed from v2
 
-- **Restart-free core UNBROKEN (critic 1, 7/10):** no missed caches; events-container isolation clean; graph compile-cache safe. MAJOR fixes adopted: F1 (retry-ladder behavior change — v1 is now explicitly behavior-preserving), F2 (litellm-row-with-routing-off raised hard — now env-fallthrough), F3 (utility-small latency contracts — field-map split out), F4 (context-budget coupling — disclosed + empirically caught by new telemetry).
-- **Evaluation telemetry rebuilt (critic 3, 6/10):** v1's report had survivorship bias (dead invocations wrote no model row) and multiply-attributed job outcomes. v2: universal `[MODEL]` row (success AND dead, `ok=` flag), `requested` stamped at the client, homogeneous-job-only grouping with minimum sample.
-- **Integration details fixed (critic 2, 6/10):** `effective=` now has a real source (stamped on the client in `get_llm` — the old `result.model_used` source was fiction, written nowhere); audit table CUT in favor of Django's built-in LogEntry; save_model old-value trap avoided; registry scoped against the 2 playground choices that KeyError today; canary skip keyed on provider not prefix.
+- **Wiring (6/10):** v2's D2 branch rewrite as written would silently ship the stretched ladder to all 8 stems (`_AGENT_RETRY_OVERRIDES` is populated for every stem, subagents.py:188; resolution returns a truthy model for every stem). v3 pins the exact branch expression (D2) + a per-stem retry/timeout preservation test. Writer is ALWAYS on the override branch today (settings.py:329 `CODE_WRITER_MODEL ... or "glm-5-turbo"` is truthy even unset).
+- **Token capture was dead-on-arrival:** `langchain-openai` auto-enables `stream_usage` ONLY when no custom base_url is set (base.py:889-909, wheel-verified 1.6.2); `get_llm` always sets `openai_api_base` (llm.py:823) → NO usage chunk on any streamed lane (all litellm calls are forced-streamed llm.py:833-835; the writer lane streams too). v2's client-side accumulation ALSO double-counted on same-client re-invokes (budget auto-extend graph.py:4123-4124; writer fix loops 7653-7657/7779-7783). v3: `stream_usage=True` when streaming (env parachute `LLM_STREAM_USAGE=0`) + tokens summed per-invoke from `result["messages"]` (D6.2). Live canary step verifies both providers accept `stream_options` (a 400 there kills every streaming call).
+- **Test action would false-FAIL both available models** (both are reasoning models — measured: 64-token budget fully consumed by reasoning, zero tool calls; GLM@200 OK, DeepSeek forms calls even @64). v3: max_tokens≥1024, pass = tool_calls non-empty OR finish_reason=="stop", `timeout=60` on the Test's get_llm (the classified ladder sleeps up to ~195s on transients), reasoning-token split displayed.
+- **E2e readiness (5/10):** v2's e2e stalled at step one — worker litellm route (`llm.johnjf.xyz/v1` default; `.env` sets no BASE_URL) is a different key-scope and 402-dead today; **django service has NO LITELLM_* env at all** (verified docker-compose.yml:35-80 vs 107-109) → Test action/datalist dead in the web process. Dead-model drill expectation corrected: a typo id → 403 `key_model_access_denied` → `PermissionDeniedError` ∈ `_CALLER_BUG_ERRORS` (llm.py:46-52) → re-raised with ZERO retries, breaker never trips, no swap. Tail agents skip on known-site rescrapes — e2e needs a never-scraped listing URL. Full checklist in §6.
+- **Telemetry mechanics (6/10):** dead-invocation channel was unspecified — v3 routes identity through `agent._model_identity` (stamped at the `_embed_stats` precedent, subagents.py:1502) injected onto `result` at `_invoke_agent_with_timeout`'s four result points + async twin, read by `_persist_agent_logs` at ONE seam (12 persist call sites stay untouched). `swapped=` semantics corrected: effective_model is fixed per client at construction — swapped=1 means "client built while breaker tripped", per-phase visibility only. skill-learner persists nothing today (`run_skill_learning` discards the result, tasks.py:6373-6379) — v3 adds its [MODEL] emission. Report: group by the SessionLog.agent COLUMN, aggregate multi-invoke per (job,agent), legacy-litellm rows bucket separately (stripped names don't string-match), mandatory 7d `job__created_at` window (SessionLog is the biggest table; indexed only on job+seq).
 
-## 1. Current state (mapper-verified, file:line)
+## 1. Current state (mapper+critic-verified, file:line)
 
-- 8 LLM react agents built fresh per node-run through ONE builder `_build_agent` (`webapp/agents/subagents.py:1353-1505`); `get_llm` (`webapp/agents/llm.py:769-849`) constructs a fresh client per call; the compiled-graph lru_cache (`webapp/scraper/services.py:48-60`) freezes topology, not models. **Rule: never hoist agent construction to graph-build time.**
-- Model resolution today: 7 agents hardcode `get_main_llm` → `ZAI_MAIN_MODEL` (`subagents.py:1462` → `llm.py:857`, no retry_cfg, no timeout — the fast global ladder, `llm.py:274-276`); `code-writer` resolves `CODE_WRITER_MODEL` lazily via `AGENT_MODEL_SETTINGS` (`subagents.py:87-89, 1444-1460`) and is the only agent on the override branch (stretched retry ladder `subagents.py:193` + per-agent timeout).
-- Retry/timeout facts (critic-1 verified): `_AGENT_RETRY_OVERRIDES` (`subagents.py:193`) is populated for all 8 stems but consumed ONLY on the override branch — its docstring ("EVERY react agent rides the stretched spread") is stale; timeouts: only `code-writer` has one, others get `LLM_REQUEST_TIMEOUT=300` (`settings.py:445`) — identical for main-model and override branches.
-- `django.core.cache` is LocMemCache per-process (no `CACHES` setting) — cross-process config MUST NOT use it. Live proof-of-bug: `micro_lane.py:37-39` heartbeat (set by micro worker, read by dispatcher) can never be seen cross-process → wave-67 micro lane cannot activate (fix in scope, D9). DB-read-at-call-time is the MaintenanceLock-proven pattern (`models.py:910-941`; workers read it per dispatch, `tasks.py:1356`).
-- LiteLLM = remote HTTPS proxy (`LITELLM_BASE_URL`, default `https://llm.johnjf.xyz/v1`, `settings.py:336`) used via `ChatOpenAI` base_url swap (`llm.py:377-397`); ids `litellm/<name>` (prefix configurable via `LITELLM_MODEL_PREFIXES`, stripped client-side); routing requires `LITELLM_ENABLED` + `LITELLM_API_KEY` else `get_llm` RAISES with no retry (`llm.py:802-815`); litellm-routed calls force streaming (`llm.py:833-835`); breaker (per-process, threshold 4, `llm_breaker.py:36-46`) falls back `LITELLM_FALLBACK_MODEL`→`ZAI_MAIN_MODEL` (`llm.py:400-424`) — **default LITELLM_FALLBACK_MODEL="" silently routes to the incumbent after 4 failures, contaminating any A/B** (settings.py:338-340 comment says the opposite of the code).
-- Telemetry today: `[MODEL]` SessionLog row per agent invoke (`graph.py:12868-12892`) reads `result.model_used` — **written nowhere** — falls back to `response_metadata.model_name`, which streaming calls don't guarantee; row silently skipped when empty. Zero token capture. Dead invocations write a `dead_invocation` ToolCallLog row and RETURN before the `[MODEL]` block (`graph.py:12866`).
-- Utility LLM consumers (all via `get_small_llm`, all on the main worker queue, zero bypasses): url judge (`nodes/url_judge.py:122`), captcha classifier (`tools/probe_tools.py:283`), **field-map adapter (`tasks.py:2195` — designed one-shot 20s budget, returns {} on any failure)**, field discovery (`src/field_discovery.py:237`), nav-traversal ×2 (`experimental/nav_traversal/traversal.py:1490,1587`).
-- Writer canary `_writer_window_gate` probes Z.AI direct with `ZAI_MAIN_MODEL` regardless of the writer's actual model (`graph.py:2965, 9022`); its return only ends a wait loop; BudgetRefused comes from `_effective_timeout` clamp (`graph.py:3536-3560`), unaffected by the gate.
-- Playground choices include `browser_traverse` and `scraper_analyzer` — neither is in `AGENT_PROMPT_MAP` → bare dict index `subagents.py:1362` KeyErrors the playground task TODAY (`models.py:759-768`, `tasks.py:6308`).
-- Outcomes for slicing: ScrapeJob `status/product_count/error_message/duration_seconds/site_name/notes/created_via/input_mode/page_type/platform/scraping_method` (`models.py:114-296`); Step per-phase times; SessionLog retention **7 days failed / 90 days completed** (`retention.py:80-81,163`).
+- 8 LLM react agents built fresh per node-run through ONE builder `_build_agent` (subagents.py:1353-1505); `get_llm` (llm.py:769-849) constructs a fresh client per call; compiled-graph lru_cache (services.py:48-60) freezes topology, not models. **Rule: never hoist agent construction to graph-build time.**
+- Model resolution today: 7 agents take `get_main_llm` → `ZAI_MAIN_MODEL` (fast global ladder, no retry_cfg/timeout — llm.py:274-276); `code-writer` resolves `CODE_WRITER_MODEL` via `AGENT_MODEL_SETTINGS` (subagents.py:87-89, 1444-1460) and is the ONLY agent on the override branch — stretched ladder (subagents.py:183-188) + per-agent timeout + streaming. The `_agent_retry_overrides` docstring (:169-179, "EVERY react agent rides the stretched spread") is FALSE vs implementation — wave-52's job-521 product_analyzer protection was never delivered; correction in D8, delivery declared next wave.
+- `_persist_agent_logs(state, result, agent_name, config)` (graph.py:~12802; 12 call sites incl. nodes/navigate_skill_review.py:115) — `result` is a plain dict; the existing `getattr(result, "model_used", None)` (graph.py:12871) can never hit. Dead invocations write a `dead_invocation` ToolCallLog row and RETURN at :12866 before the [MODEL] block; a wall-clock death writes BOTH `wall_clock_timeout` and `dead_invocation` rows today (:12815-12860 — pre-existing doubling; the new emission must stay single).
+- `stream_usage` fact (wheel-verified, 1.6.2): auto-enabled only with default OpenAI base_url (base.py:889-909, 1242-1259, 1273-1275); with a custom base_url and no explicit `stream_usage=True`, no `stream_options.include_usage` is sent → no usage chunk → NO `usage_metadata`. `usage_metadata.output_tokens` INCLUDES reasoning tokens (completion_tokens_details.reasoning_tokens → output_token_details.reasoning, base.py:3621/3634-3641).
+- LiteLLM routing (llm.py:352-424): ids `litellm/<name>` (prefix configurable, stripped client-side); routing requires `LITELLM_ENABLED` + `LITELLM_API_KEY` else `get_llm` RAISES no-retry (:809-815); litellm calls force streaming (:833-835); breaker per-process threshold 4 cooldown 60s (llm_breaker.py:36-46); fallback `LITELLM_FALLBACK_MODEL` → default "" → `ZAI_MAIN_MODEL`; literal `none` (case-insensitive) = no-swap (:418-420). Health-class failures (timeout/conn/5xx/generic APIError) feed the breaker; `PermissionDeniedError`-class raises re-raised unretried and UNRECORDED (:46-52, 751-759) — typo'd model ids never trip the breaker.
+- User's proxy (litellm.env, live-verified): url `https://litellm-production-fa.../` (append `/v1` for the SDK), two models `openrouter/z-ai/glm-5.3-flash` + `openrouter/deepseek/deepseek-v4.1-flash`, both reasoning models; streaming+tools verified PASS on both (well-formed tool_calls across deltas; usage on final chunk with `stream_options.include_usage` incl. `reasoning_tokens` + per-call cost); max_input 1.31M/1.05M; key is llm_api_routes-only (proxy admin/spend endpoints 403 — proof is client-side only); key allowlist rejects unknown models with 403. The key never gets committed (litellm.env now in .gitignore) or echoed.
+- Compose (verified): celery-worker has `LITELLM_BASE_URL/API_KEY/ENABLED` (:107-109, default `https://llm.johnjf.xyz/v1`); django (:35-80) has NONE. `.env` sets only `LITELLM_API_KEY`. Railway django env needs separate verification at deploy time (not checkable from repo).
+- Utility consumers via `get_small_llm` (llm.py:853-870): url judge (nodes/url_judge.py:122), captcha classifier (tools/probe_tools.py:283), field-map adapter (tasks.py:2167 — designed 20s one-shot, bare-except → {}), field discovery (src/field_discovery.py:237, default timeout 20), nav-traversal ×2 (experimental/nav_traversal/traversal.py:1490,1587). Key→site mapping: `field-map` = tasks.py:2167 ONLY; `utility-small` = the rest.
+- Writer canary `_writer_window_gate(job_id)` (graph.py:3006; single caller graph.py:9022) probes Z.AI direct with `ZAI_MAIN_MODEL` regardless of the writer's model (:2960ish `_writer_canary_payload`); return only ends a wait loop; BudgetRefused comes from `_effective_timeout` (:3536-3560, untouched).
+- Outcomes/retention: ScrapeJob `status/product_count/error_message/duration_seconds/site_name/...` (models.py:114-296) NEVER purged; SessionLog 7d failed-group only (`_PURGEABLE_FAILED_GROUP`, retention.py:76) — captcha/akamai/parked rows persist; failed-job [MODEL] content vanishes at 7d (anchored completed_at).
+- [wave-68-bonus shipped] scraper/redis_store.py exists; migration **0051 taken** (next = 0052); playground cross-map invariant test shipped; `AGENT_CHOICES` pruned to the 6 playable agents (models.py:759-768).
 
-## 2. Design (v2)
+## 2. Design (v3)
 
 ### D1 — Storage: one row per agent, 10 keys, no custom audit table
 
-`AgentModelConfig` (new, `webapp/scraper/models.py`, admin in `webapp/scraper/admin.py`):
-- `agent` — CharField unique, `choices=` from a module-level frozenset registry (callable choices, so future keys aren't import-frozen into forms). **Keys:** the 8 prompt stems (`site-analyzer`, `product-analyzer`, `nav-skill-review`, `code-writer`, `code-tester`, `cleanup`, `skill-learner`, `dagster-converter`) + `field-map` + `utility-small` (the remaining 4 small consumers). `browser-traverse`/`scraper-analyzer` are explicitly OUT (not LLM react agents) — and the playground's KeyError on them gets a friendly validation error instead (D10).
-- `model` — CharField blank="" (blank = follow env). The exact string that would be passed today: plain (`glm-5.3-flash`) or prefixed (`litellm/standardcompute`). Admin input gets a `<datalist>` populated by one GET `{LITELLM_BASE_URL}/models` (graceful empty on any failure — LiteLLM owns the catalog; typos stop failing hours later).
-- `enabled` — BooleanField default False (False = row visible/editable but resolution follows env).
-- `notes`, `updated_at`, `updated_by` (FK, SET_NULL).
-- **No custom event table** (critic-3 cut): Django admin's built-in LogEntry already records who/when per change for every admin path including `list_editable` and deletes.
+`AgentModelConfig` (webapp/scraper/models.py; admin in webapp/scraper/admin.py):
+- `agent` CharField unique, `choices=` callable over a **literal frozenset registry in scraper/models.py** (NO import of agents.* — import-safety verified both directions; sync pinned by a function-level-import test, precedent tests/test_playground_agent_choices.py). **Keys:** 8 prompt stems (`site-analyzer`, `product-analyzer`, `nav-skill-review`, `code-writer`, `code-tester`, `cleanup`, `skill-learner`, `dagster-converter`) + `field-map` + `utility-small`.
+- `model` CharField blank="" (= follow env). Exact string passed to get_llm: plain (`glm-5.3-flash`) or prefixed (`litellm/openrouter/deepseek/deepseek-v4.1-flash`). `clean()` REJECTS whitespace (validation error — keeps the report's whitespace-split parse sound; "/" in ids is then a non-issue).
+- `enabled` BooleanField default False (False = row visible, resolution follows env).
+- `notes`, `updated_at`, `updated_by` (FK, SET_NULL). No custom event table — Django LogEntry covers audit incl. list_editable (verified Django 5.2 saves per-row via save_model+log_change in a transaction).
 
 ### D2 — Resolution: DB read at agent-build time; never raise; explicitly behavior-preserving
 
 ```
 resolve_agent_model(agent_key) -> (model, source)
-  0. AGENT_MODEL_CONFIG_ENABLED=0 env  →  skip to 3 (deploy parachute)
-  1. .filter(agent=key, enabled=True).values_list("model", flat=True).first()   (try/except → WARNING log, step 3)
-  2. row value stripped non-empty:
-       - litellm-prefixed (via llm._is_litellm_model helpers — prefixes configurable) AND routing unavailable → WARNING [MODEL-CONFIG] row + step 3 (never raise at build)
+  0. AGENT_MODEL_CONFIG_ENABLED=0 env  → skip to 3 (deploy parachute; arming it = env change + celery restart — say so)
+  1. .filter(agent=key, enabled=True).values_list("model", flat=True).first()   (try/except → WARNING, step 3)
+  2. value stripped non-empty:
+       - litellm-prefixed AND routing unavailable → WARNING [MODEL-CONFIG] + step 3 (never raise at build)
        - else → (value, "admin")
   3. env: CODE_WRITER_MODEL (code-writer) / ZAI_SMALL_MODEL (field-map, utility-small) / ZAI_MAIN_MODEL (others) → (env, "env")
-  4. "glm-5-turbo" hard default (mirrors today's ""-coercion)
+     (env values are NOT litellm-guarded — only DB rows are; a litellm-prefixed env CODE_WRITER_MODEL with routing off still raises at get_llm, as today)
+  4. "glm-5-turbo" hard default
 ```
-No cache, no select_for_update (single-row read vs single-row UPDATE; Postgres MVCC + READ COMMITTED make torn reads impossible — rationale goes in the model docstring). Wired at exactly two seams:
-- `_build_agent` (`subagents.py:1444-1462`): **behavior-preserving** — non-writer stems get `retry_cfg=None` + no per-agent timeout (identical to today's main-model branch); only `code-writer` keeps its existing overrides. Wiring all 8 stems onto the stretched ladder is a DECLARED follow-up, not a side effect (critic-1 F1).
-- `get_small_llm` (`llm.py:853-870`): resolves `field-map`/`utility-small` once per construct.
-Build log line (`subagents.py:1475`) logs the resolved `(model, source)` — not the stale `_model_override or ZAI_MAIN_MODEL`.
+No cache, no select_for_update (single-row read vs UPDATE; Postgres MVCC — rationale in model docstring). Wired at exactly two seams:
+
+**`_build_agent` (subagents.py:1444-1462) — the exact expression (blocker-B1 fix):**
+```python
+_model, _source = resolve_agent_model(prompt_stem)
+if prompt_stem == "code-writer" or _source == "admin":
+    llm = get_llm(
+        model=_model, temperature=temperature,
+        timeout=_AGENT_LLM_TIMEOUTS.get(prompt_stem),
+        retry_cfg=_AGENT_RETRY_OVERRIDES.get(prompt_stem) if prompt_stem == "code-writer" else None,
+        streaming=True if _writer_streams else None,
+    )
+else:
+    llm = get_main_llm(temperature, streaming=True if _writer_streams else None)
+```
+The inner `retry_cfg ... if prompt_stem == "code-writer"` gate is MANDATORY (`.get()` returns the stretched dict for every stem). `_writer_streams`/`_no_chunk_timeout_override` (:1452, :1463-1470) untouched. Non-writer admin-overridden agents get `retry_cfg=None` + no per-agent timeout (identical to today's main-branch) — the preservation test asserts `_effective_retry_cfg(client)["transient_max"] == 2` for an admin-row non-writer vs `== 4` for code-writer, and timeout None vs 600. Stamp `agent._model_identity = {"requested": _model, "effective": <client's>, "source": _source}` at the `_embed_stats` precedent (:1502). Build log line (:1472-1479) logs resolved `(model, source)`.
+
+**`get_small_llm` (llm.py:853-870):** resolves `field-map`/`utility-small` once per construct. Acceptable hot-path cost (single indexed row); keep OUT of query-count test assertions. Field-map flips also get stamped into the existing [FIELD-MAP] audit blob (`_persist_field_mapping`, tasks.py:2212+) — its silent-{} failure mode otherwise leaves zero model trace.
 
 ### D3 — Semantics: effective at next agent build; documented, not pinned
 
-An admin flip applies to subsequent node-runs (mid-job = subsequent phases). Per-invoke `[MODEL]` rows keep attribution exact per phase; the report's homogeneous-job filter (D6) handles mixed jobs. Per-job pinning deliberately deferred. Admin help text states it.
+An admin flip applies to subsequent node-runs (mid-job = subsequent phases). Per-invoke [MODEL] rows keep attribution exact; the report's homogeneous filter handles mixed jobs. Admin help text states it.
 
 ### D4 — Admin: CRUD + validation + honest Test + escape hatches
 
-- `AgentModelConfigAdmin`: list (`agent`, `model`, `enabled`, computed read-only "effective now" column showing live env-resolved model + source — **this is where your current models are visible without drift**), `list_editable` on model/enabled (Django 5.x saves per-row via save_model inside atomic — audit intact), standard delete (LogEntry covers it).
-- `save_model` re-fetches the old row before `super()` so change messages carry true old→new (form.instance arrives pre-mutated — critic-2 F3).
-- Validation warnings (never blockers, labeled "as seen from the web service — worker env may differ"): enabled with blank model; litellm-prefixed while routing unavailable (delegates to the SAME `_is_litellm_model` helpers, strip-normalized first); `field-map`/`utility-small` set to a litellm model (latency-contract warning — the field-map leg is a designed 20s one-shot, critic-1 F3); code-writer set to a likely-small-context model (help-text disclosure of the 180k input budget — no per-model context data is available without LiteLLM `/model/info`, so this is disclosed, not validated).
-- **Test action (replaces the 1-token ping):** one call through the real `get_llm(model=resolved)` path — streaming=True, one dummy bound tool, prompt demanding a tool call (~200 output tokens); asserts a tool_call arrived + first-chunk latency. Catches the real failure modes (proxy 400 on tools=, streaming instability) before jobs are burned. Help text states it runs in the web process (breaker/env parity with workers not proven by it).
-- Admin actions: **"Disable selected"** and **"Revert selected to env"** (clear model + enabled=False) — one-gesture rollback; select-all+revert = fleet-wide revert.
-- Env kill-switch `AGENT_MODEL_CONFIG_ENABLED=0` short-circuits resolution to env (works even when admin is unreachable).
+- `AgentModelConfigAdmin`: `ordering=("agent",)`, `search_fields=("agent","model","notes")`, `list_display_links=("agent",)` (list_editable members must not be links), `readonly_fields=("updated_at","updated_by")`, list (`agent`, `model`+`enabled` list_editable, computed **"effective now (web process)"** column — per-render compute, rows prefetched once per changelist (avoid N+1), labeled web-process-view), `save_model` stamps `updated_by` + re-fetches old row for true old→new change messages.
+- Warnings (never blockers, labeled "as seen from the web process — worker env may differ"): enabled+blank model; litellm-prefixed while routing unavailable (same `_is_litellm_model` helpers); `field-map`/`utility-small` on a litellm model (20s-latency contract); enabled litellm row + empty `LITELLM_FALLBACK_MODEL` → "this arm silently completes on the incumbent after 4 breaker failures; set `LITELLM_FALLBACK_MODEL=none` for a hard stop"; a `get_llm` RuntimeError (:809-815) in the Test action renders as the NAMED diagnosis "litellm routing unavailable in the web process", not a generic failure.
+- **Test action:** one call through real `get_llm(model=resolved)` — streaming=True, one dummy bound tool, prompt demanding a tool call, **max_tokens=1024** (measured floor: GLM drowns at 64, OK at 200-1024; both models are reasoning models), **timeout=60**, pass = tool_calls non-empty OR finish_reason=="stop", display first-chunk latency + reasoning-token split. Runs in the web process (breaker/env parity with workers not proven by it — help text).
+- Admin actions: **"Disable selected"**, **"Revert selected to env"** (clear model + enabled=False); select-all+revert = fleet rollback. Env kill-switch `AGENT_MODEL_CONFIG_ENABLED=0` short-circuits resolution (arming = env change + celery restart — deploy parachute, not instant).
+- Datalist (`GET {LITELLM_BASE_URL}/models`, verified live): fetched ONLY inside `render_change_form` (never changelist/delete/history); graceful empty on any failure.
 
 ### D5 — Seed: migration 0052 creates all 10 rows enabled=False, model=""
 
-RunPython `get_or_create` (0019 idiom), reverse=noop. Every agent then shows its CURRENT env model in the "effective now" column — existing setup visible in Django, zero snapshot drift. Registry-vs-seed drift is bounded: missing row → env path; the registry completeness test special-cases the 2 non-`AGENT_PROMPT_MAP` keys.
+RunPython `get_or_create` via `apps.get_model("scraper","AgentModelConfig")`, 10 keys inlined, reverse=noop, + seed↔registry consistency test. Every agent then shows its current env model in "effective now" — zero snapshot drift.
 
-### D6 — Telemetry: the A/B measurement, rebuilt per critics
+### D6 — Telemetry: the A/B measurement
 
-1. **Client-stamped model identity (the keystone fix):** `get_llm` stamps `requested_model` (config/env string) and `effective_model` (post-breaker, already computed at `llm.py:820-842`) as client attributes; `ClassifiedRetryChatOpenAI._generate/_stream` also stamps `requested_model` into the returned AIMessage's `response_metadata` (survives to `_persist_agent_logs`' existing metadata fallback). `result.model_used` fiction removed.
-2. **Universal `[MODEL]` row (success AND failure):** the per-invoke row now also fires on the dead-invocation/wall-clock path (`graph.py:12866` early-return moved below the emission), content key=value: `requested= source= effective= ok=0|1 swapped=0|1 agent= tokens_in= tokens_out= llm_calls=`. `swapped=1` when effective≠requested (breaker fallback visibility). Token usage accumulated on the client from `usage_metadata` in `_generate/_stream` (the interception point that already sees every call).
-3. **Report page (read-only admin, `get_urls` precedent `admin.py:312-327`):** groups by (agent, requested model) — **homogeneous jobs only** per agent (all of that agent's rows in the job share one requested value AND requested==effective throughout); shows excluded/mixed-job counts, breaks out per `site_name`, greys groups under 3 jobs, states in the header: tokens-not-dollars, and the retention bound (failed-job rows purge at 7 days — export or conclude A/Bs within the week). Legacy pre-upgrade `[MODEL]` rows (bare free-text) parse via positional fallback.
-4. `field-map`/`utility-small` are configurable but produce no `[MODEL]` rows in v1 (utility consumers don't invoke react agents) — stated on the rows' help text; telemetry for them is a follow-up.
+1. **Identity channel (one seam):** `ClassifiedRetryChatOpenAI` declares `_model_identity: dict|None = PrivateAttr(default=None)` (next to `_breaker_name`, llm.py:619); `get_llm` sets `{"requested", "effective"}` at :820-846 (best-effort setattr on the kill-switch path — pydantic 2.14 accepts, verified). `_build_agent` adds `source` (D2). `_invoke_agent_with_timeout` copies `getattr(agent, "_model_identity", None)` onto `result["_model_identity"]` at its FOUR result points (BudgetRefused ~:3722, exception boxes :3757/:3765, wall-clock ~:3822) + the async twin (~:3463/:3504 region). `_persist_agent_logs` reads `result.get("_model_identity")` — covers success AND every dead shape; the 12 call sites stay untouched. The `result.model_used` fiction is DELETED; no per-message response_metadata stamping (the existing fallback reads only `model_name` — claim dropped, don't "restore" it).
+2. **`stream_usage=True` in get_llm base_kwargs whenever the effective client streams** + env parachute `LLM_STREAM_USAGE=0`. Without it every streamed lane reports no tokens (base_url kills the auto-enable); with it providers send the usage chunk (both verified live). E2e step 0 canaries both routes accept `stream_options` (a 400 kills every streaming call).
+3. **Universal `[MODEL]` row (success AND dead):** dead-path early-return (:12866) moves below the emission; SINGLE emission (don't inherit the wall-clock doubling). Canonical format, whitespace-free values, keys parsed unordered:
+   `[MODEL] requested=<id> source=admin|env|legacy effective=<id|na> ok=0|1 swapped=0|1 agent=<stem> ladder=default|stretched llm_calls=<n|na> tokens_in=<n|na> tokens_out=<n|na> tokens_reasoning=<n|na>`
+   - Tokens/llm_calls summed **per-invoke from `result["messages"]`** (sum `usage_metadata` over AI messages; count AI messages; na on dead rows) — per-invoke by construction, no client state, immune to same-client re-invoke double-count. `ladder=` records which retry ladder the arm rode (the next wave's ladder roll-out must not silently muddy a running A/B).
+   - `swapped=1` when effective≠requested. SEMANTICS (help + report legend): effective is fixed per client at construction — swapped=1 = "this invoke's client was BUILT while the breaker was tripped" (per-phase visibility; mid-invoke trips never re-route). `llm_calls` = successful AI messages (classified-retry attempts inside one call count once).
+4. **skill-learner persist:** `run_skill_learning` captures the discarded result (tasks.py:6373-6379) and calls `_persist_agent_logs` (job_id in scope) — today it is the one agent with NO row ever. Playground runs (no job_id) stay unpersisted — disclosed.
+5. **Report page (read-only admin, get_urls precedent admin.py:312-327):** rows parsed `content.startswith("[MODEL] ")` → whitespace tokens → `k=v` partition on first "="; token without "=" → legacy row → `requested=<rest> source=legacy effective=<rest> ok=1 swapped=0 tokens=na` (ok=1 is an ASSUMPTION — legacy rows only wrote on success; stated). Grouped by (agent, requested) with agent taken from the SessionLog.agent COLUMN (not the content token); per (job,agent) multi-invokes AGGREGATED first (sum tokens, count invokes); **homogeneous jobs only** (one requested AND requested==effective throughout); mixed/excluded counted; per-site breakout; groups under 3 jobs greyed; legacy-litellm stripped-name rows bucketed separately (never string-matched against prefixed values); MANDATORY `job__created_at` window default 7d (biggest table, indexed job+seq only). Header: tokens-not-dollars; **tokens_out includes reasoning burn** (tokens_reasoning= separates it); retention wording per §1 (failed-group rows purge at 7d — ScrapeJob/site/duration survive).
+6. `field-map`/`utility-small`: configurable, no [MODEL] rows in v1 (stamped into [FIELD-MAP] instead) — help-text stated.
 
 ### D7 — Canary skip keyed on PROVIDER, not prefix
 
-`_writer_window_gate` (single caller `graph.py:9022`) skips when `_provider_for(effective_writer_model)[0]` ≠ the Z.AI base URL — a plain non-main Z.AI model keeps the gate (it probes the right provider family), any litellm model skips it. Verified safe: gate return only ends a wait loop; BudgetRefused lives in `_effective_timeout` (untouched); skipping also removes up to 600s of gate sleep from the job deadline.
+`_writer_window_gate` skips when `_provider_for(effective_writer_model)[0]` ≠ the Z.AI base URL. Plumbing (was unwireable in v2): single caller (graph.py:9022) reads `getattr(agent, "_model_identity", None)` and passes it in; predicate unchanged. Post-breaker-swap effective==Z.AI → gate correctly re-arms. Gate return only ends a wait loop; BudgetRefused lives in `_effective_timeout` (untouched).
 
 ### D8 — Declared non-changes + comment corrections
 
-Breaker/fallback mechanics unchanged (per-process breaker; env-controlled fallbacks). **Disclosed:** default `LITELLM_FALLBACK_MODEL=""` silently completes a litellm experiment on the incumbent after 4 failures — admin help + report's `swapped=` marker expose it, and the stale `settings.py:338-340` comment gets corrected; recommend `LITELLM_FALLBACK_MODEL=none`-equivalent posture during A/B windows. `v__` patch stays global/model-blind. Streaming: litellm-routed analysis lanes will force-stream with the global 240s no-chunk watchdog (writer keeps its 300s) — stated. `_AGENT_RETRY_OVERRIDES` docstring corrected to match reality (override-branch-only).
+Breaker/fallback mechanics unchanged. `settings.py:338-340` stale comment corrected; `_agent_retry_overrides` docstring (:169-179) corrected to override-branch-only reality. `LITELLM_FALLBACK_MODEL=none` is the literal hard-stop posture for A/B windows. `v__` patch stays global/model-blind (reasoning_content is never extracted by langchain-openai 1.6.2 — never reaches additional_kwargs, request history, tool-args, or content — benign through this stack; Test action is the tripwire). Litellm-routed analysis lanes force-stream with the 240s no-chunk watchdog (writer keeps 300s) — stated. **Next wave (declared):** all stems onto the stretched ladder behind the same admin surface, with `ladder=` telemetry already in place.
 
-### D9 — Bonus fix (wave-67 bug, in scope): micro-lane heartbeat LocMem trap
+### D9/D10 — SHIPPED in wave-68-bonus (80a345a, 7251b09, bd184ae, 4b27b9b)
 
-RCA complete (`docs/plans/wave68-bonus-bugfixes-rca-plan.md`, Part A): CONFIRMED but **moot today** — no heartbeat setter exists yet (Stage-3 owns it) AND LocMem makes writes invisible to all three reader containers. Routing fails safe (degrades to main); the rescue arm fails unsafe under partial activation. Fix refined by RCA: `_RedisSetnxStore` moves to neutral `scraper/redis_store.py` + a plain `set(key, value, ex=timeout)` (NOT setnx — heartbeat is last-writer-wins), reader wires the currently-dead `MICRO_HEARTBEAT_FRESH_S` into freshness enforcement. RCA also found a **live prod instance** of the same class (tester-skips /health gauge stuck at 0 since wave-33, `browser_http.py:528`) — fixed in the same batch (A4 there).
-
-### D10 — Bonus fix: playground dead-choice guard
-
-RCA complete (`docs/plans/wave68-bonus-bugfixes-rca-plan.md`, Part B): CONFIRMED — and escalated: `browser_traverse` is the **default-selected** dropdown option (Run with defaults = guaranteed KeyError), docs/testing_guide.md §5 instructs users into the other dead choice, and `scraper_analyzer` is a true regression (worked Jun 26 → Jul 22, broke at `a66e33f` when the node went deterministic). Job fail-fasts with a cryptic error (not a hang). Fix refined: computed playable allowlist (`AGENT_PROMPT_MAP ∩ AGENT_CHOICES`) in views POST + task-level net, template cleanup (default → site_analyzer, drop ghost prompts/iterations), testing_guide §5 rewrite, and the systemic one-line cross-map invariant test. Restore-as-playable rejected for both (RCA rationale).
+micro-lane heartbeat raw-Redis + tester-skip gauge live fix; playground dead-choice guards + cross-map invariant. RCA: docs/plans/wave68-bonus-bugfixes-rca-plan.md. Removed from build order.
 
 ## 3. Build order (TDD, red-first per item)
 
-1. D9 micro-lane Redis heartbeat (ships the wave-67 bug fix first — smallest, unblocks).
-2. `AgentModelConfig` + registry + choices + migration 0052 seed (0051 was taken by wave-68-bonus's AgentPlayground choices prune) (+ tests: registry completeness, seed idempotency).
-3. `resolve_agent_model` (+ tests: admin override, env fallthrough, disabled/missing row, DB error→env WARNING, litellm-routing-off→env, kill-switch, blank coercion; behavior-preservation test asserting retry_cfg/timeouts for non-writer stems).
-4. Wire `_build_agent` + `get_small_llm`; build-log line (+ per-agent resolution tests; utility consumers unaffected when rows disabled).
-5. D10 playground guard (+ test).
-6. D6.1 client stamps (+ tests: requested/effective attrs, response_metadata stamp, breaker-swap marking).
-7. D6.2 universal `[MODEL]` row incl. dead path (+ tests: ok=0 on dead invocation, key=value parse, swapped flag, token accumulation).
-8. D4 admin (+ tests: save_model old→new message, actions, warnings incl. litellm-routing and latency-contract arms, Test smoke with bound tool).
-9. D7 canary provider-skip (+ test on the predicate).
-10. D6.3 report page (+ tests: homogeneous filter, mixed-job exclusion counting, per-site grouping, min-sample grey, legacy-row parse).
-11. Full gate (`ruff check webapp/ src/` + pytest) baseline-identical; e2e: enable one litellm model on a low-risk agent (e.g. `nav-skill-review`), fire one job, verify `[MODEL]` row + report attribution + `swapped` behavior, revert to env.
+1. `stream_usage=True` + `LLM_STREAM_USAGE` parachute in get_llm (+ test: streamed fake call's final chunk carries usage_metadata; parachute off → absent).
+2. `AgentModelConfig` + literal frozenset registry + callable choices + migration 0052 seed (+ registry completeness vs AGENT_PROMPT_MAP via function-level import; seed idempotency + consistency; whitespace-rejecting clean()).
+3. `resolve_agent_model` (+ tests: admin override, env fallthrough, disabled/missing row, DB error→env WARNING, litellm-row+routing-off→env, kill-switch, blank coercion).
+4. Wire `_build_agent` (exact D2 expression) + `get_small_llm` + `agent._model_identity` stamp + build-log line. **The behavior-preservation test is the wave's first red test:** per-stem effective retry_cfg (`transient_max` 2 vs 4) + timeout (None vs 600) + writer keeps `_writer_streams`/no-chunk override.
+5. D6.1 identity channel: PrivateAttr + get_llm stamp + `_invoke_agent_with_timeout` result injection (4 points + async twin) (+ tests per shape).
+6. D6.2/3 universal [MODEL] row: dead-path emission move (single), messages-sum tokens, format, skill-learner persist, [FIELD-MAP] stamp (+ tests: ok=0 dead row, legacy parse, swapped, token sums incl. tokens_reasoning, no double row on wall-clock).
+7. D4 admin (+ tests: save_model old→new, actions, all warning arms, Test smoke with bound tool @1024/timeout=60, named 809-815 diagnosis, datalist change-form-only).
+8. D7 canary provider-skip (+ predicate test; caller plumbing).
+9. D6.5 report page (+ tests: homogeneous filter, aggregation, mixed-exclusion counts, legacy + legacy-litellm buckets, 7d window).
+10. D8 comment/docstring corrections (+ settings.py:338-340).
+11. Full gate (`ruff check webapp/ src/` + pytest, tail-read NOT exit-code) baseline-identical → **e2e per §6** (step 0 env reconcile FIRST).
 
-## 4. Decisions taken on the plan's open questions (supersede v1)
+## 4. Decisions (supersede v1/v2)
 
-- Q1 → split: `field-map` separate from `utility-small` (incompatible latency contracts).
-- Q2 → tokens fold into the universal `[MODEL]` row (one parse, one row per invoke).
-- Q3 → canary skip keyed on provider (D7), skip-arm safe vs BudgetRefused (verified).
-- Q4 → YES env kill-switch `AGENT_MODEL_CONFIG_ENABLED` (D2/D4).
-- Q5 → report in admin for v1 (single operator); dashboard promotion later if wanted.
+- Q1 field-map/utility-small split — kept (incompatible latency contracts).
+- Q2 tokens in the universal row — kept, messages-summed (round-2 M1).
+- Q3 canary skip on provider — kept, now with plumbing (D7).
+- Q4 env kill-switch — kept, arming-restart disclosed.
+- Q5 report in admin — kept.
+- New: retry-ladder delivery to all stems = next wave (behavior-preserving this wave); tokens from messages not client; identity via result not response_metadata; Test action 1024 tokens.
 
 ## 5. Risks / rollbacks
 
-- Instant rollback per row (`enabled=False`), per-selection (admin action), fleet-wide (select-all + revert), or absolute (env kill-switch). No restart at any point.
-- A/B contamination modes are now visible rather than silent: breaker fallback (`swapped=1`), mixed-model jobs (excluded count), survivorship (ok=0 rows), incumbent-fallback default (`LITELLM_FALLBACK_MODEL` disclosure).
-- Small-context writer experiment: hard 400s remain possible (no per-model context data available v1) — but dead-invocation rows make it visible on the first job instead of after 10.
-- No new dependencies, no compose changes, no worker restart; deploy = django+celery before browser-service (standing rule).
+- Instant rollback per row / selection / fleet (admin actions); absolute via `AGENT_MODEL_CONFIG_ENABLED=0` (env change + celery restart).
+- Contamination modes visible not silent: `swapped=1`, mixed-job exclusions, ok=0 rows, `LITELLM_FALLBACK_MODEL` warning, `ladder=` field.
+- Compose changes ARE in scope (declared): django service gains LITELLM_* (+ optional LITELLM_FALLBACK_MODEL / AGENT_MODEL_CONFIG_ENABLED); `.env` gains BASE_URL+key swap. Model FLIPS stay restart-free; env-var changes are not.
+- Reasoning models: benign through the client stack (verified vs 1.6.2); cost = latency + tokens_out inflation (measured, disclosed); no max_tokens is set on react agents (no drown risk in live jobs).
+- No new Python dependencies; deploy order standing rule: django+celery BEFORE browser-service.
+
+## 6. E2E checklist (builder executes literally; ~3 h wall)
+
+**Step 0 — Env reconcile (one-time, ~10 min, BEFORE anything litellm).** `.env`: set `LITELLM_BASE_URL=https://litellm-production-faa2.up.railway.app/v1` (note `/v1`), replace `LITELLM_API_KEY` with the litellm.env key via redirection — NEVER printed (`grep '^key=' litellm.env | cut -d= -f2- > tmp` style). docker-compose.yml django service: add `LITELLM_BASE_URL`/`LITELLM_API_KEY`/`LITELLM_ENABLED` (same ${VAR:-} pattern). `docker compose up -d django celery-worker` (recreate; browser-service untouched). Canary: one streaming call with `stream_options={"include_usage":true}` through BOTH the litellm route and Z.AI direct — both must accept (400 here = stop, every streaming call dies). PASS: `docker compose exec celery-worker printenv LITELLM_BASE_URL` shows /v1 URL; GET `$LITELLM_BASE_URL/models` (Bearer from env) lists both openrouter models.
+**Step 1 — Gate green.** Full gate baseline-identical (read output text; pipe-to-tail masks exit codes).
+**Step 2 — Admin smoke.** Row: agent=`nav-skill-review`, model=`litellm/openrouter/z-ai/glm-5.3-flash`, enabled=True → Test action. PASS: streaming returns, tool_calls non-empty, finish_reason=="tool_calls", TTFB + reasoning split displayed, "effective now" shows the model + source=admin.
+**Step 3 — Playground pre-job smoke (~15 min).** site_analyzer via Agent Playground (seed per testing_guide §5; playground runs in celery-worker = real env parity). PASS: log `Creating agent 'site_analyzer' (model=litellm/...)`; run completes. Don't overlap with a live job (worker is shared).
+**Step 4 — Main e2e job (~45-60 min).** ONE job via the w67 CSRF pattern: **never-scraped** royaldesign.com/us listing URL (sibling category of mixing-bowls — skip flags are URL-keyed; tail agents early-return on rescraped URLs), `nav_method=listing`, `scope=firstn`, `scope_value=10`, `content_type=product`, core 4 fields, `force=1`. Watch `docker compose logs -f celery-worker | grep -E "Creating agent|\[MODEL|dead_invocation|breaker|PermissionDenied|navigate_skill_review"`. PASS: job SUCCESS with nav-skill-review RAN (not skipped); SQL `SELECT created_at, agent, content FROM scraper_sessionlog WHERE job_id=<J> AND content LIKE '[MODEL]%'` shows `requested=litellm/openrouter/z-ai/glm-5.3-flash source=admin effective=<same> ok=1 swapped=0 tokens_in>0 tokens_out>0`; `nav_learning_report.json` in scrapers/<slug>/analysis/; report page (D6.5) shows the group NOT excluded/mixed. Proxy discriminator: `effective` echo carries the `openrouter/` prefix through the proxy (Z.AI direct echoes bare `glm-5.3-flash`).
+**Step 5 — Revert-to-env live (~30 min).** Admin action "Revert selected to env" → SECOND small job (another fresh URL, firstn 5). PASS: nav-skill-review row `requested=glm-5.3-flash source=env`, swapped=0.
+**Step 6 — Dead-model drill (~15 min, no job burn).** Row model=`litellm/openrouter/deepseek/deepseek-v4.1-flashtypo` enabled=True → playground re-run. EXPECTED (corrected): immediate `PermissionDeniedError` 403 `key_model_access_denied`, ZERO retries, NO breaker events, task FAILED loud. Then optional THIRD job: EXPECTED job still SUCCESS; nav-skill-review dead path writes ok=0 row `requested=<typo> effective=<typo> swapped=0` + `dead_invocation` ToolCallLog row; all other agents env and unaffected. **There is deliberately NO swap — 403 is the caller-bug class.**
+**Step 7 — Optional breaker-swap arm (~20 min, only BEFORE step 0's env switch, or with a deliberately 402-dead row).** `litellm/standardcompute` (health-class 402 → breaker-recorded) → after 4 failures next client builds on `ZAI_MAIN_MODEL`. PASS: [MODEL] rows `requested=litellm/standardcompute effective=glm-5.3-flash swapped=1`. Only controlled swapped=1 demo available.
+**Step 8 — Cleanup.** Revert row to env (or leave a deliberate A/B row with user sign-off); archive logs; export report data if the A/B window matters (failed-group SessionLog purges at 7d).
+
+Estimated spend: cents-scale (probe per-call costs ~2-9e-05; a 10-item job on a flash model trivial).

@@ -2,6 +2,7 @@ import re
 from urllib.parse import urlparse
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 
 
@@ -988,3 +989,74 @@ class MaintenanceLockEvent(models.Model):
     def __str__(self):
         actor = self.updated_by.username if self.updated_by_id else "unknown"
         return f"{'enable' if self.enabled else 'lift'} by {actor} at {self.created_at:%Y-%m-%d %H:%M}"
+
+
+# [wave-68] The configurable LLM consumers: the 8 react-agent prompt stems
+# plus the two utility keys. LITERAL frozenset — this module must not import
+# agents.* at module level (Django loads models before the agent graph is
+# safe to import; subagents.py likewise imports scraper.models at function
+# level only). Sync against AGENT_PROMPT_MAP is pinned by
+# tests/test_wave68_model_config.py via a function-level import.
+AGENT_MODEL_REGISTRY = frozenset({
+    "site-analyzer",
+    "product-analyzer",
+    "nav-skill-review",
+    "code-writer",
+    "code-tester",
+    "cleanup",
+    "skill-learner",
+    "dagster-converter",
+    "field-map",
+    "utility-small",
+})
+
+
+def agent_model_choices():
+    """Callable choices over AGENT_MODEL_REGISTRY — new registry keys are
+    picked up by admin forms without touching migration state (Django 5
+    serializes the callable by reference, not its value)."""
+    return [(k, k) for k in sorted(AGENT_MODEL_REGISTRY)]
+
+
+class AgentModelConfig(models.Model):
+    """Per-agent LLM model override, editable in Django admin, no restart.
+
+    Resolution happens at agent-build time (``agents.resolve_agent_model``,
+    called fresh on every build — agents are built per node-run, so an admin
+    flip is effective at the next phase). The read is deliberately UNCached:
+    no ``django.core.cache`` (LocMem is per-process — the micro-lane
+    heartbeat bug class, wave-68-bonus) and no select_for_update (single-row
+    read vs single-row UPDATE; Postgres MVCC + READ COMMITTED make torn
+    reads impossible). Blank ``model`` or ``enabled=False`` → resolution
+    follows the env (current setup stays visible as the default posture).
+    """
+
+    agent = models.CharField(max_length=64, unique=True, choices=agent_model_choices)
+    # The exact string handed to get_llm: plain ("glm-5-turbo") or
+    # LiteLLM-prefixed ("litellm/openrouter/deepseek/deepseek-v4.1-flash").
+    model = models.CharField(max_length=200, blank=True, default="")
+    enabled = models.BooleanField(default=False)
+    notes = models.TextField(blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="agent_model_configs",
+    )
+
+    class Meta:
+        app_label = "scraper"
+        ordering = ["agent"]
+        verbose_name = "Agent Model Config"
+        verbose_name_plural = "Agent Model Configs"
+
+    def __str__(self):
+        return f"{self.agent}: {self.model or '(env)'}{' [on]' if self.enabled else ' [off]'}"
+
+    def clean(self):
+        # The [MODEL] telemetry row is parsed by whitespace-splitting; a
+        # model id containing whitespace would poison every downstream
+        # parse. Reject at the form layer (admin), not save().
+        if self.model and self.model.split() != [self.model]:
+            raise ValidationError(
+                {"model": "Model id must not contain whitespace."}
+            )

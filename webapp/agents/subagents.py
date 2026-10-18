@@ -30,7 +30,7 @@ from .constants import (
     FINAL_RETRY_SENTINEL,
     FINGERPRINT_METHOD_PREFIXES,
 )
-from .llm import get_llm, get_main_llm
+from .llm import get_llm, get_main_llm, resolve_agent_model
 from .prompts import load_agent_prompt
 
 logger = logging.getLogger(__name__)
@@ -1439,23 +1439,27 @@ def _build_agent(
 
     tools = _strip_v_prefix_from_tools(tools)
     _install_invocation_cancellation()
-    from django.conf import settings as _settings
-
-    _model_setting = AGENT_MODEL_SETTINGS.get(prompt_stem)
-    _model_override = (
-        getattr(_settings, _model_setting, None) if _model_setting else None
-    )
+    _model, _source = resolve_agent_model(prompt_stem)
     # [wave-58 guardian change 4] writer-scoped streaming (RCA A7): forced
     # True for the writer lane (kill-switch CODE_WRITER_STREAMING=0), left
     # None for every other agent so their clients keep the litellm-only
     # default.
     _writer_streams = prompt_stem == "code-writer" and _code_writer_streams()
-    if _model_override:
+    # [wave-68 D2] code-writer keeps its override branch whatever the source;
+    # an ADMIN flip moves a non-writer onto the get_llm branch but with
+    # retry_cfg=None + no per-agent timeout (behavior-preserving). The inner
+    # retry_cfg gate is MANDATORY: _AGENT_RETRY_OVERRIDES holds the stretched
+    # dict for every stem, but only code-writer consumes it today.
+    if prompt_stem == "code-writer" or _source == "admin":
         llm = get_llm(
-            model=_model_override,
+            model=_model,
             temperature=temperature,
             timeout=_AGENT_LLM_TIMEOUTS.get(prompt_stem),
-            retry_cfg=_AGENT_RETRY_OVERRIDES.get(prompt_stem),
+            retry_cfg=(
+                _AGENT_RETRY_OVERRIDES.get(prompt_stem)
+                if prompt_stem == "code-writer"
+                else None
+            ),
             streaming=True if _writer_streams else None,
         )
     else:
@@ -1470,9 +1474,10 @@ def _build_agent(
             pass  # a stub client in tests; the override is best-effort
 
     logger.info(
-        "Creating agent '%s' (model=%s, temp=%.1f, prompt_stem=%s, tools=%d)",
+        "Creating agent '%s' (model=%s, source=%s, temp=%.1f, prompt_stem=%s, tools=%d)",
         agent_name,
-        _model_override or getattr(_settings, "ZAI_MAIN_MODEL", "glm-5-turbo"),
+        _model,
+        _source,
         temperature,
         prompt_stem,
         len(tools),
@@ -1500,6 +1505,15 @@ def _build_agent(
         )
     try:
         agent._embed_stats = _embed_stats  # None → the node writes no row
+        # [wave-68 D6.1] build-time model identity — the [MODEL] telemetry
+        # row's source of truth on BOTH the success and dead-invocation
+        # paths (a dead invoke has no result metadata to read).
+        _ident = getattr(llm, "_model_identity", None) or {}
+        agent._model_identity = {
+            "requested": _model,
+            "effective": _ident.get("effective", _model),
+            "source": _source,
+        }
     except Exception:
         pass  # a stub agent object in tests; measurement is best-effort
     return agent

@@ -327,6 +327,11 @@ ZAI_SMALL_MODEL = config("ZAI_SMALL_MODEL", default="glm-5-turbo")
 # exports CODE_WRITER_MODEL="" when .env doesn't set it (decouple returns ""
 # for present-but-empty, it does NOT substitute the default).
 CODE_WRITER_MODEL = config("CODE_WRITER_MODEL", default="glm-5-turbo") or "glm-5-turbo"
+# [wave-68] deploy parachute for admin model overrides: =0 makes
+# resolve_agent_model skip the DB entirely (env models only). Arming it is an
+# env change + celery restart — it is the breaker-glass option, not the
+# per-row instant rollback (enabled=False in admin).
+AGENT_MODEL_CONFIG_ENABLED = config("AGENT_MODEL_CONFIG_ENABLED", default=True, cast=bool)
 # LiteLLM proxy provider routing (code_writer via llm.johnjf.xyz). A model name
 # prefixed with one of LITELLM_MODEL_PREFIXES (e.g. CODE_WRITER_MODEL=
 # litellm/standardcompute) routes to LITELLM_BASE_URL with the prefix stripped
@@ -382,6 +387,12 @@ LLM_CIRCUIT_BREAKER_COOLDOWN = config("LLM_CIRCUIT_BREAKER_COOLDOWN", default=60
 # Phase 2 classified retry (Per-Phase Execution Contract). Kill-switch off →
 # revert to pre-Phase-2 plain ChatOpenAI with the blind max_retries below.
 LLM_CLASSIFIED_RETRY = config("LLM_CLASSIFIED_RETRY", default=True, cast=bool)
+# [wave-68] request stream_options.include_usage on streamed calls. langchain-
+# openai only auto-requests usage chunks on the DEFAULT OpenAI base_url; we
+# always set a custom one, so without this no streamed lane reports
+# usage_metadata. Parachute: a provider that 400s on stream_options kills every
+# streaming call — LLM_STREAM_USAGE=0 escapes without a code change.
+LLM_STREAM_USAGE = config("LLM_STREAM_USAGE", default=True, cast=bool)
 LLM_MAX_RETRIES = config("LLM_MAX_RETRIES", default=5, cast=int)  # only used when classified retry OFF
 LLM_RETRY_TRANSIENT_MAX = config("LLM_RETRY_TRANSIENT_MAX", default=2, cast=int)   # timeout/conn/5xx
 # 429 class has its own ladder (job 12: 4× 429 in 8s burned 3 attempts in ~7.5s).

@@ -3409,6 +3409,18 @@ def _shutdown_loop_no_executor_join(loop) -> None:
         loop.close()
 
 
+def _with_model_identity(result, agent):
+    """[wave-68 D6.1] Copy the build-time model identity onto the result dict
+    so ``_persist_agent_logs`` can emit the [MODEL] telemetry row on BOTH the
+    success and every dead path (a dead invoke has no messages to read
+    identity from). One chokepoint — its 12 call sites stay untouched."""
+    if isinstance(result, dict) and "_model_identity" not in result:
+        ident = getattr(agent, "_model_identity", None)
+        if ident:
+            result["_model_identity"] = dict(ident)
+    return result
+
+
 def _invoke_agent_async(agent, messages, agent_cfg, phase, job_id, timeout):
     """Run ``agent.ainvoke`` under ``asyncio.wait_for`` in a fresh event loop.
 
@@ -3488,11 +3500,14 @@ def _invoke_agent_async(agent, messages, agent_cfg, phase, job_id, timeout):
         # wait from t0 so the payload names BOTH windows (the literal phrase
         # stays: all consumers are substring matches).
         _waited = _time.monotonic() - t0
-        return {"messages": [],
-                "_error": (f"wall-clock timeout after {timeout:.0f}s base "
-                           f"(thread stopped at {_waited:.0f}s)"),
-                "_error_class": "WallClockTimeout",
-                "_waited_s": round(_waited, 1)}
+        return _with_model_identity(
+            {"messages": [],
+             "_error": (f"wall-clock timeout after {timeout:.0f}s base "
+                        f"(thread stopped at {_waited:.0f}s)"),
+             "_error_class": "WallClockTimeout",
+             "_waited_s": round(_waited, 1)},
+            agent,
+        )
     except ExecutionLeaseLostError:
         # [wave-67 L1] async twin of the sync arm's re-raise: a superseded
         # run unwinds the graph instead of returning an _error dict.
@@ -3509,7 +3524,9 @@ def _invoke_agent_async(agent, messages, agent_cfg, phase, job_id, timeout):
             "_invoke_agent_with_timeout[%s]: traceback:\n%s",
             phase, traceback.format_exc(limit=8),
         )
-        return {"_error": str(exc)[:200], "_error_class": type(exc).__name__}
+        return _with_model_identity(
+            {"_error": str(exc)[:200], "_error_class": type(exc).__name__}, agent
+        )
     finally:
         unstamp_invocation(_stamp_token)
         # Every path above (success, timeout, error): reap leftover tasks and
@@ -3519,7 +3536,7 @@ def _invoke_agent_async(agent, messages, agent_cfg, phase, job_id, timeout):
             _shutdown_loop_no_executor_join(loop)
         except Exception:
             pass
-    return result
+    return _with_model_identity(result, agent)
 
 
 # [wave-22 A3] Task-scoped job budget. Every phase wall clock is clamped to
@@ -3725,8 +3742,11 @@ def _invoke_agent_with_timeout(
             # [wave-30 W30-1] Named outcome: "never ran — out of job budget"
             # is not "ran out of time mid-work" (WallClockTimeout), and the
             # W30-2 finisher + terminal notes route on the difference.
-            return {"messages": [], "_error": _clamp_reason,
-                    "_error_class": "BudgetRefused"}
+            return _with_model_identity(
+                {"messages": [], "_error": _clamp_reason,
+                 "_error_class": "BudgetRefused"},
+                agent,
+            )
     except Exception:
         pass
     try:
@@ -3921,11 +3941,14 @@ def _invoke_agent_with_timeout(
         # payload said 1800s). The literal phrase stays a prefix: every
         # consumer is a substring match. _waited_s carries the number so
         # telemetry never has to parse the string.
-        return {"messages": [],
-                "_error": (f"wall-clock timeout after {timeout:.0f}s base "
-                           f"(thread stopped at {_waited:.0f}s)"),
-                "_error_class": "WallClockTimeout",
-                "_waited_s": round(_waited, 1)}
+        return _with_model_identity(
+            {"messages": [],
+             "_error": (f"wall-clock timeout after {timeout:.0f}s base "
+                        f"(thread stopped at {_waited:.0f}s)"),
+             "_error_class": "WallClockTimeout",
+             "_waited_s": round(_waited, 1)},
+            agent,
+        )
     # [wave-67 L1] A superseded run does not continue: re-raise so the node,
     # the graph, and the celery task unwind to the honest-failure finalize
     # (which writes status/error only — never artifacts).
@@ -3933,7 +3956,7 @@ def _invoke_agent_with_timeout(
     if isinstance(_result, dict) and _result.get("_error_class") == "ExecutionLeaseLostError":
         raise (_result.get("_error_exc") or ExecutionLeaseLostError(
             str(_result.get("_error") or "execution lease lost")))
-    return _result or {"messages": []}
+    return _with_model_identity(_result or {"messages": []}, agent)
 
 
 def _run_budgeted_agent(

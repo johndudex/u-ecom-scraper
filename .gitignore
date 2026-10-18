@@ -13,6 +13,7 @@ env/
 
 # Environment & secrets
 .env
+litellm.env
 config/proxy.json
 
 # Python caches

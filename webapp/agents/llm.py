@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 
 import openai
@@ -819,6 +820,10 @@ def get_llm(
     # actual model.
     effective = effective_model(requested, fallback=_litellm_fallback(requested))
     base_url, api_key, model_name = _provider_for(effective)
+    # [wave-58] a lane may force streaming (code_writer); None keeps the
+    # litellm-only default (LiteLLM proxy: gateway 504s non-streaming gens
+    # > ~60s, measured).
+    streams = _is_litellm_model(effective) if streaming is None else bool(streaming)
     base_kwargs = dict(
         openai_api_base=base_url,
         openai_api_key=api_key,
@@ -827,13 +832,15 @@ def get_llm(
         # Per-call HTTP timeout — the primary hang guard (a stuck request dies
         # here rather than hanging indefinitely).
         timeout=timeout if timeout is not None else getattr(settings, "LLM_REQUEST_TIMEOUT", 600),
-        # LiteLLM proxy: gateway 504s non-streaming gens > ~60s (measured).
-        # [wave-58] a lane may force streaming (code_writer); None keeps the
-        # litellm-only default.
-        streaming=(
-            _is_litellm_model(effective) if streaming is None else bool(streaming)
-        ),
+        streaming=streams,
     )
+    # [wave-68] usage chunks on streamed lanes. langchain-openai auto-requests
+    # stream_options.include_usage ONLY when no custom base_url is set — and we
+    # always set one, so without this no streamed call carries usage_metadata
+    # (all litellm lanes + the writer lane stream). LLM_STREAM_USAGE=0 is the
+    # parachute for a provider that 400s on stream_options.
+    if streams and getattr(settings, "LLM_STREAM_USAGE", True):
+        base_kwargs["stream_usage"] = True
     if _classified_retry_enabled():
         # Phase 2: max_retries=0 (no blind SDK retry) + classified retry layer.
         llm = ClassifiedRetryChatOpenAI(max_retries=0, **base_kwargs)
@@ -843,10 +850,16 @@ def get_llm(
         # [wave-52 candidate 6] per-agent ladder override (code_writer stretch).
         if retry_cfg:
             llm._retry_cfg_override = dict(retry_cfg)
+        # [wave-68 D6.1] model identity for the [MODEL] telemetry row:
+        # requested = the configured string; effective = post-breaker-swap,
+        # prefixed form stripped iff the litellm provider is in play.
+        llm._model_identity = {"requested": requested, "effective": effective}
         return llm
     # Kill-switch off → pre-Phase-2 behavior (blind SDK retry). Breaker not
     # recorded on this path (no retry-layer interception).
-    return ChatOpenAI(max_retries=getattr(settings, "LLM_MAX_RETRIES", 5), **base_kwargs)
+    llm = ChatOpenAI(max_retries=getattr(settings, "LLM_MAX_RETRIES", 5), **base_kwargs)
+    llm._model_identity = {"requested": requested, "effective": effective}
+    return llm
 
 
 def get_main_llm(
@@ -861,9 +874,93 @@ def get_main_llm(
 
 
 def get_small_llm(temperature: float = 0.3, timeout: int | None = None) -> ChatOpenAI:
-    """Return the small / fast model (glm-5-turbo) for quick decisions."""
+    """Return the small / fast model for quick decisions.
+
+    [wave-68] resolves the ``utility-small`` config row (url judge, captcha
+    classifier, field discovery, nav traversal). The field-map adapter has
+    its own key + 20s latency contract — ``get_field_map_llm``.
+    """
+    _model, _source = resolve_agent_model("utility-small")
     return get_llm(
-        model=getattr(settings, "ZAI_SMALL_MODEL", "glm-5-turbo"),
+        model=_model,
         temperature=temperature,
         timeout=timeout,
     )
+
+
+def get_field_map_llm(temperature: float = 0.0, timeout: int | None = 20) -> ChatOpenAI:
+    """[wave-68] The field-map adapter's client — its own config key because
+    this leg is a designed ONE-SHOT with a ~20s budget (returns {} on any
+    failure; resolver falls through to fuzzy/verbatim). A slow proxy model
+    here silently degrades field mapping, so the key stays split from
+    ``utility-small``."""
+    _model, _source = resolve_agent_model("field-map")
+    return get_llm(
+        model=_model,
+        temperature=temperature,
+        timeout=timeout,
+    )
+
+
+# [wave-68] env source per configurable consumer. Mirrors the pre-existing
+# seams exactly: code-writer rode CODE_WRITER_MODEL via AGENT_MODEL_SETTINGS
+# (subagents.py:87-89); the get_small_llm consumers rode ZAI_SMALL_MODEL;
+# every react agent rode ZAI_MAIN_MODEL.
+_ENV_MODEL_SETTINGS = {
+    "code-writer": "CODE_WRITER_MODEL",
+    "field-map": "ZAI_SMALL_MODEL",
+    "utility-small": "ZAI_SMALL_MODEL",
+}
+
+
+def resolve_agent_model(agent_key: str) -> tuple[str, str]:
+    """Resolve the model for a configurable consumer → ``(model, source)``.
+
+    DB read at AGENT-BUILD time (fresh per node-run — agents are constructed
+    per run, so an admin flip is effective at the next phase). Never raises:
+    a DB failure degrades to env with a WARNING. No caching (the read is one
+    indexed row per agent build; ``django.core.cache`` is LocMem per-process
+    and can't carry cross-process config — wave-68-bonus bug class).
+
+    NOTE: only DB values are litellm-guarded. An env fallback that is itself
+    litellm-prefixed with routing unavailable still raises at ``get_llm`` —
+    today's behavior, unchanged.
+    """
+    if getattr(settings, "AGENT_MODEL_CONFIG_ENABLED", True):
+        row_model = None
+        try:
+            # function-level import (this module must stay importable before
+            # the app registry is populated — same contract as subagents.py).
+            from scraper.models import AgentModelConfig
+
+            row_model = (
+                AgentModelConfig.objects
+                .filter(agent=agent_key, enabled=True)
+                .values_list("model", flat=True)
+                .first()
+            )
+        except Exception:
+            logger.warning(
+                "[MODEL-CONFIG] %s: config row read failed (%s); falling "
+                "back to env", agent_key, sys.exc_info()[0].__name__,
+            )
+            row_model = None
+        value = (row_model or "").strip()
+        if value:
+            prefixed = value.startswith(_litellm_prefixes())
+            if prefixed and not _is_litellm_model(value):
+                # A litellm row with routing unavailable must not reach
+                # get_llm's hard raise at build time — degrade to env and
+                # tell the operator why their flip isn't taking effect.
+                logger.warning(
+                    "[MODEL-CONFIG] %s: row model '%s' requests the LiteLLM "
+                    "proxy but routing is unavailable (LITELLM_ENABLED/"
+                    "LITELLM_API_KEY); falling back to env", agent_key, value,
+                )
+            else:
+                return value, "admin"
+    env_attr = _ENV_MODEL_SETTINGS.get(agent_key, "ZAI_MAIN_MODEL")
+    env_value = (getattr(settings, env_attr, "") or "").strip()
+    if env_value:
+        return env_value, "env"
+    return "glm-5-turbo", "env"  # mirrors today's ""-coercion default

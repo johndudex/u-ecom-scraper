@@ -2161,10 +2161,10 @@ def _llm_field_map_adapter(
     try:
         import json as _json
 
-        from agents.llm import get_small_llm
+        from agents.llm import get_field_map_llm
         from agents.nodes.url_judge import _strip_fences
 
-        llm = get_small_llm(temperature=0.0, timeout=20)
+        llm = get_field_map_llm(temperature=0.0, timeout=20)
         system = (
             "You map user-requested data fields to canonical field names for "
             "a web-scraping output contract.\nCanonical fields for this "
