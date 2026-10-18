@@ -1513,6 +1513,12 @@ def _build_agent(
             "requested": _model,
             "effective": _ident.get("effective", _model),
             "source": _source,
+            # [wave-68 D6.2] which retry ladder this arm rode — the follow-up
+            # wave puts every stem on the stretched ladder; this field keeps
+            # that roll-out from silently muddying a running A/B.
+            "ladder": (
+                "stretched" if getattr(llm, "_retry_cfg_override", None) else "default"
+            ),
         }
     except Exception:
         pass  # a stub agent object in tests; measurement is best-effort

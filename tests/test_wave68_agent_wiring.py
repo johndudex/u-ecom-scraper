@@ -109,7 +109,16 @@ class TestBehaviorPreservation:
             "requested": "glm-5.3-flash",
             "effective": "glm-5.3-flash",
             "source": "admin",
+            "ladder": "default",
         }, "the [MODEL] row's source of truth on success AND dead paths"
+
+    @pytest.mark.django_db
+    def test_writer_identity_ladder_is_stretched(self):
+        agent = sub.create_code_writer(
+            site_slug="wiringt", template_code="x = 1\n", embed_mode="off",
+            embed_kind="file",
+        )
+        assert getattr(agent, "_model_identity", None)["ladder"] == "stretched"
 
     @pytest.mark.django_db
     def test_env_agent_identity_source_is_env(self):

@@ -12859,6 +12859,73 @@ def _persist_agent_logs(
             )
 
     messages = result.get("messages", [])
+
+    # [wave-68 D6.2] Universal [MODEL] row — one SessionLog row per invoke,
+    # on EVERY path (success AND dead). Identity is the build-time stamp
+    # (injected onto the result by _invoke_agent_with_timeout); tokens and
+    # llm_calls are summed PER-INVOKE from the result messages (immune to
+    # same-client re-invoke double-counting) and read "na" on dead rows —
+    # there are no messages to sum. Replaces the old emission that only
+    # fired on the messages path and read ``result.model_used`` — a dict
+    # attribute that could never exist (written nowhere).
+    try:
+        _ident = (
+            result.get("_model_identity") or {}
+            if isinstance(result, dict)
+            else {}
+        )
+        if _ident.get("requested"):
+            _llm_calls = 0
+            _tok_in = _tok_out = _tok_reason = 0
+            for _m in (messages if isinstance(messages, list) else []):
+                if getattr(_m, "type", "") != "ai":
+                    continue
+                _llm_calls += 1
+                _u = getattr(_m, "usage_metadata", None) or {}
+                _tok_in += int(_u.get("input_tokens") or 0)
+                _tok_out += int(_u.get("output_tokens") or 0)
+                _tok_reason += int(
+                    (_u.get("output_token_details") or {}).get("reasoning") or 0
+                )
+            _dead = bool(_err or str(result.get("_error_class") or ""))
+            _content = (
+                "[MODEL] requested={requested} source={source} "
+                "effective={effective} ok={ok} swapped={swapped} "
+                "agent={agent} ladder={ladder} llm_calls={llm_calls} "
+                "tokens_in={tokens_in} tokens_out={tokens_out} "
+                "tokens_reasoning={tokens_reasoning}"
+            ).format(
+                requested=_ident.get("requested", "unknown"),
+                source=_ident.get("source", "unknown"),
+                effective=_ident.get("effective") or "na",
+                ok=0 if _dead else 1,
+                swapped=(
+                    1
+                    if _ident.get("effective")
+                    not in (None, "", _ident.get("requested"))
+                    else 0
+                ),
+                agent=agent_name,
+                ladder=_ident.get("ladder", "default"),
+                llm_calls=_llm_calls if not _dead else "na",
+                tokens_in=_tok_in if not _dead else "na",
+                tokens_out=_tok_out if not _dead else "na",
+                tokens_reasoning=_tok_reason if not _dead else "na",
+            )
+            from scraper.models import SessionLog as _SL
+
+            # [wave-55 H9b] allocated under the job lock (see helper).
+            with _session_seq_alloc(job_id) as alloc:
+                _SL.objects.create(
+                    job_id=job_id,
+                    role=_SL.ROLE_SYSTEM,
+                    agent=agent_name,
+                    content=_content,
+                    seq=alloc(),
+                )
+    except Exception:
+        pass
+
     if not messages:
         # [job-82] A dead invocation from a NON-wall-clock exception (provider
         # 5xx, unclassified httpx read error, decode/validation failure)
@@ -12867,6 +12934,8 @@ def _persist_agent_logs(
         # a truncated celery log line. One ToolCallLog row makes every
         # invocation-ending exception visible (and classifiable) in the
         # tool-calls view, for every agent, not just code_writer.
+        # [wave-68] the [MODEL] row above already fired — this is the
+        # tool-call trail's dead marker only.
         _di_class = str(result.get("_error_class") or "") if isinstance(result, dict) else ""
         if _err or _di_class:
             try:
@@ -12887,32 +12956,6 @@ def _persist_agent_logs(
                     agent_name, _di_exc,
                 )
         return
-
-    # Observability (job 9-vs-10 lesson): persist the RESOLVED model per invoke
-    # so "did two runs use the same model?" is answerable from the DB. One row.
-    try:
-        _model_used = getattr(result, "model_used", None) or ""
-        if not _model_used:
-            # langchain result metadata may carry it per-message
-            for _m in messages:
-                _meta = getattr(_m, "response_metadata", None) or {}
-                _model_used = _meta.get("model_name") or _model_used
-                if _model_used:
-                    break
-        if _model_used:
-            from scraper.models import SessionLog as _SL
-
-            # [wave-55 H9b] allocated under the job lock (see helper).
-            with _session_seq_alloc(job_id) as alloc:
-                _SL.objects.create(
-                    job_id=job_id,
-                    role=_SL.ROLE_SYSTEM,
-                    agent=agent_name,
-                    content=f"[MODEL] {_model_used}",
-                    seq=alloc(),
-                )
-    except Exception:
-        pass
 
     try:
         from scraper.models import SessionLog, ToolCallLog

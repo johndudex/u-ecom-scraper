@@ -2235,9 +2235,19 @@ def _persist_field_mapping(job: ScrapeJob, blob: dict) -> None:
             for chip, e in mapping.items() if isinstance(e, dict)
         )
         warnings = blob.get("warnings") or []
+        _fm = blob.get("field_map_model")
+        _fm_txt = (
+            " — model={model} ({source})".format(
+                model=((_fm or {}).get("model") or "(env small)"),
+                source=(_fm or {}).get("source") or "env",
+            )
+            if _fm
+            else ""
+        )
         row = (
             f"[FIELD-MAP] {n_can} canonical / {n_custom} custom / "
             f"{n_verb} verbatim — {per_chip}"
+            + _fm_txt
             + (f" — WARNINGS: {'; '.join(warnings)}" if warnings else "")
         )
         try:
@@ -2369,11 +2379,21 @@ def _resolve_field_mapping(
         ):
             return _identity()  # no-op contract → legacy byte-compat
 
+        # [wave-68 D6.4] field-map has no [MODEL] row (utility consumer, not a
+        # react agent) — the resolved model rides the audit blob instead, so a
+        # post-hoc "which model mapped the fields?" is answerable.
+        try:
+            from agents.llm import resolve_agent_model
+
+            _fm_model, _fm_source = resolve_agent_model("field-map")
+        except Exception:
+            _fm_model, _fm_source = "", "env"
         blob = {
             "mapping": mapping,
             "resolved_fields": resolved_names,
             "content_hash": want_hash,
             "warnings": warnings,
+            "field_map_model": {"model": _fm_model, "source": _fm_source},
         }
         try:
             if site is not None:
@@ -6370,13 +6390,27 @@ def run_skill_learning(self, job_id: int, payload: dict | None = None) -> str:
         }
         messages = agent_graph.build_skill_learner_message(state)
         agent = agent_graph.create_skill_learner(site_slug=slug)
-        agent_graph._invoke_agent_with_timeout(
+        _result = agent_graph._invoke_agent_with_timeout(
             agent,
             messages,
             agent_graph._agent_config({}, "skill_learner"),
             "skill_learner",
             job_id,
         )
+        # [wave-68 D6.2] skill-learner was the one agent with NO [MODEL] row
+        # ever — the L4 move to post-terminal left its result discarded and
+        # nothing called _persist_agent_logs. Persist the trail + the
+        # universal model row like every in-graph agent.
+        try:
+            agent_graph._persist_agent_logs(
+                state, _result or {}, "skill_learner",
+                agent_graph._agent_config({}, "skill_learner"),
+            )
+        except Exception as _pl_exc:
+            logger.warning(
+                "run_skill_learning: persist failed (job %s): %s",
+                job_id, _pl_exc,
+            )
         logger.info(
             "run_skill_learning: agent finished (job %s, slug %s)", job_id, slug
         )
