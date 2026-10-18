@@ -2385,10 +2385,8 @@ def schedule_next(request):
 
 _DEFAULT_PROMPTS: dict[str, str] = {
     "site_analyzer": "Analyze the site structure of {url}. Detect the platform, scraping mechanism, anti-bot protection, and product discovery method. Write your findings to workspace/{slug}/site_analysis.json.",
-    "browser_traverse": "The browser-driven agent navigates the site to find the listing page.",
     "nav_skill_review": "Read workspace/{slug}/navigation_findings.json, compare against existing skills, and apply any new reusable navigation patterns. Write your report to workspace/{slug}/nav_learning_report.json.",
     "product_analyzer": "Analyze the product page structure at {url}. Map all extractable fields with exact CSS selectors, JSON-LD paths, and meta tag fallbacks. Write to workspace/{slug}/product_analysis.json.",
-    "scraper_analyzer": "Verify the scraping strategy for {url}. Read existing analysis files and confirm the extraction approach. Write to workspace/{slug}/scraper_analysis.json.",
 }
 
 
@@ -2417,6 +2415,25 @@ def agent_playground(request):
 
         if not agent_name or not prompt:
             return JsonResponse({"error": "agent_name and prompt required"}, status=400)
+
+        # [wave-68-bonus] Playable allowlist, not model choices: create()
+        # skips full_clean, so choices= alone never gated rows, and the two
+        # dead names shipped in choices for months while KeyErroring every
+        # run (browser_traverse was even the default option). Fail friendly
+        # here AND in run_agent_task (defense in depth for API-created rows).
+        playable = AgentPlayground.playable_agents()
+        if agent_name not in playable:
+            return JsonResponse(
+                {
+                    "error": (
+                        f"'{agent_name}' is not a playground-playable agent "
+                        f"(playable: {', '.join(playable)}). Deterministic "
+                        "and MCP-browser pipeline agents cannot run in "
+                        "isolation here."
+                    )
+                },
+                status=400,
+            )
 
         from .tasks import _generate_slug
 

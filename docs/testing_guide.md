@@ -155,35 +155,32 @@ Test agents 1 through 7 in order. Each produces files the next one needs.
 
 ---
 
-### 5. `scraper_analyzer`
+### 5. `scraper_analyzer` — NOT playground-playable
 
-**What it does:** Reads all upstream analysis files and determines the scraping strategy. No live site access — purely file-based.
+**Deterministic since a66e33f (Jul 22):** the strategy decision is a plain
+function (`_decide_strategy` in `webapp/agents/graph.py`) — no LLM, so there
+is nothing to exercise in the playground, and it is not dispatchable there
+(it reads probe results + graph state the playground cannot seed). It was
+removed from the playground agent list in wave-68-bonus; before that, the
+choice was offered and every run died with a bare `KeyError('scraper_analyzer')`.
 
-| Field | Value |
-|-------|-------|
-| **Reads** | Files: `workspace/{slug}/site_analysis.json`, `navigation_analysis.json`, `product_analysis.json` |
-| **Writes** | File: `workspace/{slug}/scraper_analysis.json`. State: `scraper_analysis` |
-| **Deterministic?** | No (LLM agent, budget=10) |
+**How to inspect its behavior instead:**
+- Run a real job and read `workspace/{slug}/scraper_analysis.json` — the
+  function writes `strategy`, `scraping_method`, `warmup_required`, and (for
+  navigation jobs) the `discovery_phase` block (`url_template`,
+  `product_card_selector`) that `code_writer` builds Phase 1 from.
+- Strategy expectations are unchanged: `"seleniumbase_uc"` for Akamai/session-gated
+  sites (CK UK), `"playwright"` for JS-rendered sites, `"requests"` for SSR.
+- Malformed/missing upstream analyses degrade deterministically — the
+  function never calls out, so failures here are input-shape failures one
+  phase upstream.
 
-**Playground setup:**
-- Agent: `scraper_analyzer`
-- URL: `https://www.calvinklein.co.uk`
-- Search criteria: `watches`
-- Prompt: `Read workspace/calvinklein-co-uk/site_analysis.json, navigation_analysis.json, and product_analysis.json. Determine the scraping strategy. Write to workspace/calvinklein-co-uk/scraper_analysis.json.`
-
-**Pass criteria:**
-- `scraper_analysis.json` exists and is valid JSON
-- `strategy` matches site requirements (e.g. `"seleniumbase_uc"` for CK UK, `"playwright"` for standard sites, `"requests"` for SSR sites)
-- `warmup_required` = true for Akamai/session-gated sites
-- `fields` dict includes all fields from `product_analysis`
-- For navigation jobs: `discovery_phase` has `url_template` and `product_card_selector`
-- `scraping_method` is set
-
-**Common failures:**
-- Generic output when upstream analyses are empty or malformed
-- Wrong strategy selected (e.g. `"requests"` for a JS-rendered site)
-- Missing `warmup_required` for session-gated sites
-- `discovery_phase` missing for navigation jobs (code_writer won't build Phase 1)
+The same applies to `browser_traverse` (never a playground agent — the real
+browser traversal is the MCP walk in `experimental/nav_traversal/`, invoked
+by the navigation phases of a full job, never in isolation). The playground
+dropdown only offers the LLM react agents that `_build_agent` can actually
+dispatch (`AgentPlayground.playable_agents()`); submissions naming anything
+else are rejected with a 400 at the view and a friendly FAILED at the task.
 
 ---
 

@@ -1253,9 +1253,6 @@ class JobExecutionLock:
 # (neutral home importable by micro_lane + browser_http without a tasks
 # import cycle); re-exported here under the same name — every existing
 # binding keeps working (resume lock :1201, T1 receipts, Q1 watchdog).
-from scraper.redis_store import _RedisSetnxStore  # noqa: E402
-
-
 # Celery-level deadline for a scrape job. The dominant job-level failure is
 # LLM-phase hangs (code_generation / product_analysis): the per-phase
 # _AGENT_INVOKE_TIMEOUT abandons its daemon thread on timeout, but the thread
@@ -1271,6 +1268,8 @@ from scraper.redis_store import _RedisSetnxStore  # noqa: E402
 # died at exactly 2h mid-code-tester under the old 2h default; job-315
 # citybeach needs ~110 min total].
 from django.conf import settings as _settings  # noqa: E402
+
+from scraper.redis_store import _RedisSetnxStore  # noqa: E402
 
 _RUN_TASK_SOFT_TIME_LIMIT = int(_settings.CELERY_TASK_SOFT_TIME_LIMIT)
 _RUN_TASK_TIME_LIMIT = int(_settings.CELERY_TASK_TIME_LIMIT)
@@ -6243,6 +6242,18 @@ def run_agent_task(self, playground_id: int) -> None:
     )
 
     try:
+        # [wave-68-bonus] Task-level guard behind the views POST allowlist:
+        # legacy rows and API paths can still carry a dead agent name, and
+        # _build_agent dispatches via a bare AGENT_PROMPT_MAP index — a
+        # friendly FAILED beats a bare KeyError(str) in the error box.
+        playable = AgentPlayground.playable_agents()
+        if pg.agent_name not in playable:
+            raise ValueError(
+                f"'{pg.agent_name}' is not a playground-playable agent "
+                f"(playable: {', '.join(playable)}). Deterministic and "
+                "MCP-browser pipeline agents cannot run in isolation here."
+            )
+
         # Build minimal state
         slug = pg.site_slug or _generate_slug(pg.url) if pg.url else "playground"
         state: dict[str, Any] = {
@@ -6323,11 +6334,9 @@ def run_agent_task(self, playground_id: int) -> None:
 # dagster_converter is absent here on purpose: the playground doesn't exercise
 # it; the graph caps it in AGENT_RECURSION_MAP (120) + the 900s wall.
 AGENT_MAX_ITERATIONS_LOOKUP: dict[str, int] = {
-        "site_analyzer": 25,
+    "site_analyzer": 25,
     "product_analyzer": 50,
-    "browser_traverse": 50,
     "nav_skill_review": 30,
-    "scraper_analyzer": 25,
     "code_writer": 30,
     "code_tester": 30,
     "cleanup": 20,

@@ -755,17 +755,33 @@ class AgentPlayground(models.Model):
         (STATUS_FAILED, "Failed"),
     ]
 
-    # Available agents for testing (matches AGENT_TOOL_MAP keys)
+    # Playable playground agents — every entry MUST resolve in
+    # AGENT_PROMPT_MAP (webapp/agents/subagents.py): the dispatch is a bare
+    # dict index, so a choice outside the map KeyErrors the run. The old
+    # browser_traverse (never wired anywhere) and scraper_analyzer (dropped
+    # from the map when the node went deterministic, a66e33f) were removed
+    # here [wave-68-bonus]; the invariant is pinned by
+    # tests/test_playground_agent_choices.py.
     AGENT_CHOICES = [
         ("site_analyzer", "Site Analyzer"),
-        ("browser_traverse", "Browser Navigation"),
         ("nav_skill_review", "Navigation Skill Review"),
         ("product_analyzer", "Product Analyzer"),
-        ("scraper_analyzer", "Scraper Analyzer"),
         ("code_writer", "Code Writer"),
         ("code_tester", "Code Tester"),
         ("cleanup", "Cleanup"),
     ]
+
+    @classmethod
+    def playable_agents(cls) -> list[str]:
+        """Choices that can actually dispatch = entries resolving in
+        AGENT_PROMPT_MAP. Computed rather than assumed, so any future drift
+        between this list and the dispatch map fails safe at the guards
+        (views POST + run_agent_task) instead of KeyErroring a run."""
+        from agents.subagents import AGENT_PROMPT_MAP
+
+        return [
+            name for name, _label in cls.AGENT_CHOICES if name in AGENT_PROMPT_MAP
+        ]
 
     agent_name = models.CharField(max_length=50, choices=AGENT_CHOICES)
     prompt = models.TextField(help_text="Custom prompt for the agent")
