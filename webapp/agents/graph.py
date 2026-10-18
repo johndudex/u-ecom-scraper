@@ -3003,7 +3003,32 @@ def _writer_canary_ttfb(payload: dict, timeout: float = 75.0) -> float:
     return time.time() - t0
 
 
-def _writer_window_gate(job_id: int) -> bool:
+def _writer_gate_skipped_for(agent) -> tuple[bool, str]:
+    """[wave-68 D7] Should the window gate be SKIPPED for this writer?
+
+    The canary hard-hits Z.AI (``_writer_canary_ttfb`` resolves ZAI_BASE_URL
+    directly) and its red/green semantics are Z.AI window semantics. A writer
+    whose EFFECTIVE model routes elsewhere — ``litellm/`` through the proxy,
+    any non-Z.AI base — will never hit that window, and the gate would stall
+    the job up to WRITER_WINDOW_GATE_SLEEP × cycles for nothing. Returns
+    (skip, effective_model_or_empty). Unknown identity (no _model_identity —
+    pre-wave-68 agent shapes) → (False, ""): fail toward the status quo, the
+    gate keeps applying.
+    """
+    ident = getattr(agent, "_model_identity", None) or {}
+    effective = str(ident.get("effective", "") or "")
+    if not effective:
+        return False, ""
+    from .llm import _provider_for
+
+    routed_base, _, _ = _provider_for(effective)
+    zai_base = os.getenv("ZAI_BASE_URL", "https://api.z.ai/api/coding/paas/v4/")
+    if routed_base.rstrip("/") != zai_base.rstrip("/"):
+        return True, effective
+    return False, ""
+
+
+def _writer_window_gate(job_id: int, agent=None) -> bool:
     """[wave-52 candidate 8] Wait out a live Z.AI window BEFORE burning a
     writer invocation on it.
 
@@ -3022,9 +3047,21 @@ def _writer_window_gate(job_id: int) -> bool:
     canaries and requires ALL green: a single green request cannot see a
     request-rate throttle (529's canaries passed silently seconds before
     the invocation's request burst tripped the account-level rate cap).
+
+    [wave-68 D7] ``agent`` — when the writer's EFFECTIVE model routes away
+    from Z.AI the canary is inapplicable and the gate returns immediately
+    (see _writer_gate_skipped_for).
     """
     if os.getenv("WRITER_WINDOW_GATE", "1") == "0":
         return True
+    if agent is not None:
+        skip, why = _writer_gate_skipped_for(agent)
+        if skip:
+            logger.info(
+                "writer window gate: SKIPPED — writer %s routes away from "
+                "Z.AI, canary inapplicable (job %s)", why, job_id,
+            )
+            return True
     try:
         payload = _writer_canary_payload()
     except Exception as exc:
@@ -9042,7 +9079,7 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # the heartbeat starts — a deliberate 5-min wait must not heartbeat
         # as liveness, and the F5 20-line start/finally contract stays intact.
         try:
-            _writer_window_gate(job_id)
+            _writer_window_gate(job_id, agent=agent)
         except Exception as _gate_exc:
             logger.warning(
                 "_invoke_code_writer: window gate itself failed (%s) — "

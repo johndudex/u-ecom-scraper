@@ -32,7 +32,6 @@ import django  # noqa: E402
 django.setup()
 
 import pytest  # noqa: E402
-
 from agents import subagents as sub  # noqa: E402
 from agents.llm import _effective_retry_cfg, get_llm  # noqa: E402
 from django.conf import settings  # noqa: E402
@@ -207,7 +206,6 @@ class TestInvokeIdentityInjection:
         )
 
     def test_success_result_carries_identity(self, monkeypatch):
-        import time as _t
 
         class _A(self._agent().__class__):
             def invoke(self, messages, cfg):
@@ -253,7 +251,6 @@ class TestInvokeIdentityInjection:
         assert result.get("_model_identity")["requested"] == "glm-5.3-flash"
 
     def test_async_wall_clock_death_carries_identity(self, monkeypatch):
-        import time as _t
         import asyncio
 
         import agents.graph as g
@@ -302,6 +299,97 @@ class TestGetLLMIdentityStamp:
             "requested": "glm-5.3-flash",
             "effective": "glm-5.3-flash",
         }
+
+
+class TestWriterGateProviderSkip:
+    """[wave-68 D7] The window gate's canary hard-hits Z.AI (ZAI_BASE_URL,
+    ZAI_API_KEY, Z.AI window semantics). A writer whose EFFECTIVE model
+    routes elsewhere — the LiteLLM proxy, any non-Z.AI base — must skip the
+    gate: waiting out a Z.AI window would stall a proxy-routed job up to
+    WRITER_WINDOW_GATE_SLEEP × cycles for a window it will never hit.
+    Unknown identity (pre-wave-68 agent shapes) → gate applies: fail toward
+    the status quo, never toward skipping a real protection."""
+
+    @staticmethod
+    def _agent_with_effective(effective):
+        class _A:
+            _model_identity = {"requested": "m", "effective": effective}
+
+        return _A()
+
+    def test_litellm_routed_writer_skips_gate(self, monkeypatch):
+        from agents import graph as g
+
+        monkeypatch.setattr(settings, "LITELLM_ENABLED", True)
+        monkeypatch.setattr(settings, "LITELLM_API_KEY", "k")
+        monkeypatch.setattr(
+            settings, "LITELLM_BASE_URL", "https://proxy.example/v1"
+        )
+        skip, why = g._writer_gate_skipped_for(
+            self._agent_with_effective(
+                "litellm/openrouter/z-ai/glm-5.3-flash"
+            )
+        )
+        assert skip is True
+        assert "litellm/" in why
+
+    def test_zai_routed_writer_keeps_gate(self, monkeypatch):
+        from agents import graph as g
+
+        monkeypatch.setattr(settings, "LITELLM_ENABLED", True)
+        monkeypatch.setattr(settings, "LITELLM_API_KEY", "k")
+        monkeypatch.setattr(
+            settings, "ZAI_BASE_URL", "https://api.z.ai/api/coding/paas/v4/"
+        )
+        skip, why = g._writer_gate_skipped_for(
+            self._agent_with_effective("glm-5.3-flash")
+        )
+        assert skip is False
+        assert why == ""
+
+    def test_litellm_prefix_with_routing_off_keeps_gate(self, monkeypatch):
+        # Routing off in the worker means a litellm/ name would DEGRADE to
+        # Z.AI at request time (_provider_for) — the Z.AI canary applies.
+        from agents import graph as g
+
+        monkeypatch.setattr(settings, "LITELLM_ENABLED", False)
+        skip, _ = g._writer_gate_skipped_for(
+            self._agent_with_effective(
+                "litellm/openrouter/z-ai/glm-5.3-flash"
+            )
+        )
+        assert skip is False
+
+    def test_unknown_identity_keeps_gate(self):
+        from agents import graph as g
+
+        class _Bare:
+            pass
+
+        skip, _ = g._writer_gate_skipped_for(_Bare())
+        assert skip is False
+
+    def test_gate_never_fires_canary_when_skipped(self, monkeypatch):
+        from agents import graph as g
+
+        monkeypatch.setattr(settings, "LITELLM_ENABLED", True)
+        monkeypatch.setattr(settings, "LITELLM_API_KEY", "k")
+        monkeypatch.setattr(
+            settings, "LITELLM_BASE_URL", "https://proxy.example/v1"
+        )
+
+        def _explode():
+            raise AssertionError("canary must not fire for a skipped gate")
+
+        monkeypatch.setattr(g, "_writer_canary_payload", _explode)
+        assert (
+            g._writer_window_gate(
+                1, agent=self._agent_with_effective(
+                    "litellm/openrouter/deepseek/deepseek-v4.1-flash"
+                )
+            )
+            is True
+        )
 
 
 if __name__ == "__main__":
