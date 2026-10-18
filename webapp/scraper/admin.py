@@ -2,10 +2,12 @@ import json
 import logging
 import time
 import urllib.request
+from datetime import timedelta
 
 from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
+from django.shortcuts import render
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -98,6 +100,17 @@ class ScrapeJobAdmin(admin.ModelAdmin):
         ("Timing", {"fields": ("created_at", "started_at", "completed_at")}),
         ("Error", {"fields": ("error_message",)}),
     )
+
+    def get_urls(self):
+        urls = super().get_urls()
+        custom = [
+            path(
+                "model-report/",
+                self.admin_site.admin_view(scraper_model_report),
+                name="admin_scrapejob_model_report",
+            ),
+        ]
+        return custom + urls
 
 
 @admin.register(Step)
@@ -572,3 +585,174 @@ class AgentModelConfigAdmin(admin.ModelAdmin):
                 f"smaller model."
             )
         return f"{agent_key}: {cls}: {text[:300]}"
+
+
+_MODEL_ROW_PREFIX = "[MODEL] "
+_MODEL_ROW_DEFAULTS = {
+    "requested": "", "source": "", "effective": "",
+    "ok": "1",  # legacy rows predate ok= — the report header discloses this
+    "swapped": "0", "agent": "", "ladder": "default",
+    "llm_calls": "na", "tokens_in": "na", "tokens_out": "na",
+    "tokens_reasoning": "na",
+}
+
+
+def _parse_model_row(content: str) -> dict | None:
+    """[wave-68 D6.5] Parse one [MODEL] SessionLog row. Keys parse
+    unordered, each on the FIRST '='; missing keys take the defaults
+    (dead rows never fabricate numbers). Non-[MODEL] rows → None."""
+    if not content.startswith(_MODEL_ROW_PREFIX):
+        return None
+    out = dict(_MODEL_ROW_DEFAULTS)
+    for tok in content[len(_MODEL_ROW_PREFIX):].split():
+        key, sep, val = tok.partition("=")
+        if sep and key in out:
+            out[key] = val
+    return out
+
+
+def _sum_tokens(values):
+    """Sum numeric token values; 'na' poisons to partial (never a fake 0)."""
+    nums = []
+    for v in values:
+        if v == "na":
+            continue
+        try:
+            nums.append(int(v))
+        except (TypeError, ValueError):
+            continue
+    if not nums:
+        return "na"
+    if len(nums) < len([v for v in values if v != "na"] or []):
+        pass  # unparseable-but-present values fall through to the sum
+    total = sum(nums)
+    if any(v == "na" for v in values):
+        return f"{total} (partial)"
+    return str(total)
+
+
+def scraper_model_report(request):
+    """[wave-68 D6.5] Read-only [MODEL] report — 7-day rolling window,
+    per-(job, agent) groups, per-site breakout, legacy-stripped model
+    buckets. Read-only: no mutation anywhere, staff-gated via admin_view."""
+    cutoff = timezone.now() - timedelta(days=7)
+    logs = list(
+        SessionLog.objects.filter(
+            role=SessionLog.ROLE_SYSTEM,
+            content__startswith=_MODEL_ROW_PREFIX,
+            job__created_at__gte=cutoff,
+        )
+        .select_related("job")
+        .order_by("job_id", "id")
+    )
+
+    groups: dict = {}
+    sites: dict = {}
+    buckets: dict = {}
+
+    for log in logs:
+        parsed = _parse_model_row(log.content)
+        if parsed is None:
+            continue
+        job = log.job
+        agent = log.agent or "(unknown)"
+        site = job.site_name or job.site_folder or "(unknown)"
+        g = groups.setdefault(
+            (job.id, agent),
+            {"job": job, "agent": agent, "site": site, "rows": []},
+        )
+        g["rows"].append(parsed)
+
+        s = sites.setdefault(
+            site,
+            {"site": site, "jobs": set(), "rows": 0, "not_ok": 0, "swapped": 0},
+        )
+        s["jobs"].add(job.id)
+        s["rows"] += 1
+        s["not_ok"] += parsed["ok"] == "0"
+        s["swapped"] += parsed["swapped"] == "1"
+
+        requested = parsed["requested"]
+        legacy = parsed["source"] == ""
+        bucket_key = (
+            requested[len("litellm/"):] if requested.startswith("litellm/")
+            else requested
+        ) or "(unknown)"
+        b = buckets.setdefault(
+            bucket_key,
+            {"bucket": bucket_key, "rows": 0, "llm_calls": 0, "legacy": False,
+             "tokens_out": []},
+        )
+        b["rows"] += 1
+        b["legacy"] = b["legacy"] or legacy
+        if parsed["llm_calls"] != "na":
+            try:
+                b["llm_calls"] += int(parsed["llm_calls"])
+            except ValueError:
+                pass
+        b["tokens_out"].append(parsed["tokens_out"])
+
+    group_rows = []
+    for (job_id, agent), g in sorted(groups.items(), key=lambda kv: -kv[0][0]):
+        rows = g["rows"]
+        requested_set = {r["requested"] for r in rows}
+        effective_set = {r["effective"] for r in rows}
+        group_rows.append({
+            "job_id": job_id,
+            "agent": agent,
+            "site": g["site"],
+            "n": len(rows),
+            "requested": " / ".join(sorted(requested_set)),
+            "effective": " / ".join(sorted(effective_set)),
+            "source": " / ".join(sorted({r["source"] or "legacy" for r in rows})),
+            "ladder": " / ".join(sorted({r["ladder"] for r in rows})),
+            "homogeneous": len(requested_set) == 1 and len(effective_set) == 1,
+            "greyed": len(rows) < 3,
+            "swapped": any(r["swapped"] == "1" for r in rows),
+            "not_ok": any(r["ok"] == "0" for r in rows),
+            "llm_calls": _sum_tokens([r["llm_calls"] for r in rows]),
+            "tokens_in": _sum_tokens([r["tokens_in"] for r in rows]),
+            "tokens_out": _sum_tokens([r["tokens_out"] for r in rows]),
+            "tokens_reasoning": _sum_tokens(
+                [r["tokens_reasoning"] for r in rows]
+            ),
+        })
+
+    site_rows = sorted(
+        (
+            {**s, "jobs": len(s["jobs"])}
+            for s in sites.values()
+        ),
+        key=lambda s: -s["rows"],
+    )
+
+    bucket_rows = sorted(
+        (
+            {**b, "tokens_out": _sum_tokens(b["tokens_out"])}
+            for b in buckets.values()
+        ),
+        key=lambda b: -b["llm_calls"],
+    )
+
+    context = {
+        "title": "[MODEL] telemetry report (7-day window)",
+        "generated_at": timezone.now(),
+        "window_days": 7,
+        "groups": group_rows,
+        "sites": site_rows,
+        "model_buckets": bucket_rows,
+        "totals": {
+            "rows": len(logs),
+            "jobs_with_rows": len({(job_id, agent)[0] for job_id, agent in groups}),
+            "groups": len(group_rows),
+            "homogeneous_groups": sum(g["homogeneous"] for g in group_rows),
+            "mixed_groups": sum(not g["homogeneous"] for g in group_rows),
+            "greyed_groups": sum(g["greyed"] for g in group_rows),
+            "swapped_rows": sum(1 for g in group_rows if g["swapped"]),
+            "not_ok_rows": sum(1 for g in group_rows if g["not_ok"]),
+        },
+        "changelist_url": "admin:scraper_scrapejob_changelist",
+    }
+    return render(
+        request, "admin/scraper/scrapejob/model_report.html", context
+    )

@@ -1,0 +1,106 @@
+{% extends "admin/base_site.html" %}
+{# [wave-68 D6.5] Read-only [MODEL] telemetry report. 7-day rolling window
+   (matches the retention purge). Disclosures the header MUST carry:
+   tokens are not dollars; tokens_out INCLUDES reasoning tokens; ok=1 is
+   assumed for legacy rows (pre-wave-68 rows carry no ok=); <3-sample
+   groups render greyed. #}
+{% block content %}
+<div style="max-width: 1400px;">
+  <h1>[MODEL] telemetry report</h1>
+  <p>
+    Rolling <strong>{{ window_days }} days</strong> window
+    (matches retention). Generated {{ generated_at }}.
+    Disclosures: <strong>tokens are not dollars</strong>;
+    <code>tokens_out</code> includes reasoning tokens;
+    legacy rows (pre-wave-68) assume <code>ok=1</code>;
+    groups with &lt;3 samples are greyed.
+    <a href="{% url changelist_url %}">← All jobs</a>
+  </p>
+
+  <h2>Totals</h2>
+  <table>
+    <tr>
+      <th>Rows</th><th>Jobs</th><th>Groups</th><th>Homogeneous</th>
+      <th>Mixed</th><th>Greyed</th><th>With swaps</th><th>With not-ok</th>
+    </tr>
+    <tr>
+      <td>{{ totals.rows }}</td>
+      <td>{{ totals.jobs_with_rows }}</td>
+      <td>{{ totals.groups }}</td>
+      <td>{{ totals.homogeneous_groups }}</td>
+      <td>{{ totals.mixed_groups }}</td>
+      <td>{{ totals.greyed_groups }}</td>
+      <td>{{ totals.swapped_rows }}</td>
+      <td>{{ totals.not_ok_rows }}</td>
+    </tr>
+  </table>
+
+  <h2>Per-(job, agent) groups</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Job</th><th>Site</th><th>Agent</th><th>N</th>
+        <th>Requested</th><th>Effective</th><th>Source</th><th>Ladder</th>
+        <th>LLM calls</th><th>tokens_in</th><th>tokens_out</th>
+        <th>tokens_reasoning</th><th>Flags</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for g in groups %}
+      <tr {% if g.greyed %}style="color:#999;"{% endif %}>
+        <td><a href="{% url 'admin:scraper_scrapejob_change' g.job_id %}">#{{ g.job_id }}</a></td>
+        <td>{{ g.site }}</td>
+        <td>{{ g.agent }}</td>
+        <td>{{ g.n }}</td>
+        <td><code>{{ g.requested }}</code></td>
+        <td><code>{{ g.effective }}</code></td>
+        <td>{{ g.source }}</td>
+        <td>{{ g.ladder }}</td>
+        <td>{{ g.llm_calls }}</td>
+        <td>{{ g.tokens_in }}</td>
+        <td>{{ g.tokens_out }}</td>
+        <td>{{ g.tokens_reasoning }}</td>
+        <td>
+          {% if not g.homogeneous %}<strong style="color:#ba2121;">MIXED</strong>{% endif %}
+          {% if g.swapped %}SWAPPED{% endif %}
+          {% if g.not_ok %}NOT-OK{% endif %}
+        </td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="13">No [MODEL] rows in the window.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Per-site</h2>
+  <table>
+    <thead><tr><th>Site</th><th>Jobs</th><th>Rows</th><th>Not-ok</th><th>Swaps</th></tr></thead>
+    <tbody>
+      {% for s in sites %}
+      <tr>
+        <td>{{ s.site }}</td><td>{{ s.jobs }}</td><td>{{ s.rows }}</td>
+        <td>{{ s.not_ok }}</td><td>{{ s.swapped }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="5">—</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Model buckets (legacy litellm/ stripped)</h2>
+  <table>
+    <thead><tr><th>Bucket</th><th>Rows</th><th>LLM calls</th><th>tokens_out</th><th>Legacy</th></tr></thead>
+    <tbody>
+      {% for b in model_buckets %}
+      <tr>
+        <td><code>{{ b.bucket }}</code></td><td>{{ b.rows }}</td>
+        <td>{{ b.llm_calls }}</td><td>{{ b.tokens_out }}</td>
+        <td>{% if b.legacy %}yes{% else %}—{% endif %}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="5">—</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
