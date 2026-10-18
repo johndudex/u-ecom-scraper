@@ -1249,38 +1249,11 @@ class JobExecutionLock:
             return False
 
 
-class _RedisSetnxStore:
-    """The add/get/delete surface over a real Redis connection (decode
-    responses so owner strings compare equal across processes)."""
-
-    _shared = None
-
-    def __init__(self, client):
-        self._client_ref = client
-
-    @classmethod
-    def from_broker_url(cls):
-        if cls._shared is None:
-            import redis as _redis
-            from django.conf import settings as _django_settings
-
-            _url = getattr(_django_settings, "REDIS_URL", None) or (
-                _django_settings.CELERY_BROKER_URL
-            )
-            cls._shared = cls(
-                _redis.Redis.from_url(_url, decode_responses=True)
-            )
-        return cls._shared
-
-    def add(self, key, value, timeout=None):
-        return bool(self._client_ref.set(key, value, nx=True, ex=timeout))
-
-    def get(self, key, default=None):
-        out = self._client_ref.get(key)
-        return out if out is not None else default
-
-    def delete(self, key):
-        return self._client_ref.delete(key)
+# [wave-68-bonus] _RedisSetnxStore moved verbatim to ``scraper.redis_store``
+# (neutral home importable by micro_lane + browser_http without a tasks
+# import cycle); re-exported here under the same name — every existing
+# binding keeps working (resume lock :1201, T1 receipts, Q1 watchdog).
+from scraper.redis_store import _RedisSetnxStore  # noqa: E402
 
 
 # Celery-level deadline for a scrape job. The dominant job-level failure is

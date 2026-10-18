@@ -2685,12 +2685,18 @@ def _check_celery_beat():
 
 
 def _browser_tester_skips_total() -> int:
-    """[wave-33 E1] webapp-side tester-skip counter (cache-backed lifetime)."""
-    try:
-        from agents.tools.browser_http import TESTER_SKIP_CACHE_KEY
-        from django.core.cache import cache
+    """[wave-33 E1] webapp-side tester-skip counter.
 
-        return int(cache.get(TESTER_SKIP_CACHE_KEY) or 0)
+    [wave-68-bonus] Delegates to the single implementation in
+    ``browser_http`` — this used to re-read the key via django.core.cache
+    (per-process LocMem), so the dashboard read 0 forever while the workers
+    counted into private memory. Same raw-Redis key now, so writer and
+    reader finally agree.
+    """
+    try:
+        from agents.tools.browser_http import browser_tester_skips_total
+
+        return browser_tester_skips_total()
     except Exception:
         return 0
 

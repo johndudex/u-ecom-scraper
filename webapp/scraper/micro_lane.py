@@ -14,12 +14,23 @@ rescue arm (``scraper.tasks._rescue_micro_stranded_jobs``) covers the
 inverse window — a micro worker that dies AFTER publishing.
 
 Stage-3 (worker activation, user-gated) owns the heartbeat SETTER: the
-micro worker process must ``cache.set(MICRO_HEARTBEAT_KEY, <epoch>, 90)``
-every ≤30s while alive. The TTL is the freshness window.
+micro worker process must, every ≤30s while alive::
+
+    from scraper.redis_store import get_shared
+    get_shared().set(MICRO_HEARTBEAT_KEY, str(time.time()),
+                     timeout=MICRO_HEARTBEAT_FRESH_S)
+
+The key lives in RAW Redis (``scraper.redis_store``) — never Django's cache
+framework: no CACHES setting means the default per-process LocMemCache, so
+the setter (worker container) and the three reader containers (django,
+celery-worker prefork children, celery-events rescue arm) could never see
+each other's writes [wave-68-bonus RCA]. The reader enforces freshness on
+the stored epoch itself (belt); the setter's TTL is the braces.
 """
 from __future__ import annotations
 
 import logging
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +42,20 @@ MICRO_MAX_SEEDS = 2
 
 
 def _micro_worker_alive() -> bool:
-    """Fresh heartbeat (<90s, TTL-enforced) or bust. Any cache backend
-    failure degrades to dead — routing must never depend on Redis health."""
-    try:
-        from django.core.cache import cache
+    """Fresh heartbeat (<90s) or bust.
 
-        return cache.get(MICRO_HEARTBEAT_KEY) is not None
+    Freshness is enforced HERE on the stored epoch (reader-side), so a
+    missing/stale/corrupt key all degrade to dead — routing must never
+    depend on Redis health, and the contract no longer rests on the future
+    setter choosing the right TTL.
+    """
+    try:
+        from scraper.redis_store import get_shared
+
+        raw = get_shared().get(MICRO_HEARTBEAT_KEY)
+        if raw is None:
+            return False
+        return (time.time() - float(raw)) <= MICRO_HEARTBEAT_FRESH_S
     except Exception:
         return False
 

@@ -516,28 +516,32 @@ def browser_service_strict_ok() -> bool:
 
 # [wave-33 E1] tester-skip counter — WEBAPP-side by design: the skips happen
 # HERE (pre-flight park before an expensive phase), so a counter inside
-# browser-service would silently read zero. Lifetime count in the shared
-# cache (Redis in prod — visible from every worker + the dashboard).
+# browser-service would silently read zero. Lifetime count in RAW Redis via
+# ``scraper.redis_store`` — visible from every worker AND the django
+# container that renders the /health gauge. [wave-68-bonus fix] This rode
+# Django's per-process LocMem cache from wave-33 to now (no CACHES setting
+# exists), so the writer (worker child) and the reader (django container)
+# never shared memory and the gauge read 0 forever — the "Redis in prod"
+# claim in this comment was false the day it shipped.
 TESTER_SKIP_CACHE_KEY = "wave33:browser_tester_skips"
 
 
 def record_browser_tester_skip(reason: str = "") -> int:
     """Count one tester skip. Never raises; returns the new total (0 on any
-    cache failure — telemetry must not break the park path)."""
+    backend failure — telemetry must not break the park path)."""
     try:
-        from django.core.cache import cache
+        from scraper.redis_store import get_shared
 
-        cache.add(TESTER_SKIP_CACHE_KEY, 0, None)
-        return int(cache.incr(TESTER_SKIP_CACHE_KEY))
+        return get_shared().incr(TESTER_SKIP_CACHE_KEY)
     except Exception:
         return 0
 
 
 def browser_tester_skips_total() -> int:
     try:
-        from django.core.cache import cache
+        from scraper.redis_store import get_shared
 
-        return int(cache.get(TESTER_SKIP_CACHE_KEY) or 0)
+        return int(get_shared().get(TESTER_SKIP_CACHE_KEY) or 0)
     except Exception:
         return 0
 

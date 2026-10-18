@@ -41,7 +41,6 @@ import django  # noqa: E402
 django.setup()
 
 import pytest  # noqa: E402
-from django.core.cache import cache  # noqa: E402
 
 micro_lane = pytest.importorskip("scraper.micro_lane")
 
@@ -68,24 +67,67 @@ def _heartbeat(monkeypatch):
 
 
 class TestHeartbeat:
-    def test_missing_heartbeat_is_dead(self, monkeypatch):
-        monkeypatch.setattr(
-            cache, "get", lambda key, default=None: None, raising=False
-        )
+    """Re-pinned [wave-68-bonus]: the heartbeat moved to RAW Redis
+    (``scraper.redis_store``) — django.core.cache is per-process LocMem, so
+    the old ``cache.get`` stubs could never prove a cross-process contract
+    (and in fact the setter was invisible to every reader container). Unit
+    tests stub the shared store; live-Redis round-trips live in
+    test_wave68_redis_store.py."""
+
+    @pytest.fixture
+    def _store(self, monkeypatch):
+        import scraper.redis_store as rs
+
+        backing: dict = {}
+        store = MagicMock()
+        store.get = lambda key, default=None: backing.get(key, default)
+        store.delete = lambda key: backing.pop(key, None)
+        monkeypatch.setattr(rs, "get_shared", lambda: store)
+        return backing
+
+    def test_missing_heartbeat_is_dead(self, _store):
         assert micro_lane._micro_worker_alive() is False
 
-    def test_fresh_heartbeat_is_alive(self, monkeypatch):
-        monkeypatch.setattr(
-            cache, "get", lambda key, default=None: 12345.0, raising=False
-        )
+    def test_fresh_heartbeat_is_alive(self, _store):
+        import time
+
+        _store[micro_lane.MICRO_HEARTBEAT_KEY] = str(time.time())
         assert micro_lane._micro_worker_alive() is True
 
-    def test_cache_down_degrades_to_dead(self, monkeypatch):
-        def boom(key, default=None):
+    def test_stale_heartbeat_is_dead(self, _store):
+        """Reader-side freshness: an old epoch is dead even though the key
+        still exists — the contract no longer rests on the future Stage-3
+        setter choosing the right TTL."""
+        import time
+
+        _store[micro_lane.MICRO_HEARTBEAT_KEY] = str(
+            time.time() - micro_lane.MICRO_HEARTBEAT_FRESH_S - 5
+        )
+        assert micro_lane._micro_worker_alive() is False
+
+    def test_corrupt_heartbeat_is_dead(self, _store):
+        _store[micro_lane.MICRO_HEARTBEAT_KEY] = "not-a-number"
+        assert micro_lane._micro_worker_alive() is False
+
+    def test_backend_down_degrades_to_dead(self, monkeypatch):
+        import scraper.redis_store as rs
+
+        def boom():
             raise RuntimeError("redis down")
 
-        monkeypatch.setattr(cache, "get", boom, raising=False)
+        monkeypatch.setattr(rs, "get_shared", boom)
         assert micro_lane._micro_worker_alive() is False
+
+    def test_heartbeat_never_rides_django_cache(self):
+        """Source contract — THIRD instance of the LocMem-across-processes
+        class (jobs 351/352 traversal lock, jobs 582/583/584 exec lock, then
+        this heartbeat): the cross-process path must never import
+        django.core.cache again."""
+        src = open(
+            os.path.join(ROOT, "webapp", "scraper", "micro_lane.py"),
+            encoding="utf-8",
+        ).read()
+        assert "django.core.cache" not in src
 
 
 class TestRouteDecision:
