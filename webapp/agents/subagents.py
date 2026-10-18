@@ -919,6 +919,15 @@ def create_code_writer(
         reset_syntax_reject_streak()
     except Exception:
         pass
+    # [wave-68 dead-window RCA] same hygiene for the loop breakers: a
+    # terminal marker/no-progress streak left by one seam (or a concurrent
+    # job) must never arm the breaker on the next seam's first turns.
+    try:
+        from .tools.filesystem_tools import reset_writer_loop_breakers
+
+        reset_writer_loop_breakers()
+    except Exception:
+        pass
     return _build_agent(
         "code_writer",
         site_slug=site_slug,
@@ -1507,11 +1516,18 @@ def _build_agent(
     else:
         # [wave-25e E3] the embed counts against this agent's truncation
         # budget (0 for every agent without a template embed).
+        # [wave-68 dead-window RCA] the WRITER's hook is composed with the
+        # loop-breaker check (raise-front) — no other agent carries it.
+        _base_hook = _make_pre_model_hook(_embed_chars)
         agent = create_react_agent(
             llm,
             tools=tools,
             prompt=system_prompt,
-            pre_model_hook=_make_pre_model_hook(_embed_chars),
+            pre_model_hook=(
+                _writer_loop_guarded_hook(_base_hook)
+                if prompt_stem == "code-writer"
+                else _base_hook
+            ),
         )
     try:
         agent._embed_stats = _embed_stats  # None → the node writes no row
@@ -1536,6 +1552,32 @@ def _build_agent(
 
 
 _ZOMBIE_REFUSAL_LOG_CAP = 10
+
+
+def _writer_loop_guarded_hook(inner):
+    """[wave-68 dead-window RCA] Compose the loop-breaker check IN FRONT of
+    the writer's pre-model hook.
+
+    Jobs 687/688: both writer dead windows were self-inflicted loops only
+    the expensive caps killed (688: ~100 never-matchable marker-arg edits
+    burned the 602-step budget in 17 minutes; 687: 35 minutes of read-only
+    churn to the 2700s wall clock). The tool layer counts the loops; this
+    hook terminates the window the moment a cap is crossed. The raise MUST
+    happen here — node context — because a tool raise is fed back as an
+    error message by the react loop while a node raise unwinds the
+    invocation (GraphRecursionError precedent). The resulting dead window
+    carries the named class (WriterMarkerTrap / WriterNoProgress), is
+    deliberately NOT a window-death strike, and draft-protection hands the
+    on-disk draft to the tester — job 688's proven PASS path.
+    """
+
+    def _hook(input_dict: dict):
+        from .tools.filesystem_tools import check_writer_loop_breakers
+
+        check_writer_loop_breakers()
+        return inner(input_dict)
+
+    return _hook
 
 
 def _log_zombie_refusal(tool_name: str) -> None:

@@ -129,6 +129,158 @@ def reset_syntax_reject_streak() -> None:
     _syntax_reject_streak["n"] = 0
 
 
+# ── [wave-68 dead-window RCA] Writer loop breakers ────────────────────────
+# Jobs 687/688 (migration rehearsal): both writer dead windows were
+# SELF-INFLICTED loops that only the expensive caps killed — 688 burned the
+# 602-step recursion budget re-issuing ~100 edit_file calls whose old_string
+# was our own history-elision stub ("SYSTEM MARKER — never write this
+# text…", subagents._stub_args) — never matchable, all rejected, 17 minutes
+# of pure waste; 687 wrote for 10 minutes, then churned ~134 read/search
+# calls with zero writes for 35 minutes until the 2700s wall clock executed
+# the thread (DB-recorded WallClockTimeout). The breakers make both loops
+# self-terminating: marker-arg calls get an EXPLANATORY rejection ("old_string
+# not found" teaches the model nothing — that gap is what fed the fixation),
+# and post-write read-only churn gets one progress note then a cap.
+#
+# The TERMINATION raise happens in the writer's pre-model hook (subagents),
+# not in a tool: a tool raise is fed back as an error message by the react
+# loop, while a node raise unwinds the invocation (the GraphRecursionError
+# precedent). Deliberately NOT matched by graph._writer_window_death /
+# _writer_recursion_death — a controlled, salvaged exit is not a window-hang
+# strike (clamping the NEXT window to the fail-fast base would punish a
+# healthy repair), and draft-protection hands the on-disk draft to the
+# tester (job 688's proven PASS path).
+#
+# Module-global state, shared across concurrent jobs in this process — the
+# same exposure the wave-60 gate-0 streak accepted; ``create_code_writer``
+# resets at every writer construction.
+
+_WRITER_LOOP_BREAKERS = {
+    "marker_streak": 0,     # consecutive elision-marker arg rejections
+    "no_progress_calls": 0,  # read/search calls since the last successful write
+    "has_written": False,   # no-progress counting arms on the FIRST write
+    "nudged": False,        # the one-time progress note already appended
+}
+
+
+class WriterMarkerTrap(RuntimeError):
+    """Consecutive history-elision-marker tool args exhausted the breaker."""
+
+
+class WriterNoProgress(RuntimeError):
+    """Read-only churn with zero writes exhausted the post-write breaker."""
+
+
+def _breaker_env_int(name: str, default: int) -> int:
+    """Verbatim env (a test harness setting 2 means 2), read at call time."""
+    try:
+        return int(os.getenv(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _marker_trap_max() -> int:
+    return _breaker_env_int("WRITER_MARKER_TRAP_MAX", 6)
+
+
+def _no_progress_nudge() -> int:
+    return _breaker_env_int("WRITER_NO_PROGRESS_NUDGE", 40)
+
+
+def _no_progress_max() -> int:
+    return _breaker_env_int("WRITER_NO_PROGRESS_MAX", 80)
+
+
+def reset_writer_loop_breakers() -> None:
+    """Writer-window start hygiene (``create_code_writer``, beside the
+    gate-0 streak reset) — one seam covers all three invocation seams."""
+    _WRITER_LOOP_BREAKERS.update(
+        marker_streak=0, no_progress_calls=0, has_written=False, nudged=False
+    )
+
+
+def writer_loop_breaker_state() -> dict:
+    """Readback for tests, telemetry and the pre-model hook's callers."""
+    return dict(_WRITER_LOOP_BREAKERS)
+
+
+def check_writer_loop_breakers() -> None:
+    """Raise the controlled termination class when a breaker cap is crossed.
+
+    Called from the WRITER's pre-model hook — node context, where a raise
+    unwinds the invocation (a tool raise would only be fed back). Below the
+    caps this is a cheap no-op every turn.
+    """
+    b = _WRITER_LOOP_BREAKERS
+    if b["marker_streak"] >= _marker_trap_max():
+        raise WriterMarkerTrap(
+            f"writer issued {b['marker_streak']} consecutive tool calls "
+            "carrying the history-elision marker — loop-breaker terminated "
+            "the window; draft-protection hands any on-disk draft to the "
+            "tester"
+        )
+    if b["no_progress_calls"] >= _no_progress_max():
+        raise WriterNoProgress(
+            f"{b['no_progress_calls']} consecutive read/search calls with no "
+            "file write since the last write — loop-breaker terminated the "
+            "window; draft-protection hands any on-disk draft to the tester"
+        )
+
+
+_ELISION_PHRASES = ("SYSTEM MARKER", "never write this text")
+
+
+def _carries_elision_marker(*vals: str) -> bool:
+    """Both stub sites share the prefix (subagents._stub_args,
+    draft_context._Elision); match it, not one rendering."""
+    return any(
+        all(p in (v or "") for p in _ELISION_PHRASES) for v in vals
+    )
+
+
+def _marker_rejection(n: int) -> str:
+    base = (
+        "REJECTED — NOT applied. That text is the system's HISTORY-ELISION "
+        "MARKER: long tool arguments in your own history are replaced by it "
+        "to save context. It is an annotation, not file content — it never "
+        "appears in any real file, so a call carrying it can never match and "
+        "must never be written into one. "
+    )
+    if n <= 1:
+        return base + (
+            "Re-read the target region (search_content, then "
+            "read_file(path, line=N)) and build your call from the bytes "
+            "you actually see."
+        )
+    return base + (
+        f"Marker rejection #{n} this window — repeating it burns a whole "
+        "turn each time. read_file the region and work from real bytes, "
+        "or move on."
+    )
+
+
+def _note_readonly_progress(result: str) -> str:
+    """Post-write read-only churn counter + the one-time nudge (687 class).
+
+    Only SUCCESSFUL reads/searches count (a failed call learned nothing
+    about the code); any successful write/edit resets both the counter and
+    the nudge — a model that proves it can act earns a fresh allowance.
+    """
+    b = _WRITER_LOOP_BREAKERS
+    if b["has_written"]:
+        b["no_progress_calls"] += 1
+        if not b["nudged"] and b["no_progress_calls"] >= _no_progress_nudge():
+            b["nudged"] = True
+            return result + (
+                f"\n\n[SYSTEM] Progress note: {b['no_progress_calls']} "
+                "consecutive read/search calls with no file write. If you "
+                "are assembling the draft, write it now (write_file); if "
+                "repairing, apply the edit. Continued read-only churn will "
+                "terminate this window (WriterNoProgress)."
+            )
+    return result
+
+
 # [wave-60 N1] Sidecar constants. The floor mirrors the repair arm's
 # substance floor (graph.py draft-finisher): below it there is nothing worth
 # protecting, so a lifted payload lands as before and the lift contract
@@ -574,7 +726,7 @@ def get_filesystem_tools(
                 f"{line:,}-{end_line:,} of {total:,} — line= is a LINE "
                 "number; offset= is a CHARACTER position]\n"
             )
-            return header + body
+            return _note_readonly_progress(header + body)
 
         if offset:
             if offset < 0 or offset >= len(content):
@@ -590,7 +742,7 @@ def get_filesystem_tools(
             if offset:
                 # Targeted window (the caller named a position) — page as before.
                 next_offset = offset + MAX_READ_CHARS
-                return (
+                return _note_readonly_progress(
                     content[:MAX_READ_CHARS]
                     + f"\n\n... [TRUNCATED: file is {len(content):,} chars from "
                     f"offset {offset:,}, showing chars {offset:,}-"
@@ -603,7 +755,7 @@ def get_filesystem_tools(
             # langgraph's step budget silently killed the invocation
             # ("Sorry, need more steps"). Point at targeted tools instead.
             snipped = len(content) - _LARGE_READ_HEAD - _LARGE_READ_TAIL
-            return (
+            return _note_readonly_progress(
                 content[:_LARGE_READ_HEAD]
                 + (
                     f"\n\n... [SNIPPED {snipped:,} of {len(content):,} chars — "
@@ -618,7 +770,7 @@ def get_filesystem_tools(
                 )
                 + content[-_LARGE_READ_TAIL:]
             )
-        return content
+        return _note_readonly_progress(content)
 
     @tool
     def write_file(path: str, content: str, full_rewrite_reason: str = "") -> str:
@@ -640,6 +792,12 @@ def get_filesystem_tools(
             safe = _enforce_slug_scope(_enforce_not_skills(path, root), root, workspace_scope)
         except ValueError as e:
             return str(e)
+        # [wave-68 loop breakers] the 632/688 class pre-empted: the marker
+        # must never reach disk — a comment-form marker compiles clean and
+        # slides past every downstream gate.
+        if _carries_elision_marker(content):
+            _WRITER_LOOP_BREAKERS["marker_streak"] += 1
+            return _marker_rejection(_WRITER_LOOP_BREAKERS["marker_streak"])
         # [wave-22 B1] F821 gate: draft-shaped .py writes must define every
         # name they use. Runs BEFORE any bytes hit disk — a rejection leaves
         # nothing behind. [wave-60 N1] a streak-LIFTED payload whose target
@@ -677,6 +835,12 @@ def get_filesystem_tools(
             os.makedirs(os.path.dirname(safe) or ".", exist_ok=True)
             with open(safe, "w", encoding="utf-8") as f:
                 f.write(content)
+            # [wave-68 loop breakers] a landed write is progress: it arms
+            # the no-post-write-churn counter and clears both streaks.
+            _WRITER_LOOP_BREAKERS["marker_streak"] = 0
+            _WRITER_LOOP_BREAKERS["has_written"] = True
+            _WRITER_LOOP_BREAKERS["no_progress_calls"] = 0
+            _WRITER_LOOP_BREAKERS["nudged"] = False
             return f"Successfully wrote {len(content)} characters to {safe}{note}"
         except Exception as e:
             return f"Error writing '{path}': {e}"
@@ -705,6 +869,14 @@ def get_filesystem_tools(
             safe = _enforce_slug_scope(_enforce_not_skills(path, root), root, workspace_scope)
         except ValueError as e:
             return str(e)
+        # [wave-68 loop breakers] the 688 class: the model re-issues edits
+        # whose old_string IS the history-elision stub from its own history.
+        # "old_string not found" teaches it nothing — name the mechanism and
+        # count the streak; the writer's pre-model hook terminates the window
+        # at the cap (a raise here would only be fed back by the react loop).
+        if _carries_elision_marker(old_string, new_string):
+            _WRITER_LOOP_BREAKERS["marker_streak"] += 1
+            return _marker_rejection(_WRITER_LOOP_BREAKERS["marker_streak"])
         try:
             with open(safe, encoding="utf-8") as f:
                 original = f.read()
@@ -769,6 +941,12 @@ def get_filesystem_tools(
         try:
             with open(safe, "w", encoding="utf-8") as f:
                 f.write(updated)
+            # [wave-68 loop breakers] a landed edit is progress — same resets
+            # as write_file's success path.
+            _WRITER_LOOP_BREAKERS["marker_streak"] = 0
+            _WRITER_LOOP_BREAKERS["has_written"] = True
+            _WRITER_LOOP_BREAKERS["no_progress_calls"] = 0
+            _WRITER_LOOP_BREAKERS["nudged"] = False
             return (
                 f"Successfully replaced 1 occurrence in {safe} "
                 f"({len(original)} → {len(updated)} chars){note}"
@@ -801,9 +979,11 @@ def get_filesystem_tools(
                 glob.glob(os.path.join(base, pattern), recursive=True)
             )
             if not matches:
-                return f"No files match pattern '{pattern}' in '{effective_path}'"
+                return _note_readonly_progress(
+                    f"No files match pattern '{pattern}' in '{effective_path}'"
+                )
             rel = [os.path.relpath(m, root) for m in matches]
-            return "\n".join(rel)
+            return _note_readonly_progress("\n".join(rel))
         except Exception as e:
             return f"Error searching files: {e}"
 
@@ -873,8 +1053,10 @@ def get_filesystem_tools(
             return f"Error searching content: {e}"
 
         if not results:
-            return f"No matches for pattern '{pattern}' in '{effective_path}'"
-        return "\n".join(results)
+            return _note_readonly_progress(
+                f"No matches for pattern '{pattern}' in '{effective_path}'"
+            )
+        return _note_readonly_progress("\n".join(results))
 
     @tool
     def check_syntax(path: str) -> str:
