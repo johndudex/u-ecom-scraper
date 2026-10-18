@@ -332,11 +332,13 @@ CODE_WRITER_MODEL = config("CODE_WRITER_MODEL", default="glm-5-turbo") or "glm-5
 # env change + celery restart — it is the breaker-glass option, not the
 # per-row instant rollback (enabled=False in admin).
 AGENT_MODEL_CONFIG_ENABLED = config("AGENT_MODEL_CONFIG_ENABLED", default=True, cast=bool)
-# LiteLLM proxy provider routing (code_writer via llm.johnjf.xyz). A model name
-# prefixed with one of LITELLM_MODEL_PREFIXES (e.g. CODE_WRITER_MODEL=
-# litellm/standardcompute) routes to LITELLM_BASE_URL with the prefix stripped
+# LiteLLM proxy provider routing. A model name prefixed with one of
+# LITELLM_MODEL_PREFIXES routes to LITELLM_BASE_URL with the prefix stripped
 # client-side; the prefix IS the kill switch (unset it → back to Z.AI, no code
 # change). The breaker key stays the full configured string (see llm.py).
+# Sources of such names as of wave-68: the per-agent admin rows
+# (AgentModelConfig, any stem — resolve_agent_model) and the legacy
+# CODE_WRITER_MODEL override. Routing also requires LITELLM_ENABLED + key.
 LITELLM_ENABLED = config("LITELLM_ENABLED", default=True, cast=bool)
 LITELLM_BASE_URL = config("LITELLM_BASE_URL", default="https://llm.johnjf.xyz/v1")
 LITELLM_API_KEY = config("LITELLM_API_KEY", default="")

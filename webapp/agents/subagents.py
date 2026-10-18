@@ -167,14 +167,24 @@ AGENT_PROMPT_MAP: dict[str, str] = {
 
 
 def _agent_retry_overrides() -> dict[str, dict]:
-    """[wave-52 candidate 6, widened live 2026-10-02] Stretched classified-retry
-    ladder for EVERY react agent (keyed by prompt stem, like
-    _agent_llm_timeouts). First cut covered code-writer only — Z.AI TTFB on its
-    ~25K-token prefill crosses a ~60s connection reset in load windows (jobs
-    514/515/517/518/519). Job 521 then showed the same ~61s OpenAIConnectionError
-    deaths on product_analyzer and url_judge calls during a 25-min window: the
-    global 2-attempt/~2min ladder cannot outlive even a short burst, so every
-    agent rides the stretched spread (4 attempts, sleeps 15/30/60/90 — worst
+    """[wave-52 candidate 6, widened live 2026-10-02; corrected wave-68]
+    Stretched classified-retry ladder dicts, keyed by prompt stem (like
+    _agent_llm_timeouts).
+
+    DELIVERY REALITY (pinned by tests/test_wave68_agent_wiring.py): this map
+    is populated for EVERY stem, but only stems routed through the get_llm
+    OVERRIDE branch actually receive it — today that is code-writer alone
+    (see _build_agent: retry_cfg is gated to code-writer; admin-overridden
+    non-writers deliberately get the DEFAULT ladder, not this map's entry).
+    The wave-52 job-521 goal of protecting every agent's product_analyzer/
+    url_judge calls was never delivered and is DECLARED NEXT WAVE — do not
+    "fix" the apparent gap by handing the map to all stems here; that is a
+    behavior change, not a cleanup (wave-68 plan v3 §4 D2).
+
+    Z.AI TTFB on the writer's ~25K-token prefill crosses a ~60s connection
+    reset in load windows (jobs 514/515/517/518/519): the global
+    2-attempt/~2min ladder cannot outlive even a short burst, so the writer
+    rides the stretched spread (4 attempts, sleeps 15/30/60/90 — worst
     195s, inside the 900s AGENT_INVOKE_TIMEOUT wall). Knob names keep the
     historic LLM_RETRY_CODEWRITER_* spelling."""
     try:
