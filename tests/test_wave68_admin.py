@@ -104,6 +104,24 @@ class TestAdminSurface:
         )
 
 
+class TestGetLLMMaxTokens:
+    """[wave-68 e2e Step 2 catch] get_llm must accept max_tokens — the Test
+    action passes it (reasoning-drown floor) and the mock-based unit test
+    missed that the REAL signature rejects it (TypeError at the proxy)."""
+
+    def test_get_llm_forwards_max_tokens(self):
+        from agents.llm import get_llm
+
+        client = get_llm(model="glm-5.3-flash", max_tokens=1024)
+        assert client.max_tokens == 1024
+
+    def test_get_llm_default_has_no_max_tokens(self):
+        from agents.llm import get_llm
+
+        client = get_llm(model="glm-5.3-flash")
+        assert client.max_tokens is None
+
+
 @pytest.mark.django_db
 class TestSaveModel:
     def test_stamps_updated_by_and_true_old_new(self, admin, superuser, rf, db):

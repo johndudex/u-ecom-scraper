@@ -773,6 +773,7 @@ def get_llm(
     timeout: int | None = None,
     retry_cfg: dict | None = None,
     streaming: bool | None = None,
+    max_tokens: int | None = None,
 ) -> ChatOpenAI:
     """Create a ChatOpenAI instance configured for the Z.AI API (or the LiteLLM
     proxy for ``litellm/``-prefixed models — see ``_provider_for``).
@@ -841,6 +842,11 @@ def get_llm(
     # parachute for a provider that 400s on stream_options.
     if streams and getattr(settings, "LLM_STREAM_USAGE", True):
         base_kwargs["stream_usage"] = True
+    # [wave-68 D4] explicit generation cap (admin Test action floor 1024 —
+    # measured on glm-5.3-flash: a 64-token budget was consumed entirely by
+    # reasoning). None = unset (react agents never cap: drowning risk).
+    if max_tokens is not None:
+        base_kwargs["max_tokens"] = max_tokens
     if _classified_retry_enabled():
         # Phase 2: max_retries=0 (no blind SDK retry) + classified retry layer.
         llm = ClassifiedRetryChatOpenAI(max_retries=0, **base_kwargs)
