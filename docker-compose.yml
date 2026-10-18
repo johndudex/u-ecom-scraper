@@ -56,6 +56,13 @@ services:
       PLAYWRIGHT_MCP_URL: http://browser_service:8111/sse
       BROWSER_SERVICE_URL: http://browser_service:8001
       FILE_MASTER_URL: http://file-master:8002
+      # [wave-68 D4] The admin's Test action + litellm warning arms run in the
+      # WEB process — without these, a litellm/ model row warns "routing
+      # unavailable" and the Test action cannot reach the proxy. The celery
+      # worker block below carries the same vars; keep both truthful.
+      LITELLM_BASE_URL: ${LITELLM_BASE_URL:-}
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-}
+      LITELLM_ENABLED: ${LITELLM_ENABLED:-true}
       DEBUG: "True"
       DJANGO_SETTINGS_MODULE: config.settings
       SECRET_KEY: dev-secret-key-change-in-production

@@ -1,0 +1,13 @@
+{% extends "admin/change_form.html" %}
+{# [wave-68 D4] Model catalog datalist. The model input carries
+   attrs={"list": "model_catalog"} (set in AgentModelConfigAdmin.get_form);
+   a datalist may live anywhere in the body — the end of content is safe and
+   survives the admin's XHR re-renders because render_change_form always
+   supplies model_catalog. Empty catalog (proxy /models unreachable) renders
+   an empty datalist: editing still works, just without suggestions. #}
+{% block content %}
+  {{ block.super }}
+  <datalist id="model_catalog">
+    {% for m in model_catalog %}<option value="{{ m }}"></option>{% endfor %}
+  </datalist>
+{% endblock %}

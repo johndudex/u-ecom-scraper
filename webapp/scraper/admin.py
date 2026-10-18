@@ -1,11 +1,17 @@
+import json
 import logging
+import time
+import urllib.request
 
-from django.contrib import admin
+from django import forms
+from django.conf import settings
+from django.contrib import admin, messages
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
 from .models import (  # noqa: E402
+    AgentModelConfig,
     AgentPlayground,
     Approval,
     ContentType,
@@ -346,3 +352,223 @@ class MaintenanceLockEventInline(admin.TabularInline):
 class MaintenanceLockAdmin(admin.ModelAdmin):
     list_display = ("enabled", "reason", "updated_by", "updated_at")
     inlines = [MaintenanceLockEventInline]
+
+
+@admin.register(AgentModelConfig)
+class AgentModelConfigAdmin(admin.ModelAdmin):
+    """[wave-68 D4] Per-agent model control surface.
+
+    The admin lives in the WEB process, but every agent client is built in
+    the CELERY worker — the two may disagree on LITELLM_* env. Warnings here
+    are computed from the web process's view and say so; the effective-now
+    column shows the live resolution (env fallthrough visible = zero drift).
+    """
+
+    list_display = ("agent", "model", "enabled", "effective_now", "updated_at")
+    list_editable = ("model", "enabled")
+    list_display_links = ("agent",)  # list_editable members must not be links
+    ordering = ("agent",)
+    search_fields = ("agent", "model")
+    readonly_fields = ("updated_at", "updated_by")
+    actions = ("run_model_test",)
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        widgets = kwargs.setdefault("widgets", {})
+        widgets.setdefault(
+            "model", forms.TextInput(attrs={"list": "model_catalog"})
+        )
+        return super().get_form(request, obj, change, **kwargs)
+
+    def render_change_form(self, request, context, add=False, change=False,
+                           form_url="", obj=None):
+        context["model_catalog"] = self._model_catalog()
+        return super().render_change_form(
+            request, context, add, change, form_url, obj
+        )
+
+    def _model_catalog(self):
+        """GET {LITELLM_BASE_URL}/models once per change-form render.
+
+        Failure returns [] and the datalist simply stays empty — a dead
+        proxy must not break editing the model rows.
+        """
+        base = str(getattr(settings, "LITELLM_BASE_URL", "") or "").rstrip("/")
+        key = str(getattr(settings, "LITELLM_API_KEY", "") or "")
+        if not base:
+            return []
+        try:
+            req = urllib.request.Request(
+                f"{base}/models", headers={"Authorization": f"Bearer {key}"}
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            return sorted(
+                str(m.get("id"))
+                for m in payload.get("data", [])
+                if m.get("id")
+            )
+        except Exception as exc:  # noqa: BLE001 — catalog is best-effort
+            logger.warning("[MODEL-CONFIG] /models catalog fetch failed: %s", exc)
+            return []
+
+    def effective_now(self, obj):
+        # One indexed query per row; the table is bounded by
+        # AGENT_MODEL_REGISTRY (10 rows) so this stays trivial per render.
+        from agents.llm import resolve_agent_model
+
+        model, source = resolve_agent_model(obj.agent)
+        return f"{model} ({source})"
+
+    effective_now.short_description = "effective now (web process)"
+
+    def save_model(self, request, obj, form, change):
+        # form.instance arrives PRE-mutated, so Django's automatic diff would
+        # compare new against new — re-fetch the TRUE old row for the audit.
+        old = (
+            type(obj).objects.filter(pk=obj.pk).first()
+            if change and obj.pk
+            else None
+        )
+        obj.updated_by = request.user
+        super().save_model(request, obj, form, change)
+        if old is not None:
+            self.log_change(
+                request, obj,
+                f"model: {old.model!r} → {obj.model!r}; "
+                f"enabled: {old.enabled} → {obj.enabled}",
+            )
+        self._emit_warnings(request, obj)
+
+    def _emit_warnings(self, request, obj):
+        model = (obj.model or "").strip()
+        from agents.llm import _is_litellm_model
+
+        litellm_prefixed = model.startswith("litellm/")
+        routing_on = bool(model) and _is_litellm_model(model)
+        if obj.enabled and not model:
+            self.message_user(
+                request,
+                f"{obj.agent}: enabled with a blank model — resolution falls "
+                f"through to env, so this row has no effect until a model id "
+                f"is set.",
+                level=messages.WARNING,
+            )
+        if litellm_prefixed and not routing_on:
+            self.message_user(
+                request,
+                f"{obj.agent}: litellm/ model, but LiteLLM routing is "
+                f"unavailable IN THIS WEB PROCESS (LITELLM_ENABLED=false or "
+                f"LITELLM_API_KEY missing) — such requests raise at runtime. "
+                f"The celery worker is configured separately; check compose "
+                f"env for BOTH services.",
+                level=messages.WARNING,
+            )
+        if obj.enabled and obj.agent in ("field-map", "utility-small") and litellm_prefixed:
+            self.message_user(
+                request,
+                f"{obj.agent}: proxy models add latency to the designed-20s "
+                f"one-shot path — a slow proxy model silently degrades field "
+                f"mapping.",
+                level=messages.WARNING,
+            )
+        fallback = str(getattr(settings, "LITELLM_FALLBACK_MODEL", "") or "").strip()
+        if obj.enabled and routing_on and not fallback:
+            self.message_user(
+                request,
+                f"{obj.agent}: armed on LiteLLM with LITELLM_FALLBACK_MODEL "
+                f"empty — after 4 breaker failures calls silently complete "
+                f"on the incumbent (settings fallback). Set "
+                f"LITELLM_FALLBACK_MODEL=none to hard-fail instead.",
+                level=messages.WARNING,
+            )
+
+    def run_model_test(self, request, queryset):
+        """[wave-68 D4] Fire ONE real tool-call at the row's model, from this
+        web process. Catches the failures that otherwise surface mid-job:
+        proxy 400 on tools=, reasoning-drown (sub-512 max_tokens — measured
+        on glm-5.3-flash: a 64-token budget was consumed entirely by
+        reasoning), streaming instability. Bounded to 3 rows and timeout=60
+        (the classified ladder can sleep ~195s on transients — a hung test
+        would otherwise pin a gunicorn worker for minutes)."""
+        from langchain_core.messages import HumanMessage
+        from langchain_core.tools import tool
+
+        @tool
+        def noop_probe() -> str:
+            """No-op probe used by the admin model-test action."""
+            return "ok"
+
+        for row in list(queryset)[:3]:
+            try:
+                from agents.llm import get_llm, resolve_agent_model
+
+                model, source = resolve_agent_model(row.agent)
+                started = time.monotonic()
+                client = get_llm(
+                    model=model, temperature=0.0, timeout=60,
+                    streaming=True, max_tokens=1024,
+                )
+                ai = client.bind_tools([noop_probe]).invoke(
+                    [HumanMessage(
+                        content="Call the noop_probe tool now, then stop."
+                    )]
+                )
+                elapsed = time.monotonic() - started
+                usage = getattr(ai, "usage_metadata", None) or {}
+                out_details = (usage.get("output_token_details") or {}) or {}
+                usage_txt = (
+                    f" in={usage.get('input_tokens', 'na')}"
+                    f" out={usage.get('output_tokens', 'na')}"
+                    f" reasoning={out_details.get('reasoning', 'na')}"
+                )
+                if getattr(ai, "tool_calls", None):
+                    self.message_user(
+                        request,
+                        f"{row.agent}: OK in {elapsed:.1f}s — tool call "
+                        f"issued{usage_txt}",
+                        level=messages.SUCCESS,
+                    )
+                else:
+                    finish = (getattr(ai, "response_metadata", None) or {}).get(
+                        "finish_reason"
+                    )
+                    self.message_user(
+                        request,
+                        f"{row.agent}: completed WITHOUT a tool call in "
+                        f"{elapsed:.1f}s (finish={finish}){usage_txt} — "
+                        f"reasoning may have eaten the budget or the model "
+                        f"ignored the tool contract",
+                        level=messages.WARNING,
+                    )
+            except Exception as exc:  # noqa: BLE001 — named diagnosis below
+                self.message_user(
+                    request,
+                    self._diagnose_model_test(row.agent, exc),
+                    level=messages.ERROR,
+                )
+
+    run_model_test.short_description = "Run model test on selected"
+
+    @staticmethod
+    def _diagnose_model_test(agent_key: str, exc: Exception) -> str:
+        text = str(exc)
+        cls = type(exc).__name__
+        if "routing is unavailable" in text or "routing unavailable" in text:
+            return (
+                f"{agent_key}: routing unavailable in the web process — set "
+                f"LITELLM_BASE_URL + LITELLM_API_KEY (+LITELLM_ENABLED=true) "
+                f"on the django service, then recreate it."
+            )
+        if cls == "PermissionDeniedError" or "403" in text:
+            return (
+                f"{agent_key}: 403 from the proxy — unknown/forbidden model "
+                f"id (key allowlist) or a bad key; check the id against the "
+                f"catalog datalist."
+            )
+        if cls in ("APITimeoutError", "TimeoutError") or "timed out" in text.lower():
+            return (
+                f"{agent_key}: timed out at 60s — the model may be reasoning "
+                f"past the budget or the proxy is slow; retry or pick a "
+                f"smaller model."
+            )
+        return f"{agent_key}: {cls}: {text[:300]}"
