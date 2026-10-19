@@ -232,6 +232,14 @@ def _tester_listing_candidate(state: dict) -> tuple[str, str]:
     """[wave-32 E1b] The tester's ``SCRAPER_LISTING_URL`` injection candidate,
     F17-domain-guarded (mirrors run_execution's chain guard).
 
+    [w6h W3 S2 R3/R4] If the graph armed ``tester_listing_fallback`` (the
+    validated sample's own distinct same-domain src_url, stamped at a real
+    salvage merge point), it outranks the chain primary for exactly ONE
+    tester invocation — the seam that armed it consumes the override on the
+    next exit, so a stale candidate can never outlive its evidence (job
+    695: the chain primary was the harness-gated 404 while the sample had
+    just extracted 5 rows from the corrected listing).
+
     Returns ``(candidate, drop_note)``. The candidate is [wave-61] the
     unified chain's primary for navigation/list_page jobs (see below); for
     the legacy branch it is the navigator's ``discovery.listing_url`` or —
@@ -257,6 +265,13 @@ def _tester_listing_candidate(state: dict) -> tuple[str, str]:
     and url_list keep the legacy branch below verbatim (T6c owns
     search_term; the url_list seed arm is wave-58-pinned).
     """
+    # [w6h W3 S2] The armed override is pre-domain-guarded by construction
+    # (the producer filters src_urls to the job's registrable domain), so it
+    # short-circuits the chain outright — that is the entire point: the
+    # chain primary IS the stale/gated candidate the evidence contradicts.
+    _armed = str(state.get("tester_listing_fallback") or "").strip()
+    if _armed:
+        return _armed, ""
     if str(state.get("input_mode") or "") in ("navigation", "list_page"):
         try:
             from agents.nodes.run_execution import resolve_listing_candidate

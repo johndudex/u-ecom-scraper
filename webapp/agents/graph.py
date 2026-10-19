@@ -1714,6 +1714,129 @@ def _loop_breaker_row(breaker_class: str, breaker_err: str) -> str:
     )
 
 
+def _validated_sample_evidence(
+    root: str, slug: str, job_url: str
+) -> tuple[int, str]:
+    """[w6h W3 S2 R3] Read the salvage's OWN sample output as evidence.
+
+    Called ONLY at real salvage merge points (converge finisher /
+    escalation / strike-2 draft-finisher — the sites that just ran the
+    draft's verification sample). Returns ``(count, fallback_url)``:
+
+    - ``count`` — rows in the newest output file; 0 when there is nothing
+      readable (no salvage output → no evidence → the guard cannot arm).
+    - ``fallback_url`` — the sample's DISTINCT same-domain ``src_url``, ''
+      when absent, cross-domain (F17 parity), or ambiguous (several
+      distinct values).
+
+    Sourcing rules (both load-bearing for job 695):
+    - via ``_find_newest_output`` over ``workspace/{slug}/`` ONLY — the
+      finisher's sample lands there by construction (SCRIPT_DIR); the
+      ``scrapers/`` tree holds PRIOR jobs' outputs whose bigger row counts
+      would dominate F16's substantive-first ranking and stamp stale
+      evidence. ``mtime_floor=0.0`` bypasses the File-Master fallback so a
+      missing workspace read can never fetch stale remote content.
+    - the URL comes from the sample output itself — NEVER from
+      ``_distinct_same_domain_listing``/navigation promotions (695's
+      persisted promotion was a stale slab-chair PDP while the sample had
+      just extracted 5 rows from the corrected listing).
+    """
+    try:
+        out = _find_newest_output(
+            os.path.join(root, "workspace", slug), mtime_floor=0.0
+        )
+        if not out or not os.path.isfile(out):
+            return 0, ""
+        with open(out, encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+    except Exception:
+        return 0, ""
+    rows: list = []
+    if isinstance(data, dict):
+        for val in data.values():
+            if isinstance(val, list) and val and isinstance(val[0], dict):
+                rows = val
+                break
+    if not rows:
+        return 0, ""
+    try:
+        from .nodes.run_execution import _registrable_of
+
+        job_reg = _registrable_of(job_url or "")
+    except Exception:
+        job_reg = ""
+    distinct: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        u = str(row.get("src_url") or "").strip()
+        if not u:
+            continue
+        if job_reg and (_registrable_of(u) or "") != job_reg:
+            continue
+        if u not in distinct:
+            distinct.append(u)
+    return len(rows), (distinct[0] if len(distinct) == 1 else "")
+
+
+def _s2_tester_exit(update: dict, state: dict, report: Any) -> None:
+    """[w6h W3 S2 R2/R4] The tester-exit half of the validated-sample
+    evidence guard — the STATE-MUTATING seam (the router returns plain
+    strings and cannot write state, so arming/consumption live here, on
+    every ``_invoke_code_tester`` exit).
+
+    Two arms, mutually exclusive:
+
+    - CONSUME (once-only, R2): this invocation ran WITH the override armed
+      — its runs were the contradicted-empty retest. Consume the stamp and
+      the override whatever the retest concluded, so a stale stamp can
+      mis-route at most that single cycle and the retest cannot re-arm
+      itself.
+    - ARM: a live stamp + the guard's OWN reason (an env-gated empty
+      contradicted by the validated sample — re-derived through
+      ``classify_test_failure`` so arming keys on the exact condition the
+      router acts on, never on just any retest) + a sourced fallback URL →
+      arm ``tester_listing_fallback`` for the NEXT tester invocation. The
+      stamp itself is left untouched here: the router's guard still fires
+      on it this cycle.
+    """
+    try:
+        state = state or {}
+        if str(state.get("tester_listing_fallback") or "").strip():
+            update["tester_listing_fallback"] = ""
+            if int(state.get("draft_sample_validated_count") or 0) > 0:
+                update["draft_sample_validated_count"] = 0
+                update["draft_sample_fallback_url"] = ""
+                _log_event_row(
+                    state.get("job_id", 0), "code_tester",
+                    "[S2-STAMP-CONSUMED] armed contradicted-empty retest "
+                    "ran; validated-sample evidence consumed (one-shot)",
+                )
+            return
+        stamp = int(state.get("draft_sample_validated_count") or 0)
+        if stamp <= 0 or not isinstance(report, dict):
+            return
+        from .nodes.route_after_testing import classify_test_failure
+
+        _sa = state.get("scraper_analysis")
+        strat = (_sa.get("strategy") or "") if isinstance(_sa, dict) else ""
+        action, reason = classify_test_failure(report, strat, state)
+        if action != "retest" or "validated sample" not in reason:
+            return
+        fallback = str(state.get("draft_sample_fallback_url") or "").strip()
+        if not fallback:
+            return
+        update["tester_listing_fallback"] = fallback
+        _log_event_row(
+            state.get("job_id", 0), "code_tester",
+            f"[S2-FALLBACK-ARMED] gated empty contradicted by validated "
+            f"sample ({stamp} rows) — arming once-only listing override "
+            f"{fallback[:80]}",
+        )
+    except Exception:
+        pass
+
+
 def _log_writer_embed_row(agent: object, job_id: Any) -> None:
     """[wave-25e E0] One ``[WRITER-EMBED]`` SessionLog row per writer
     invocation that carried a template embed.
@@ -9622,6 +9745,16 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                         _rec_deaths = 0
                         update["writer_wall_clock_timeouts"] = 0
                         update["writer_recursion_deaths"] = 0
+                        # [w6h W3 S2 R5] Evidence stamp: the converge
+                        # finisher just ran the draft's verification sample —
+                        # read its output so a gated-empty in the tester can
+                        # be recognized as contradicted (one-shot guard).
+                        _vs_n, _vs_url = _validated_sample_evidence(
+                            _get_project_root(), slug,
+                            str(state.get("url") or ""),
+                        )
+                        update["draft_sample_validated_count"] = _vs_n
+                        update["draft_sample_fallback_url"] = _vs_url
                         logger.warning(
                             "_invoke_code_writer: WRITER-CONVERGE pass salvaged "
                             "the draft — handing it to the test ladder (job %s)",
@@ -9706,6 +9839,14 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                             _cw_err = ""
                             update["writer_wall_clock_timeouts"] = 0
                             update["writer_recursion_deaths"] = 0
+                            # [w6h W3 S2 R5] Evidence stamp (escalation
+                            # salvage — same contract as converge).
+                            _vs_n, _vs_url = _validated_sample_evidence(
+                                _get_project_root(), slug,
+                                str(state.get("url") or ""),
+                            )
+                            update["draft_sample_validated_count"] = _vs_n
+                            update["draft_sample_fallback_url"] = _vs_url
                             logger.warning(
                                 "_invoke_code_writer: WRITER-PROGRESS-"
                                 "ESCALATION window salvaged the converging "
@@ -9764,6 +9905,17 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                                 # summed — the salvage clears BOTH ledgers or a
                                 # stale recursion strike aborts the next death.
                                 update["writer_recursion_deaths"] = 0
+                                # [w6h W3 S2 R5] Evidence stamp — 695's own
+                                # salvage was THIS arm (strike-2 draft-
+                                # finisher); without it the guard can never
+                                # fire on the exact shape that burned two
+                                # windows.
+                                _vs_n, _vs_url = _validated_sample_evidence(
+                                    _get_project_root(), slug,
+                                    str(state.get("url") or ""),
+                                )
+                                update["draft_sample_validated_count"] = _vs_n
+                                update["draft_sample_fallback_url"] = _vs_url
                                 logger.warning(
                                     "_invoke_code_writer: DRAFT-FINISHER salvaged "
                                     "the mid-fix draft (job %s)", job_id,
@@ -12371,6 +12523,12 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
         from .nodes.run_execution import _stamp_tested_draft
 
         _stamp_tested_draft(update, slug)
+        # [w6h W3 S2 R2/R4] Evidence-guard seam on EVERY tester exit: arm
+        # the once-only listing override when this test was a gated empty
+        # contradicted by the salvage's validated sample, and consume the
+        # stamp+override when THIS invocation ran armed (one-shot). Lives
+        # here because routers return plain strings and cannot write state.
+        _s2_tester_exit(update, state, report)
         return update
     except Exception:
         _notify_phase(job_id, "code_tester", "failed")

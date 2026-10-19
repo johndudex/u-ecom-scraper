@@ -114,6 +114,25 @@ class ScrapeState(TypedDict, total=False):
     # (which carries FINAL_RETRY_SENTINEL semantics and drives escalation) so a
     # same-draft retry neither burns nor advances the strategy-fix budget.
     test_retest_count: int
+    # [w6h W3 S2] Machine-readable evidence that a writer-side salvage
+    # (converge finisher / escalation / strike-2 draft-finisher) extracted
+    # REAL rows from its own sample run: the row count of the newest output
+    # file at the salvage merge point. classify_test_failure's zero-item
+    # guard reads it — a gated empty contradicted by this stamp re-tests the
+    # same draft instead of strategy-switching (job 695's pc=0 maker).
+    # UNDECLARED keys are stripped by langgraph (wave-59 C4 precedent), so
+    # the channel is declared beside the code that writes it.
+    draft_sample_validated_count: int
+    # [w6h W3 S2 R3] The validated sample's DISTINCT same-domain src_url —
+    # the only honest fallback source. The persisted navigation promotion is
+    # stale on re-scrapes (695: a slab-chair PDP while the sample extracted
+    # from the corrected knives listing); read the sample output itself.
+    draft_sample_fallback_url: str
+    # [w6h W3 S2 R4] Once-only SCRAPER_LISTING_URL override armed from the
+    # two fields above by _invoke_code_tester (a state-mutating seam — the
+    # router returns plain strings); consumed by the very next tester
+    # invocation, so the override rides exactly one retest.
+    tester_listing_fallback: str
     # [A2/A6] fingerprint (sha1 of draft source) + wall-clock ts of the draft
     # the tester LAST tested. route_after_testing compares against the current
     # draft to detect a no-op fix cycle (A2: escalate instead of looping

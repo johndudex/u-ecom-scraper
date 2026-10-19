@@ -388,6 +388,26 @@ def classify_test_failure(
             f"known yield gap: {str(report.get('known_yield_gap'))[:120]}",
         )
     if items == 0 and is_http_like and not is_traceback:
+        # [w6h W3 S2] Evidence guard (job 695): a gated empty that is
+        # CONTRADICTED by the salvage's own validated sample run is not a
+        # strategy verdict — re-test the same draft once instead of letting
+        # the cascade strategy-switch away a finisher-validated draft. The
+        # stamp is written ONLY at real salvage merge points
+        # (_validated_sample_evidence via _find_newest_output), is consumed
+        # by the retest it arms (one-shot), and an explicit block outranks
+        # it (site truth). Routers cannot write state, so this branch only
+        # READS the stamp; arming/consumption live in _invoke_code_tester's
+        # exit seam (graph._s2_tester_exit). state=None callers (the
+        # two-arg _decide_strategy) are inert here by design.
+        if not is_blocked:
+            _stamp = int((state or {}).get("draft_sample_validated_count") or 0)
+            if _stamp > 0:
+                return (
+                    "retest",
+                    f"gated empty contradicted by a validated sample "
+                    f"({_stamp} rows) — re-test the same draft, "
+                    "no strategy switch",
+                )
         return ("strategy", f"{strat} returned no items ({is_blocked and 'blocked' or 'empty'})")
     if items == 0 and is_blocked and not is_traceback:
         return ("strategy", f"blocked ({crash[:80]})")
