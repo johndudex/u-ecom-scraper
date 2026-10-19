@@ -236,6 +236,80 @@ def _estimate_item_count(state: ScrapeState, slug: str, root: str) -> int:
     return item_count or 0
 
 
+def _execute_after_fail_row(state: ScrapeState) -> str | None:
+    """[w6h W1] Telemetry row naming the moment a known-failed draft is
+    auto-executed (the 690 seam): the ``skip_approvals`` arm runs below every
+    approval gate, so a tester FAIL arriving here executes ungated. The denial
+    itself is NOT in state (it only ever existed as a
+    ``route_after_testing`` cascade row), so it is RE-DERIVED through the
+    wave-32 guard (``route_after_testing._remap_proven_dead``) — never a
+    re-implementation that can drift from it. TELEMETRY ONLY: routing, state
+    and timing are untouched, because the only other fire of this arm (job
+    680 nordstrom) EXECUTED AND PASSED — a veto keyed on this shape would
+    have flipped a legitimate pass (false-veto rate 50%, n=2). Plan:
+    scratch/w6h_w1_plan.md (GUARDIAN-APPROVED).
+
+    Returns the single-line row content, or None when there is no report to
+    name (or the report is unreadable). Fires on any non-PASS verdict,
+    including UNKNOWN. Every read is guarded: a surprise degrades to a
+    truthful row (``remap_denied=unknown``) or None — never raises.
+    """
+    try:
+        report = state.get("test_report") if isinstance(state, dict) else None
+        if not isinstance(report, dict):
+            return None
+        assessment = str(report.get("overall_assessment") or "UNKNOWN")
+        if assessment == "PASS":
+            return None
+        issues = report.get("issues") or []
+        if not isinstance(issues, list):
+            issues = []
+        n_high = 0
+        for issue in issues:
+            try:
+                if str((issue or {}).get("severity", "")).lower() == "high":
+                    n_high += 1
+            except Exception:
+                continue
+        try:
+            confidence = float(report.get("confidence_score") or 0.0)
+        except Exception:
+            confidence = 0.0
+        try:
+            retry = int(state.get("test_retry_count") or 0)
+        except Exception:
+            retry = 0
+        remediation = report.get("remediation")
+        if not isinstance(remediation, dict):
+            remediation = {}
+        fields = remediation.get("fields")
+        if not isinstance(fields, list):
+            fields = []
+        remap_denied = "false"
+        try:
+            if remediation.get("target") == "mapping":
+                from .route_after_testing import _remap_proven_dead
+
+                remap_denied = (
+                    "true" if _remap_proven_dead(state, fields) else "false"
+                )
+        except Exception:
+            remap_denied = "unknown"
+        return (
+            f"[EXECUTE-AFTER-FAIL] verdict={assessment} high={n_high} "
+            f"issues={len(issues)} confidence={confidence:.2f} "
+            f"retry={retry}/{MAX_TEST_RETRIES} "
+            f"remap_denied={remap_denied} fields={fields or []}"
+        )
+    except Exception as exc:
+        logger.warning(
+            "[EXECUTE-AFTER-FAIL] telemetry build failed (job %s): %s",
+            state.get("job_id") if isinstance(state, dict) else None,
+            exc,
+        )
+        return None
+
+
 def field_confirmation(state: ScrapeState) -> Command:
     slug = state["site_slug"]
     root = _get_project_root()
@@ -376,6 +450,23 @@ def field_confirmation(state: ScrapeState) -> Command:
     # execution. (Homepage jobs still pause here for review.)
     if state.get("skip_approvals", False):
         logger.info("field_confirmation: skip_approvals → auto-approve (job %s)", state.get("job_id"))
+        # [w6h W1] Telemetry-only: name the moment a known-failed draft is
+        # auto-executed (the 690 seam). No routing/state change — job 680
+        # PASSED through this same arm, so this row must never become a veto.
+        try:
+            _eaf_row = _execute_after_fail_row(state)
+            if _eaf_row and state.get("job_id"):
+                from ..graph import _log_event_row
+
+                _log_event_row(
+                    state.get("job_id"), "field_confirmation", _eaf_row
+                )
+        except Exception as exc:
+            logger.warning(
+                "execute-after-fail telemetry failed for job %s: %s",
+                state.get("job_id"),
+                exc,
+            )
         return Command(update=_pass_terminal_update(state), goto="run_execution")
 
     # (Wave 2 Cut 2) Fold the pre_execution_approval gate's item-count estimate
