@@ -375,6 +375,39 @@ def _is_litellm_model(model: str) -> bool:
     return model.startswith(_litellm_prefixes())
 
 
+def _endpoint_base_url(model: str) -> str:
+    """Registry override: base_url of the ACTIVE ModelEndpoint whose runtime
+    id matches ``model`` — "" → caller falls back to the global proxy URL.
+
+    Degrades to "" on ANY failure — the registry is a routing nicety and must
+    never take routing down. One indexed read per get_llm call (agent-build
+    cadence, same as resolve_agent_model)."""
+    try:
+        # function-level import (module must stay importable before the app
+        # registry is populated — same contract as resolve_agent_model).
+        from scraper.models import ModelEndpoint
+
+        for p in _litellm_prefixes():
+            if model.startswith(p):
+                row = (
+                    ModelEndpoint.objects.filter(
+                        is_active=True, model_name=model[len(p):]
+                    )
+                    .exclude(base_url="")
+                    .only("base_url")
+                    .first()
+                )
+                if row:
+                    return row.base_url.rstrip("/")
+                break
+    except Exception:
+        logger.warning(
+            "[MODEL-CONFIG] endpoint base_url lookup failed (%s); using the "
+            "global proxy URL", sys.exc_info()[0].__name__,
+        )
+    return ""
+
+
 def _provider_for(model: str) -> tuple[str, str, str]:
     """Resolve (base_url, api_key, model_name_to_send) for a model.
 
@@ -387,7 +420,10 @@ def _provider_for(model: str) -> tuple[str, str, str]:
         for p in _litellm_prefixes():
             if model.startswith(p):
                 return (
-                    getattr(settings, "LITELLM_BASE_URL", "https://llm.johnjf.xyz/v1"),
+                    # ModelEndpoint registry override wins; blank/missing →
+                    # the global proxy URL (today's behavior, unchanged).
+                    _endpoint_base_url(model)
+                    or getattr(settings, "LITELLM_BASE_URL", "https://llm.johnjf.xyz/v1"),
                     getattr(settings, "LITELLM_API_KEY", ""),
                     model[len(p):],
                 )

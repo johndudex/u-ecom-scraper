@@ -19,6 +19,7 @@ from .models import (  # noqa: E402
     ContentType,
     MaintenanceLock,
     MaintenanceLockEvent,
+    ModelEndpoint,
     ProbeCache,
     ScrapeJob,
     SessionLog,
@@ -26,6 +27,31 @@ from .models import (  # noqa: E402
     Step,
     ToolCallLog,
 )
+
+
+def fetch_model_catalog():
+    """GET {LITELLM_BASE_URL}/models once per call — the proxy's live
+    allowlist as a sorted id list. Failure returns [] and the datalist simply
+    stays empty — a dead proxy must not break editing model rows. (Shared by
+    both model admins; keys stay in env and are never echoed.)"""
+    base = str(getattr(settings, "LITELLM_BASE_URL", "") or "").rstrip("/")
+    key = str(getattr(settings, "LITELLM_API_KEY", "") or "")
+    if not base:
+        return []
+    try:
+        req = urllib.request.Request(
+            f"{base}/models", headers={"Authorization": f"Bearer {key}"}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        return sorted(
+            str(m.get("id"))
+            for m in payload.get("data", [])
+            if m.get("id")
+        )
+    except Exception as exc:  # noqa: BLE001 — catalog is best-effort
+        logger.warning("[MODEL-CONFIG] /models catalog fetch failed: %s", exc)
+        return []
 
 
 @admin.register(ContentType)
@@ -367,6 +393,131 @@ class MaintenanceLockAdmin(admin.ModelAdmin):
     inlines = [MaintenanceLockEventInline]
 
 
+@admin.register(ModelEndpoint)
+class ModelEndpointAdmin(admin.ModelAdmin):
+    """Registry page (admin UX wave): configure (base URL, model name) pairs
+    here, then point agents at them from the Agent Model Config page — no
+    more typing raw ``litellm/...`` strings. Verify-before-use catches the
+    allowlist-mismatch class (the 403 key_model_access_denied lesson)."""
+
+    list_display = (
+        "name", "runtime_preview", "base_url", "is_active",
+        "verify_badge", "verified_at",
+    )
+    list_editable = ("base_url", "is_active")
+    list_display_links = ("name",)
+    list_filter = ("is_active", "verify_ok")
+    search_fields = ("name", "model_name", "base_url")
+    readonly_fields = (
+        "verify_ok", "verified_at", "verify_detail", "created_at", "updated_at",
+    )
+    actions = ("verify_selected", "apply_to_all_agents")
+    fieldsets = (
+        (None, {
+            "fields": ("name", ("base_url", "model_name"), "is_active", "notes"),
+        }),
+        ("Verification", {
+            "fields": ("verify_ok", "verified_at", "verify_detail"),
+            "classes": ("collapse",),
+        }),
+    )
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        widgets = kwargs.setdefault("widgets", {})
+        widgets.setdefault(
+            "model_name", forms.TextInput(attrs={"list": "model_catalog"})
+        )
+        return super().get_form(request, obj, change, **kwargs)
+
+    def render_change_form(self, request, context, add=False, change=False,
+                           form_url="", obj=None):
+        context["model_catalog"] = fetch_model_catalog()
+        return super().render_change_form(
+            request, context, add, change, form_url, obj
+        )
+
+    def runtime_preview(self, obj):
+        return obj.runtime_model
+
+    runtime_preview.short_description = "runtime id"
+
+    def verify_badge(self, obj):
+        if obj.verify_ok is None:
+            return "—"
+        return "✓" if obj.verify_ok else "✗"
+
+    verify_badge.short_description = "verify"
+
+    def verify_selected(self, request, queryset):
+        """Check each model_name against the proxy's live /models allowlist.
+        verify_detail stores failure CLASSES only — never URLs, headers, or
+        key material."""
+        key = str(getattr(settings, "LITELLM_API_KEY", "") or "")
+        for ep in queryset[:10]:
+            base = (
+                ep.base_url
+                or str(getattr(settings, "LITELLM_BASE_URL", "") or "")
+            ).rstrip("/")
+            if not base:
+                ep.verify_ok, ep.verify_detail = False, "no base URL configured"
+            elif not key:
+                ep.verify_ok = False
+                ep.verify_detail = "LITELLM_API_KEY empty in this process"
+            else:
+                try:
+                    req = urllib.request.Request(
+                        f"{base}/models",
+                        headers={"Authorization": f"Bearer {key}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    ids = {
+                        str(m.get("id"))
+                        for m in payload.get("data", [])
+                        if m.get("id")
+                    }
+                    ep.verify_ok = ep.model_name in ids
+                    ep.verify_detail = (
+                        "in /models allowlist" if ep.verify_ok
+                        else f"NOT in allowlist ({len(ids)} ids visible)"
+                    )
+                except Exception as exc:  # noqa: BLE001 — class name only
+                    ep.verify_ok = False
+                    ep.verify_detail = f"fetch failed: {type(exc).__name__}"
+            ep.verified_at = timezone.now()
+            ep.save(update_fields=[
+                "verify_ok", "verified_at", "verify_detail", "updated_at",
+            ])
+            self.message_user(
+                request, f"{ep.name}: {ep.verify_detail}",
+                level=messages.SUCCESS if ep.verify_ok else messages.WARNING,
+            )
+
+    def apply_to_all_agents(self, request, queryset):
+        """One-click fleet flip — the ×10 admin-row rewrite, without shell.
+        Mirrors runtime_model into every agent row; enabled flags untouched
+        (arm/disarm stays an explicit per-agent decision)."""
+        if queryset.count() != 1:
+            self.message_user(
+                request,
+                "Select exactly ONE endpoint to apply.",
+                level=messages.ERROR,
+            )
+            return
+        ep = queryset.first()
+        rows = AgentModelConfig.objects.all()
+        for row in rows:
+            row.endpoint = ep
+            row.model = ep.runtime_model
+            row.save(update_fields=["endpoint", "model", "updated_at"])
+        self.message_user(
+            request,
+            f"{rows.count()} agent rows now use {ep.runtime_model} "
+            f"(enabled flags untouched).",
+            level=messages.SUCCESS,
+        )
+
+
 @admin.register(AgentModelConfig)
 class AgentModelConfigAdmin(admin.ModelAdmin):
     """[wave-68 D4] Per-agent model control surface.
@@ -377,8 +528,8 @@ class AgentModelConfigAdmin(admin.ModelAdmin):
     column shows the live resolution (env fallthrough visible = zero drift).
     """
 
-    list_display = ("agent", "model", "enabled", "effective_now", "updated_at")
-    list_editable = ("model", "enabled")
+    list_display = ("agent", "endpoint", "model", "enabled", "effective_now", "updated_at")
+    list_editable = ("endpoint", "model", "enabled")
     list_display_links = ("agent",)  # list_editable members must not be links
     ordering = ("agent",)
     search_fields = ("agent", "model")
@@ -390,7 +541,12 @@ class AgentModelConfigAdmin(admin.ModelAdmin):
         widgets.setdefault(
             "model", forms.TextInput(attrs={"list": "model_catalog"})
         )
-        return super().get_form(request, obj, change, **kwargs)
+        form = super().get_form(request, obj, change, **kwargs)
+        if "endpoint" in form.base_fields:
+            # "clear" reads as the deliberate manual-string path, not a wipe:
+            # SET_NULL leaves the last mirrored id in place.
+            form.base_fields["endpoint"].empty_label = "(manual model string)"
+        return form
 
     def render_change_form(self, request, context, add=False, change=False,
                            form_url="", obj=None):
@@ -400,29 +556,8 @@ class AgentModelConfigAdmin(admin.ModelAdmin):
         )
 
     def _model_catalog(self):
-        """GET {LITELLM_BASE_URL}/models once per change-form render.
-
-        Failure returns [] and the datalist simply stays empty — a dead
-        proxy must not break editing the model rows.
-        """
-        base = str(getattr(settings, "LITELLM_BASE_URL", "") or "").rstrip("/")
-        key = str(getattr(settings, "LITELLM_API_KEY", "") or "")
-        if not base:
-            return []
-        try:
-            req = urllib.request.Request(
-                f"{base}/models", headers={"Authorization": f"Bearer {key}"}
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            return sorted(
-                str(m.get("id"))
-                for m in payload.get("data", [])
-                if m.get("id")
-            )
-        except Exception as exc:  # noqa: BLE001 — catalog is best-effort
-            logger.warning("[MODEL-CONFIG] /models catalog fetch failed: %s", exc)
-            return []
+        """GET {LITELLM_BASE_URL}/models once per change-form render."""
+        return fetch_model_catalog()
 
     def effective_now(self, obj):
         # One indexed query per row; the table is bounded by

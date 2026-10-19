@@ -1018,6 +1018,91 @@ def agent_model_choices():
     return [(k, k) for k in sorted(AGENT_MODEL_REGISTRY)]
 
 
+class ModelEndpoint(models.Model):
+    """Registry of callable LLM endpoints (admin UX wave, 2026-10-20).
+
+    One row per (proxy URL, model id) pair. Agent rows select an endpoint
+    from a dropdown instead of typing raw ``litellm/...`` strings.
+    ``AgentModelConfig.model`` stays the single runtime string the pipeline
+    reads (``agents.llm.resolve_agent_model`` is untouched) — selecting an
+    endpoint mirrors ``runtime_model`` into the linked rows (denormalized on
+    purpose; ``ModelEndpoint.save`` refreshes them, and a deleted endpoint
+    leaves the last mirrored string behind as a manual fallback).
+
+    ``base_url`` blank → the global ``LITELLM_BASE_URL`` proxy. Non-blank
+    overrides routing for this model only (``agents.llm._provider_for``).
+    API keys are NEVER stored here — they come from env (LITELLM_API_KEY).
+    """
+
+    name = models.CharField(max_length=100, unique=True)
+    base_url = models.CharField(
+        max_length=300, blank=True, default="",
+        help_text="Leave blank to use the global LITELLM_BASE_URL proxy.",
+    )
+    model_name = models.CharField(
+        max_length=200,
+        help_text="Proxy-side model id WITHOUT the routing prefix, e.g. "
+        "deepseek/deepseek-v4.1-flash-1017",
+    )
+    is_active = models.BooleanField(default=True)
+    notes = models.TextField(blank=True, default="")
+    verify_ok = models.BooleanField(
+        null=True, default=None, help_text="None = never verified"
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verify_detail = models.CharField(max_length=300, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "scraper"
+        ordering = ["name"]
+        verbose_name = "Model Endpoint"
+
+    def __str__(self):
+        return f"{self.name} → {self.runtime_model}"
+
+    @property
+    def _routing_prefix(self) -> str:
+        raw = getattr(settings, "LITELLM_MODEL_PREFIXES", "litellm/")
+        if isinstance(raw, str):
+            raw = raw.split(",")
+        prefixes = [p.strip() for p in raw if p.strip()]
+        return prefixes[0] if prefixes else "litellm/"
+
+    @property
+    def runtime_model(self) -> str:
+        """The exact string handed to get_llm (first prefix + model_name)."""
+        return f"{self._routing_prefix}{self.model_name}"
+
+    def clean(self):
+        if self.base_url:
+            self.base_url = self.base_url.rstrip("/")
+            if self.base_url.split() != [self.base_url]:
+                raise ValidationError(
+                    {"base_url": "Base URL must not contain whitespace."}
+                )
+        if not self.model_name or self.model_name.split() != [self.model_name]:
+            raise ValidationError(
+                {"model_name": "Model name must not contain whitespace."}
+            )
+        if self.model_name.startswith(self._routing_prefix):
+            raise ValidationError(
+                {"model_name": "Store the proxy-side id WITHOUT the routing "
+                 "prefix (e.g. 'deepseek/deepseek-v4.1-flash-1017')."}
+            )
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        # Refresh the denormalized mirror on linked agent rows so the string
+        # the pipeline reads always matches this endpoint's runtime id.
+        mirrored = self.runtime_model
+        for row in self.agent_configs.all():
+            if row.model != mirrored:
+                row.model = mirrored
+                row.save(update_fields=["model", "updated_at"])
+
+
 class AgentModelConfig(models.Model):
     """Per-agent LLM model override, editable in Django admin, no restart.
 
@@ -1034,7 +1119,16 @@ class AgentModelConfig(models.Model):
     agent = models.CharField(max_length=64, unique=True, choices=agent_model_choices)
     # The exact string handed to get_llm: plain ("glm-5-turbo") or
     # LiteLLM-prefixed ("litellm/openrouter/deepseek/deepseek-v4.1-flash").
+    # Auto-mirrored from ``endpoint`` when one is selected — callers using
+    # save(update_fields=[...]) must include "model" for the mirror to land.
     model = models.CharField(max_length=200, blank=True, default="")
+    # Registry link (admin UX wave): pick from ModelEndpoint instead of
+    # typing raw strings. SET_NULL leaves the last mirrored string behind as
+    # a manual fallback.
+    endpoint = models.ForeignKey(
+        "ModelEndpoint", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="agent_configs",
+    )
     enabled = models.BooleanField(default=False)
     notes = models.TextField(blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
@@ -1060,3 +1154,8 @@ class AgentModelConfig(models.Model):
             raise ValidationError(
                 {"model": "Model id must not contain whitespace."}
             )
+
+    def save(self, *args, **kwargs):
+        if self.endpoint_id:
+            self.model = self.endpoint.runtime_model
+        super().save(*args, **kwargs)
