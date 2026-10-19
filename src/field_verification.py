@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,27 @@ logger = logging.getLogger(__name__)
 _RENDERABLE_METHODS = {"structured_data", "css", "resolver", "jsonld"}
 
 _VALUE_SAMPLE_CAP = 200
+
+# [wave-68 690 RCA] The analyzer writes PROSE selectors when it describes a
+# source in words instead of a machine-executable one ("script#product__json
+# (type=application/json) → variants[] entry whose id == URL ?variant= param
+# → .price (INTEGER CENTS, divide by 100)"). Prose is UNVERIFIABLE — reporting
+# it "empty" (source ran, produced nothing) reads as a mapping bug and armed
+# 690's proven-dead denial on mappings that were live-verified minutes
+# earlier. High-precision detection: a real JSON-LD dotted path is only path
+# characters; real CSS never contains arrow/prose markers.
+_JSONLD_PATH_RE = re.compile(r"[A-Za-z0-9_.@\[\]-]+")
+_PROSE_SELECTOR_RE = re.compile(r"→|->|\(type=|\bwhose\b|\bdivide\b|\bentry\b", re.IGNORECASE)
+
+
+def _executable_jsonld_path(path: str) -> bool:
+    """True when the stripped path is a machine-walkable dotted path."""
+    return bool(path) and _JSONLD_PATH_RE.fullmatch(path) is not None
+
+
+def _selector_is_prose(selector: str) -> bool:
+    """True when the selector is analyzer prose, not a CSS selector."""
+    return bool(_PROSE_SELECTOR_RE.search(selector or ""))
 
 
 def verify_enabled() -> bool:
@@ -158,6 +180,15 @@ def _resolve_via_render(
     elif method == "css":
         value = _css_value(html, selector)
     if value in (None, "", {}, []):
+        # [wave-68 690 RCA] Nothing resolved — but WHY: dead source, or a
+        # selector this module can never execute? Only a dead EXECUTABLE
+        # source is a mapping bug ("empty"); prose is unverifiable.
+        if method == "css" and _selector_is_prose(selector):
+            return "skipped", ""
+        if method in ("structured_data", "jsonld", "resolver") and not _executable_jsonld_path(
+            _strip_jsonld_selector(selector)
+        ):
+            return "skipped", ""
         return "empty", ""
     return "verified", str(value)[:_VALUE_SAMPLE_CAP]
 

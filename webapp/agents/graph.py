@@ -1925,6 +1925,45 @@ def _archive_failure_evidence(slug: str, job_id: int, execution_status: str) -> 
         logger.warning("_archive_failure_evidence: failed: %s", exc)
 
 
+def _promotion_item_count(output_file: str | None, raw_count) -> int | None:
+    """The count the promotion decision should see: substantive, fallback raw.
+
+    [wave-68 690 RCA] The job-77 zero-yield promotion guard keyed on the RAW
+    execution count — 690's "SUCCESS" carried 30 title-only rows (every row
+    bookkeeping-only, exactly what finalize recorded as pc=0), sailed past
+    the guard, and the known-broken draft CLOBBERED the site's good
+    production scraper. Promotion now reads the same ground truth finalize
+    does (``scraper.tasks._override_count_items`` → ``has_substantive_field``,
+    wave-49 F1, written-fetch-failure invariant included): raw 30 /
+    substantive 0 must read as ZERO so the guard holds the good scraper.
+
+    Any surprise (missing file, unparsable JSON, no rows list, import
+    failure) → the legacy raw count.
+    """
+    if not output_file or not os.path.isfile(output_file):
+        return raw_count
+    try:
+        import json as _json
+
+        from scraper.tasks import _override_count_items
+
+        with open(output_file, encoding="utf-8") as fh:
+            data = _json.load(fh)
+        rows = None
+        for key in (
+            "products", "jobs", "articles", "results", "items", "threads", "pages",
+        ):
+            val = data.get(key) if isinstance(data, dict) else None
+            if isinstance(val, list):
+                rows = val
+                break
+        if rows is None:
+            return raw_count
+        return _override_count_items(rows)
+    except Exception:
+        return raw_count
+
+
 def _promote_scraper(
     slug: str, job_id: int, execution_status: str, archive_key: str | None,
     product_count: int | None = None,
@@ -8748,6 +8787,41 @@ def _run_writer_progress_escalation(
         return None
 
 
+def _writer_window_ended_without_final_answer(messages) -> bool:
+    """True when the writer window ended with no closing assistant message.
+
+    [wave-68 690 RCA] 690's window ended after 17 LLM calls with a tool
+    result as the LAST transcript entry — the final LLM turn spent its whole
+    output budget on reasoning and returned an empty message, and langgraph's
+    react loop reads "no tool calls" as done. The invocation returns healthy
+    (ok=1, no ``_error``, breakers correctly silent at 24 calls) and the
+    half-edited draft went to the tester with nothing naming the shape.
+    Healthy windows end with an assistant message (a text answer, or tool
+    calls that still resolve).
+    """
+    if not isinstance(messages, list) or not messages:
+        return False
+    last = messages[-1]
+    if type(last).__name__ == "ToolMessage" or (
+        isinstance(last, dict) and last.get("role") == "tool"
+    ):
+        return True  # the model never spoke after the last tool result
+    tool_calls = getattr(last, "tool_calls", None)
+    if tool_calls is None and isinstance(last, dict):
+        tool_calls = last.get("tool_calls")
+    if tool_calls:
+        return False
+    content = getattr(last, "content", None)
+    if content is None and isinstance(last, dict):
+        content = last.get("content")
+    if isinstance(content, list):
+        content = "".join(
+            (part.get("text") or "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    return not str(content or "").strip()
+
+
 def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str, Any]:
     job_id = state.get("job_id", 0)
     _notify_phase(job_id, "code_writer", "running")
@@ -9704,6 +9778,23 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                             )
 
         if not _cw_dead:
+            # [wave-68 690 RCA] ok=1 does not prove the window FINISHED: when
+            # the loop ends without a closing assistant message (last entry a
+            # tool result, or an empty final answer), the window ended
+            # mid-plan and the draft may be half-edited — 690's shape, which
+            # was invisible because every signal said healthy.
+            if _writer_window_ended_without_final_answer(_cw_result.get("messages")):
+                _log_event_row(
+                    job_id, "code_writer",
+                    "[WINDOW-END] invocation returned WITHOUT a closing "
+                    "assistant message — window ended mid-plan (690 shape); "
+                    f"draft={'present' if _draft_ok else 'absent'}; ok=1 here "
+                    "means unfinished, not healthy",
+                )
+                logger.warning(
+                    "_invoke_code_writer: no closing assistant message — "
+                    "window ended mid-plan (job %s)", job_id,
+                )
             # Healthy run — reset the consecutive-death counter. [wave-58
             # guardian change 2] BOTH ledgers: the strike total is summed, so
             # resetting only the wall ledger would let a stale recursion
@@ -12345,9 +12436,16 @@ def _invoke_cleanup(state: ScrapeState, config: RunnableConfig) -> dict[str, Any
 
         # Deterministic, failure-safe scraper promotion (the agent no longer cp's
         # scraper.py — see build_cleanup_message). Per-job copy + success gate.
+        # [wave-68 690 RCA] Judge the run by its SUBSTANTIVE yield (finalize's
+        # ground truth), not the raw row count — 690 promoted a title-only junk
+        # draft (30 raw / 0 substantive) over a good production scraper because
+        # the raw count passed the job-77 guard.
+        _promote_count = _promotion_item_count(
+            state.get("output_file"), state.get("product_count")
+        )
         scraper_path = _promote_scraper(
             slug, job_id, state.get("execution_status", ""), archive_path,
-            product_count=state.get("product_count"),
+            product_count=_promote_count,
         )
         # Keep the failed cycle's evidence (pillowtalk gap): the workspace is
         # wiped by the next job; a FAILED job must leave its test report.
