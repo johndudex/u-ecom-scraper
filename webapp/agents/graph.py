@@ -116,6 +116,7 @@ from .tools.context import (
     set_tool_context,
     set_tool_deadline,
 )
+from .tools.filesystem_tools import WRITER_LOOP_BREAKER_CLASSES
 from .tools.probe_tools import fingerprint_profile as _fingerprint_profile
 
 logger = logging.getLogger(__name__)
@@ -1692,6 +1693,25 @@ def _log_event_row(job_id: int, agent: str, content: str) -> None:
             )
     except Exception:
         pass
+
+
+def _loop_breaker_row(breaker_class: str, breaker_err: str) -> str:
+    """[w6h W3] Payload of the ``[LOOP-BREAKER]`` SessionLog row (the
+    ``"[LOOP-BREAKER] "`` prefix is part of the emission site, not this
+    builder, so the grep-anchor lives where the row is emitted).
+
+    A breaker-killed writer window must be VISIBLE by class: 695's five
+    dead windows surfaced only as bare ``[MODEL] ok=0`` rows (the breaker
+    classes deliberately unmatched by _writer_window_death — non-strikes),
+    so the RCA needed md5 archaeology over [TOOL] rows to even name what
+    killed W1. This row names the class and the salvage contract (telemetry
+    only — routing is owned by the existing draft-exists arm, which already
+    hands breaker deaths to the tester).
+    """
+    return (
+        f"{breaker_class} terminated the writer window "
+        f"({str(breaker_err)[:160]}) — draft-protection proceeds to test"
+    )
 
 
 def _log_writer_embed_row(agent: object, job_id: Any) -> None:
@@ -9297,6 +9317,16 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         _cw_err = str(_cw_result.get("_error") or "")
         _cw_class = str(_cw_result.get("_error_class") or "")
         _cw_dead = bool(_cw_err) or not _cw_result.get("messages")
+        # [w6h W3] a breaker-killed window is a NAMED class, not a bare
+        # ok=0: the [MODEL] row now carries err=<class> and this row names
+        # the breaker + the salvage contract. Telemetry only — the existing
+        # draft-exists arm below already routes breaker deaths to the tester
+        # (the classes are deliberately NOT window-death strikes).
+        if _cw_class in WRITER_LOOP_BREAKER_CLASSES:
+            _log_event_row(
+                job_id, "code_writer",
+                "[LOOP-BREAKER] " + _loop_breaker_row(_cw_class, _cw_err),
+            )
         _draft_path = os.path.join(_get_project_root(), "workspace", slug, "scraper_draft.py")
         # [jobs 83/88 RCA] A killed invocation that ALREADY wrote its draft used
         # to sail through this detector — including a HALF-WRITTEN draft that
@@ -13023,12 +13053,17 @@ def _persist_agent_logs(
                     (_u.get("output_token_details") or {}).get("reasoning") or 0
                 )
             _dead = bool(_err or str(result.get("_error_class") or ""))
+            # [w6h W3] the CLASS on dead rows (na on ok rows) — 695's W1
+            # showed only a bare ok=0 with no class, forcing SessionLog
+            # archaeology to even name the failure. Additive token: the
+            # telemetry parser checks specific keys only.
+            _err_class_tok = str(result.get("_error_class") or "na")
             _content = (
                 "[MODEL] requested={requested} source={source} "
                 "effective={effective} ok={ok} swapped={swapped} "
                 "agent={agent} ladder={ladder} llm_calls={llm_calls} "
                 "tokens_in={tokens_in} tokens_out={tokens_out} "
-                "tokens_reasoning={tokens_reasoning}"
+                "tokens_reasoning={tokens_reasoning} err={err}"
             ).format(
                 requested=_ident.get("requested", "unknown"),
                 source=_ident.get("source", "unknown"),
@@ -13046,6 +13081,7 @@ def _persist_agent_logs(
                 tokens_in=_tok_in if not _dead else "na",
                 tokens_out=_tok_out if not _dead else "na",
                 tokens_reasoning=_tok_reason if not _dead else "na",
+                err=_err_class_tok,
             )
             from scraper.models import SessionLog as _SL
 

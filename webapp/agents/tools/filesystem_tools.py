@@ -10,6 +10,7 @@ schemas for the LLM.
 
 import fnmatch
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -160,6 +161,15 @@ _WRITER_LOOP_BREAKERS = {
     "no_progress_calls": 0,  # read/search calls since the last successful write
     "has_written": False,   # no-progress counting arms on the FIRST write
     "nudged": False,        # the one-time progress note already appended
+    # [w6h W3 Fix A] byte-identical REJECTED edit_file calls (695 W1: 159x
+    # md5-identical "old_string not found" at 2.5s/call → step budget).
+    "rejected_edit_streak": 0,
+    "last_rejected_edit_hash": "",
+    # [w6h W3 Fix B] successful read/search calls BEFORE the first write
+    # (695 W4/W5: 160 + 146 read-only calls, zero writes, 2x 2700s — the
+    # arming gate above never armed because the whole window was pre-write).
+    "pre_write_calls": 0,
+    "pre_write_nudged": False,
 }
 
 
@@ -169,6 +179,29 @@ class WriterMarkerTrap(RuntimeError):
 
 class WriterNoProgress(RuntimeError):
     """Read-only churn with zero writes exhausted the post-write breaker."""
+
+
+class WriterEditFixation(RuntimeError):
+    """[w6h W3 Fix A] Byte-identical REJECTED edit_file calls exhausted the
+    breaker (695 W1: the old_string could never match — an earlier edit had
+    already rewritten that region — so the retry carried zero information)."""
+
+
+class WriterPreWriteChurn(RuntimeError):
+    """[w6h W3 Fix B] A whole window of read/search churn with zero writes
+    exhausted the pre-write breaker (695 W4/W5: hunting machinery the
+    strategy-swapped scaffold did not carry, authoring nothing)."""
+
+
+# [w6h W3] Single source of truth for the breaker family — the [LOOP-BREAKER]
+# SessionLog emitter in graph._invoke_code_writer keys on this (telemetry
+# only; routing is owned by the existing draft-exists arm).
+WRITER_LOOP_BREAKER_CLASSES = (
+    "WriterMarkerTrap",
+    "WriterNoProgress",
+    "WriterEditFixation",
+    "WriterPreWriteChurn",
+)
 
 
 def _breaker_env_int(name: str, default: int) -> int:
@@ -191,11 +224,38 @@ def _no_progress_max() -> int:
     return _breaker_env_int("WRITER_NO_PROGRESS_MAX", 80)
 
 
+def _edit_fixation_max() -> int:
+    # [w6h W3 Fix A] 695 W1's loop ran 159x at 2.5s/call — trip at 10 ends it
+    # ~25s in. A model that re-reads and rebuilds produces a DIFFERENT
+    # old_string (streak restarts); no healthy shape retries a byte-identical
+    # rejected edit 10 times (681: 56 distinct edits, 692: writes throughout).
+    return _breaker_env_int("WRITER_EDIT_FIXATION_MAX", 10)
+
+
+def _pre_write_nudge() -> int:
+    # [w6h W3 Fix B] Separate envs so ops can tune the pre-write allowance
+    # without touching the post-write contract; unset env = today's numbers.
+    return _breaker_env_int("WRITER_PREWRITE_NUDGE", _no_progress_nudge())
+
+
+def _pre_write_max() -> int:
+    # 695 W4=160 / W5=146 both trip with >=2x margin; worst observed LEGIT
+    # pre-write phase (695 W1 before its first write) was ~20 calls total.
+    return _breaker_env_int("WRITER_PREWRITE_MAX", _no_progress_max())
+
+
 def reset_writer_loop_breakers() -> None:
     """Writer-window start hygiene (``create_code_writer``, beside the
     gate-0 streak reset) — one seam covers all three invocation seams."""
     _WRITER_LOOP_BREAKERS.update(
-        marker_streak=0, no_progress_calls=0, has_written=False, nudged=False
+        marker_streak=0,
+        no_progress_calls=0,
+        has_written=False,
+        nudged=False,
+        rejected_edit_streak=0,
+        last_rejected_edit_hash="",
+        pre_write_calls=0,
+        pre_write_nudged=False,
     )
 
 
@@ -219,11 +279,27 @@ def check_writer_loop_breakers() -> None:
             "the window; draft-protection hands any on-disk draft to the "
             "tester"
         )
+    if b["rejected_edit_streak"] >= _edit_fixation_max():
+        raise WriterEditFixation(
+            f"writer re-issued the identical rejected edit_file call "
+            f"{b['rejected_edit_streak']} times — the old_string can never "
+            "match (an earlier edit already rewrote that region). Re-read "
+            "the region (search_content, read_file(path, line=N)) and "
+            "rebuild the call from real bytes, or move on — loop-breaker "
+            "terminated the window; draft-protection hands any on-disk "
+            "draft to the tester"
+        )
     if b["no_progress_calls"] >= _no_progress_max():
         raise WriterNoProgress(
             f"{b['no_progress_calls']} consecutive read/search calls with no "
             "file write since the last write — loop-breaker terminated the "
             "window; draft-protection hands any on-disk draft to the tester"
+        )
+    if b["pre_write_calls"] >= _pre_write_max():
+        raise WriterPreWriteChurn(
+            f"{b['pre_write_calls']} successful read/search calls with zero "
+            "writes this window — loop-breaker terminated the window; "
+            "draft-protection hands any on-disk draft to the tester"
         )
 
 
@@ -259,12 +335,63 @@ def _marker_rejection(n: int) -> str:
     )
 
 
+def _note_rejected_edit(safe_path: str, old_string: str, new_string: str) -> None:
+    """[w6h W3 Fix A] Count a match-failure-rejected edit_file call.
+
+    695 W1: 159 BYTE-IDENTICAL rejected edits (md5 x159) whose old_string
+    targeted a region the model's own earlier successful edits had already
+    rewritten — deterministic rejection text, nothing learned, 2.5s/call to
+    the step budget. The hash covers (path, old_string, new_string), NOT
+    old_string alone: a model that varies ``new_string`` between tries does
+    not trip (681-style conservatism); a rebuild from re-read bytes produces
+    a different hash (streak restarts); a file change that makes the call
+    matchable makes call N+1 SUCCEED (success resets).
+
+    Called from edit_file's THREE deterministic match-failure returns only.
+    Deliberately NOT counted: scope ValueErrors (policy rejections), the
+    marker rejection (its own streak owns it), F821 rejections (wave-22's
+    reset_syntax_reject_streak owns that loop), write-phase OS errors.
+    """
+    h = hashlib.md5(
+        "\x00".join([safe_path, old_string, new_string]).encode("utf-8", "replace")
+    ).hexdigest()
+    b = _WRITER_LOOP_BREAKERS
+    if b["last_rejected_edit_hash"] == h:
+        b["rejected_edit_streak"] += 1
+    else:
+        b["rejected_edit_streak"] = 1
+        b["last_rejected_edit_hash"] = h
+
+
+def _reset_progress_streaks() -> None:
+    """[w6h W3] A landed write/edit proves the model CAN act: every churn
+    counter and nudge latch resets (a fresh churn earns a fresh nudge)."""
+    _WRITER_LOOP_BREAKERS.update(
+        marker_streak=0,
+        has_written=True,
+        no_progress_calls=0,
+        nudged=False,
+        rejected_edit_streak=0,
+        last_rejected_edit_hash="",
+        pre_write_calls=0,
+        pre_write_nudged=False,
+    )
+
+
 def _note_readonly_progress(result: str) -> str:
-    """Post-write read-only churn counter + the one-time nudge (687 class).
+    """Read-only churn counter + the one-time nudge (687 / 695 W4-W5 class).
 
     Only SUCCESSFUL reads/searches count (a failed call learned nothing
     about the code); any successful write/edit resets both the counter and
     the nudge — a model that proves it can act earns a fresh allowance.
+
+    [w6h W3 Fix B] TWO counting regimes share this seam. POST-write (the
+    687 class, byte-identical contract): read/search calls since the last
+    successful write. PRE-write (the 695 W4/W5 class, NEW): the whole-window
+    case — 160 + 146 successful read/search calls with ZERO writes burned to
+    the 2700s wall because the old arming gate never armed. The pre-write
+    nudge tells the model to write or repair NOW; the cap raises the named
+    class in check_writer_loop_breakers.
     """
     b = _WRITER_LOOP_BREAKERS
     if b["has_written"]:
@@ -277,6 +404,21 @@ def _note_readonly_progress(result: str) -> str:
                 "are assembling the draft, write it now (write_file); if "
                 "repairing, apply the edit. Continued read-only churn will "
                 "terminate this window (WriterNoProgress)."
+            )
+    else:
+        b["pre_write_calls"] += 1
+        if (
+            not b["pre_write_nudged"]
+            and b["pre_write_calls"] >= _pre_write_nudge()
+        ):
+            b["pre_write_nudged"] = True
+            return result + (
+                f"\n\n[SYSTEM] Progress note: {b['pre_write_calls']} "
+                "read/search calls with no file write yet this window. If "
+                "you are assembling the draft, write it now (write_file); "
+                "if the draft already exists, repair it (edit_file). "
+                "Continued read-only churn will terminate this window "
+                "(WriterPreWriteChurn)."
             )
     return result
 
@@ -837,10 +979,9 @@ def get_filesystem_tools(
                 f.write(content)
             # [wave-68 loop breakers] a landed write is progress: it arms
             # the no-post-write-churn counter and clears both streaks.
-            _WRITER_LOOP_BREAKERS["marker_streak"] = 0
-            _WRITER_LOOP_BREAKERS["has_written"] = True
-            _WRITER_LOOP_BREAKERS["no_progress_calls"] = 0
-            _WRITER_LOOP_BREAKERS["nudged"] = False
+            # [w6h W3] _reset_progress_streaks also clears the fixation and
+            # pre-write counters (a landed write earns a fresh allowance).
+            _reset_progress_streaks()
             return f"Successfully wrote {len(content)} characters to {safe}{note}"
         except Exception as e:
             return f"Error writing '{path}': {e}"
@@ -881,12 +1022,20 @@ def get_filesystem_tools(
             with open(safe, encoding="utf-8") as f:
                 original = f.read()
         except FileNotFoundError:
+            # [w6h W3 Fix A] deterministic match-failure seam #1 — a byte-
+            # identical retry of this call is fixation (the file is gone;
+            # the retry can never succeed).
+            _note_rejected_edit(safe, old_string, new_string)
             return f"File not found: {path}"
         except Exception as e:
             return f"Error reading '{path}' for editing: {e}"
 
         count = original.count(old_string)
         if count == 0:
+            # [w6h W3 Fix A] deterministic match-failure seam #2 — the 695 W1
+            # fuel: an identical retry can never match, so the fixation
+            # breaker counts it instead of letting the loop burn the budget.
+            _note_rejected_edit(safe, old_string, new_string)
             # [wave-25e E6a] stale-copy honesty: a bounded prompt embed only
             # carries head+tail of large files — the same vocabulary as the
             # embed's staleness contract (draft_context._STALENESS_NOTE).
@@ -899,6 +1048,9 @@ def get_filesystem_tools(
                 "(do NOT rewrite the file)."
             )
         if count > 1:
+            # [w6h W3 Fix A] deterministic match-failure seam #3 — same
+            # never-succeeds-as-issued class as count==0.
+            _note_rejected_edit(safe, old_string, new_string)
             return (
                 f"old_string found {count} times in '{path}'. "
                 "Provide more surrounding context to make the match unique."
@@ -942,11 +1094,8 @@ def get_filesystem_tools(
             with open(safe, "w", encoding="utf-8") as f:
                 f.write(updated)
             # [wave-68 loop breakers] a landed edit is progress — same resets
-            # as write_file's success path.
-            _WRITER_LOOP_BREAKERS["marker_streak"] = 0
-            _WRITER_LOOP_BREAKERS["has_written"] = True
-            _WRITER_LOOP_BREAKERS["no_progress_calls"] = 0
-            _WRITER_LOOP_BREAKERS["nudged"] = False
+            # as write_file's success path ([w6h W3] via the shared helper).
+            _reset_progress_streaks()
             return (
                 f"Successfully replaced 1 occurrence in {safe} "
                 f"({len(original)} → {len(updated)} chars){note}"

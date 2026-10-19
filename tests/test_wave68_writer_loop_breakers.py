@@ -141,7 +141,9 @@ class TestNoProgressBreaker:
     def test_reads_before_first_write_do_not_arm(self, tmp_path):
         """A cold-start writer legitimately reads a lot before its first
         write — the 687 class is POST-write churn. Pre-write reads count
-        nothing."""
+        nothing on the POST-write counter; [w6h W3 Fix B] they populate the
+        separate pre-write counter instead (its own nudge/cap owns the
+        whole-window churn case, 695 W4/W5)."""
         read = _tools(tmp_path)["read_file"]
         path = _seed_file(tmp_path)
         for _ in range(60):
@@ -149,6 +151,7 @@ class TestNoProgressBreaker:
         st = fs.writer_loop_breaker_state()
         assert st["no_progress_calls"] == 0
         assert st["has_written"] is False
+        assert st["pre_write_calls"] == 60
 
     def test_write_arms_and_reads_count(self, tmp_path):
         write = _tools(tmp_path)["write_file"]
@@ -246,6 +249,8 @@ class TestWriterHookWiring:
         fs._WRITER_LOOP_BREAKERS["marker_streak"] = 99
         fs._WRITER_LOOP_BREAKERS["no_progress_calls"] = 99
         fs._WRITER_LOOP_BREAKERS["has_written"] = True
+        fs._WRITER_LOOP_BREAKERS["rejected_edit_streak"] = 99
+        fs._WRITER_LOOP_BREAKERS["pre_write_calls"] = 99
         monkeypatch.setattr(subagents, "_build_agent", lambda *a, **k: object())
         subagents.create_code_writer(site_slug="w68")
         assert fs.writer_loop_breaker_state() == {
@@ -253,6 +258,10 @@ class TestWriterHookWiring:
             "no_progress_calls": 0,
             "has_written": False,
             "nudged": False,
+            "rejected_edit_streak": 0,
+            "last_rejected_edit_hash": "",
+            "pre_write_calls": 0,
+            "pre_write_nudged": False,
         }
 
     def test_guarded_hook_raises_breaker_class(self):
