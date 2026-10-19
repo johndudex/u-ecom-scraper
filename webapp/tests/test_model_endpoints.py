@@ -300,3 +300,25 @@ class TestAgentModelConfigAdminForm(TestCase):
         # view (renders a <select> per row), not by typing raw ids.
         self.assertIn("endpoint", AgentModelConfigAdmin.list_display)
         self.assertIn("endpoint", AgentModelConfigAdmin.list_editable)
+
+    def test_model_field_stays_display_only_on_changelist(self):
+        # The model string is a mirror of endpoint.runtime_model when an
+        # endpoint is linked — editing it inline puts a second wide widget
+        # in the row, overlapping the endpoint select (user-reported).
+        self.assertNotIn("model", AgentModelConfigAdmin.list_editable)
+
+    def test_changelist_endpoint_labels_use_endpoint_name(self):
+        # Select options must show the short endpoint name, not __str__
+        # ("name → runtime_model"), which overflows the 220px cell. The
+        # changelist formset builds fields via formfield_callback, so the
+        # real seam is formfield_for_foreignkey — assert through
+        # get_changelist_formset, not get_changelist_form.
+        ep = _make_endpoint(name="deepseek snapshot", model_name="prov/m")
+        admin = AgentModelConfigAdmin(AgentModelConfig, django_admin.site)
+        request = RequestFactory().post("/admin/")
+        request.user = get_user_model().objects.create_superuser(
+            "clformtest", "clformtest@example.com", "pw"
+        )
+        formset_cls = admin.get_changelist_formset(request)
+        field = formset_cls.form.base_fields["endpoint"]
+        self.assertEqual(field.label_from_instance(ep), "deepseek snapshot")

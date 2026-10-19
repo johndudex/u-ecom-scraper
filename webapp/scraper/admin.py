@@ -529,7 +529,10 @@ class AgentModelConfigAdmin(admin.ModelAdmin):
     """
 
     list_display = ("agent", "endpoint", "model", "enabled", "effective_now", "updated_at")
-    list_editable = ("endpoint", "model", "enabled")
+    # "model" stays display-only: it mirrors endpoint.runtime_model when an
+    # endpoint is linked, and a second wide widget per row overlaps the
+    # endpoint select inside the theme's 220px cells (user-reported).
+    list_editable = ("endpoint", "enabled")
     list_display_links = ("agent",)  # list_editable members must not be links
     ordering = ("agent",)
     search_fields = ("agent", "model")
@@ -547,6 +550,25 @@ class AgentModelConfigAdmin(admin.ModelAdmin):
             # SET_NULL leaves the last mirrored id in place.
             form.base_fields["endpoint"].empty_label = "(manual model string)"
         return form
+
+    def get_changelist_form(self, request, **kwargs):
+        form = super().get_changelist_form(request, **kwargs)
+        field = form.base_fields.get("endpoint")
+        if field is not None:
+            # Short option labels: __str__ ("name → runtime_model") overflows
+            # the list cell; the runtime id is visible in the model column.
+            field.label_from_instance = lambda ep: ep.name
+        return form
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        # The changelist formset builds its fields via formfield_callback
+        # (formfield_for_dbfield), NOT from get_changelist_form's
+        # base_fields — this is the seam that actually re-labels the
+        # per-row <select> options.
+        field = super().formfield_for_foreignkey(db_field, request, **kwargs)
+        if getattr(db_field, "name", None) == "endpoint" and field is not None:
+            field.label_from_instance = lambda ep: ep.name
+        return field
 
     def render_change_form(self, request, context, add=False, change=False,
                            form_url="", obj=None):

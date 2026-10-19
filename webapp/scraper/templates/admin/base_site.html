@@ -1861,6 +1861,13 @@ fieldset.module fieldset h2,
 /* Table cell width & wrapping */
 #result_list { table-layout: auto !important; width: 100% !important; }
 #result_list td { max-width: 220px; word-wrap: break-word; }
+/* Inline-edit widgets must shrink to their cell, never spill into the
+   neighbouring column (overlap seen on Agent Model Configs). */
+#result_list td select,
+#result_list td input[type="text"] {
+    max-width: 100% !important;
+    width: auto !important;
+}
 #result_list td.field-name, #result_list td.field-site_name {
     font-weight: 600 !important;
     color: var(--ink) !important;
@@ -2330,6 +2337,13 @@ body.login #container { width: 100% !important; max-width: 380px !important; }
             container.insertBefore(row, container.firstChild);
             // Remove original object-tools completely to avoid empty space
             objTools.remove();
+            // The search form lived inside #toolbar; once it moves into the
+            // search row an empty #toolbar renders as two stray hairline
+            // bars (its top/bottom borders). Drop it.
+            var orphanToolbar = document.getElementById('toolbar');
+            if (orphanToolbar && !orphanToolbar.children.length) {
+                orphanToolbar.remove();
+            }
         }
 
         // Add placeholder to search input
