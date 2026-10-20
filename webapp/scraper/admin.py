@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import time
 import urllib.request
 from datetime import timedelta
@@ -7,6 +8,7 @@ from datetime import timedelta
 from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
+from django.db import models
 from django.shortcuts import render
 from django.utils import timezone
 
@@ -17,9 +19,10 @@ from .models import (  # noqa: E402
     AgentPlayground,
     Approval,
     ContentType,
+    Endpoint,
+    EndpointModel,
     MaintenanceLock,
     MaintenanceLockEvent,
-    ModelEndpoint,
     ProbeCache,
     ScrapeJob,
     SessionLog,
@@ -393,34 +396,152 @@ class MaintenanceLockAdmin(admin.ModelAdmin):
     inlines = [MaintenanceLockEventInline]
 
 
-@admin.register(ModelEndpoint)
-class ModelEndpointAdmin(admin.ModelAdmin):
-    """Registry page (admin UX wave): configure (base URL, model name) pairs
-    here, then point agents at them from the Agent Model Config page — no
-    more typing raw ``litellm/...`` strings. Verify-before-use catches the
-    allowlist-mismatch class (the 403 key_model_access_denied lesson)."""
+class EndpointModelInline(admin.TabularInline):
+    """Models registered under an endpoint — the litellm add-model shape."""
+    model = EndpointModel
+    fields = ("model_name", "display_name", "is_active")
+    extra = 1
+
+
+def resolve_endpoint_key(ep) -> tuple[str, str]:
+    """(key, key_source_label) for an endpoint: env var named by api_key_env,
+    falling back to the global LITELLM_API_KEY. The LABEL (a var name) is
+    safe for display; the VALUE must never be echoed."""
+    env_name = (ep.api_key_env or "").strip()
+    if env_name:
+        value = os.environ.get(env_name, "")
+        if value:
+            return value, env_name
+        return str(getattr(settings, "LITELLM_API_KEY", "") or ""), (
+            f"{env_name} not set — global LITELLM_API_KEY"
+        )
+    return str(getattr(settings, "LITELLM_API_KEY", "") or ""), "LITELLM_API_KEY"
+
+
+@admin.register(Endpoint)
+class EndpointAdmin(admin.ModelAdmin):
+    """Endpoint registry (litellm-style): a connection is a URL + the env
+    var that holds its key; models are registered under it (inline) and
+    pointed at agents from the Agent Model Config page. Verify-before-use
+    catches the allowlist-mismatch class (the 403 key_model_access_denied
+    lesson)."""
 
     list_display = (
-        "name", "runtime_preview", "base_url", "is_active",
+        "name", "base_url", "api_key_env", "models_count", "is_active",
         "verify_badge", "verified_at",
     )
     list_editable = ("base_url", "is_active")
     list_display_links = ("name",)
     list_filter = ("is_active", "verify_ok")
-    search_fields = ("name", "model_name", "base_url")
+    search_fields = ("name", "base_url", "models__model_name")
     readonly_fields = (
         "verify_ok", "verified_at", "verify_detail", "created_at", "updated_at",
     )
-    actions = ("verify_selected", "apply_to_all_agents")
+    actions = ("verify_selected",)
+    inlines = (EndpointModelInline,)
     fieldsets = (
         (None, {
-            "fields": ("name", ("base_url", "model_name"), "is_active", "notes"),
+            "fields": ("name", "base_url", "api_key_env", "is_active", "notes"),
         }),
         ("Verification", {
             "fields": ("verify_ok", "verified_at", "verify_detail"),
             "classes": ("collapse",),
         }),
     )
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).annotate(
+            _models_count=models.Count("models", distinct=True)
+        )
+
+    @admin.display(description="models", ordering="_models_count")
+    def models_count(self, obj):
+        return obj._models_count
+
+    def verify_badge(self, obj):
+        if obj.verify_ok is None:
+            return "—"
+        return "✓" if obj.verify_ok else "✗"
+
+    verify_badge.short_description = "verify"
+
+    def verify_selected(self, request, queryset):
+        """Check each endpoint's registered models against its live /models
+        allowlist, authenticating with the endpoint's own resolved key.
+        verify_detail stores failure CLASSES + env var NAMES only — never
+        headers or key material."""
+        for ep in queryset[:10]:
+            base = (
+                ep.base_url
+                or str(getattr(settings, "LITELLM_BASE_URL", "") or "")
+            ).rstrip("/")
+            key, key_label = resolve_endpoint_key(ep)
+            model_names = list(
+                ep.models.filter(is_active=True).values_list(
+                    "model_name", flat=True
+                )
+            )
+            if not base:
+                ep.verify_ok, ep.verify_detail = False, "no base URL configured"
+            elif not key:
+                ep.verify_ok = False
+                ep.verify_detail = f"no API key ({key_label} empty)"
+            else:
+                try:
+                    req = urllib.request.Request(
+                        f"{base}/models",
+                        headers={"Authorization": f"Bearer {key}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    ids = {
+                        str(m.get("id"))
+                        for m in payload.get("data", [])
+                        if m.get("id")
+                    }
+                    hits = sum(1 for n in model_names if n in ids)
+                    ep.verify_ok = bool(model_names) and hits == len(model_names)
+                    if not model_names:
+                        ep.verify_detail = (
+                            f"no models registered; {len(ids)} ids visible; "
+                            f"key: {key_label}"
+                        )
+                    elif ep.verify_ok:
+                        ep.verify_detail = (
+                            f"{hits}/{len(model_names)} models in /models "
+                            f"allowlist; key: {key_label}"
+                        )
+                    else:
+                        ep.verify_detail = (
+                            f"{hits}/{len(model_names)} models NOT in "
+                            f"allowlist ({len(ids)} ids visible); "
+                            f"key: {key_label}"
+                        )
+                except Exception as exc:  # noqa: BLE001 — class name only
+                    ep.verify_ok = False
+                    ep.verify_detail = f"fetch failed: {type(exc).__name__}"
+            ep.verified_at = timezone.now()
+            ep.save(update_fields=[
+                "verify_ok", "verified_at", "verify_detail", "updated_at",
+            ])
+            self.message_user(
+                request, f"{ep.name}: {ep.verify_detail}",
+                level=messages.SUCCESS if ep.verify_ok else messages.WARNING,
+            )
+
+
+@admin.register(EndpointModel)
+class EndpointModelAdmin(admin.ModelAdmin):
+    """Flat view over registered models + the one-click fleet flip."""
+
+    list_display = (
+        "__str__", "endpoint", "model_name", "is_active", "updated_at",
+    )
+    list_editable = ("is_active",)
+    list_filter = ("is_active", "endpoint")
+    search_fields = ("model_name", "display_name", "endpoint__name")
+    readonly_fields = ("created_at", "updated_at")
+    actions = ("apply_to_all_agents",)
 
     def get_form(self, request, obj=None, change=False, **kwargs):
         widgets = kwargs.setdefault("widgets", {})
@@ -436,63 +557,6 @@ class ModelEndpointAdmin(admin.ModelAdmin):
             request, context, add, change, form_url, obj
         )
 
-    def runtime_preview(self, obj):
-        return obj.runtime_model
-
-    runtime_preview.short_description = "runtime id"
-
-    def verify_badge(self, obj):
-        if obj.verify_ok is None:
-            return "—"
-        return "✓" if obj.verify_ok else "✗"
-
-    verify_badge.short_description = "verify"
-
-    def verify_selected(self, request, queryset):
-        """Check each model_name against the proxy's live /models allowlist.
-        verify_detail stores failure CLASSES only — never URLs, headers, or
-        key material."""
-        key = str(getattr(settings, "LITELLM_API_KEY", "") or "")
-        for ep in queryset[:10]:
-            base = (
-                ep.base_url
-                or str(getattr(settings, "LITELLM_BASE_URL", "") or "")
-            ).rstrip("/")
-            if not base:
-                ep.verify_ok, ep.verify_detail = False, "no base URL configured"
-            elif not key:
-                ep.verify_ok = False
-                ep.verify_detail = "LITELLM_API_KEY empty in this process"
-            else:
-                try:
-                    req = urllib.request.Request(
-                        f"{base}/models",
-                        headers={"Authorization": f"Bearer {key}"},
-                    )
-                    with urllib.request.urlopen(req, timeout=10) as resp:
-                        payload = json.loads(resp.read().decode("utf-8"))
-                    ids = {
-                        str(m.get("id"))
-                        for m in payload.get("data", [])
-                        if m.get("id")
-                    }
-                    ep.verify_ok = ep.model_name in ids
-                    ep.verify_detail = (
-                        "in /models allowlist" if ep.verify_ok
-                        else f"NOT in allowlist ({len(ids)} ids visible)"
-                    )
-                except Exception as exc:  # noqa: BLE001 — class name only
-                    ep.verify_ok = False
-                    ep.verify_detail = f"fetch failed: {type(exc).__name__}"
-            ep.verified_at = timezone.now()
-            ep.save(update_fields=[
-                "verify_ok", "verified_at", "verify_detail", "updated_at",
-            ])
-            self.message_user(
-                request, f"{ep.name}: {ep.verify_detail}",
-                level=messages.SUCCESS if ep.verify_ok else messages.WARNING,
-            )
-
     def apply_to_all_agents(self, request, queryset):
         """One-click fleet flip — the ×10 admin-row rewrite, without shell.
         Mirrors runtime_model into every agent row; enabled flags untouched
@@ -500,19 +564,19 @@ class ModelEndpointAdmin(admin.ModelAdmin):
         if queryset.count() != 1:
             self.message_user(
                 request,
-                "Select exactly ONE endpoint to apply.",
+                "Select exactly ONE model to apply.",
                 level=messages.ERROR,
             )
             return
-        ep = queryset.first()
+        em = queryset.first()
         rows = AgentModelConfig.objects.all()
         for row in rows:
-            row.endpoint = ep
-            row.model = ep.runtime_model
-            row.save(update_fields=["endpoint", "model", "updated_at"])
+            row.model_ref = em
+            row.model = em.runtime_model
+            row.save(update_fields=["model_ref", "model", "updated_at"])
         self.message_user(
             request,
-            f"{rows.count()} agent rows now use {ep.runtime_model} "
+            f"{rows.count()} agent rows now use {em.runtime_model} "
             f"(enabled flags untouched).",
             level=messages.SUCCESS,
         )
@@ -528,11 +592,11 @@ class AgentModelConfigAdmin(admin.ModelAdmin):
     column shows the live resolution (env fallthrough visible = zero drift).
     """
 
-    list_display = ("agent", "endpoint", "model", "enabled", "effective_now", "updated_at")
-    # "model" stays display-only: it mirrors endpoint.runtime_model when an
-    # endpoint is linked, and a second wide widget per row overlaps the
-    # endpoint select inside the theme's 220px cells (user-reported).
-    list_editable = ("endpoint", "enabled")
+    list_display = ("agent", "model_ref", "model", "enabled", "effective_now", "updated_at")
+    # "model" stays display-only: it mirrors model_ref.runtime_model when a
+    # model is linked, and a second wide widget per row overlaps the select
+    # inside the theme's 220px cells (user-reported).
+    list_editable = ("model_ref", "enabled")
     list_display_links = ("agent",)  # list_editable members must not be links
     ordering = ("agent",)
     search_fields = ("agent", "model")
@@ -545,30 +609,22 @@ class AgentModelConfigAdmin(admin.ModelAdmin):
             "model", forms.TextInput(attrs={"list": "model_catalog"})
         )
         form = super().get_form(request, obj, change, **kwargs)
-        if "endpoint" in form.base_fields:
+        if "model_ref" in form.base_fields:
             # "clear" reads as the deliberate manual-string path, not a wipe:
             # SET_NULL leaves the last mirrored id in place.
-            form.base_fields["endpoint"].empty_label = "(manual model string)"
-        return form
-
-    def get_changelist_form(self, request, **kwargs):
-        form = super().get_changelist_form(request, **kwargs)
-        field = form.base_fields.get("endpoint")
-        if field is not None:
-            # Short option labels: __str__ ("name → runtime_model") overflows
-            # the list cell; the runtime id is visible in the model column.
-            field.label_from_instance = lambda ep: ep.name
+            form.base_fields["model_ref"].empty_label = "(manual model string)"
         return form
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
         # The changelist formset builds its fields via formfield_callback
         # (formfield_for_dbfield), NOT from get_changelist_form's
-        # base_fields — this is the seam that actually re-labels the
-        # per-row <select> options.
-        field = super().formfield_for_foreignkey(db_field, request, **kwargs)
-        if getattr(db_field, "name", None) == "endpoint" and field is not None:
-            field.label_from_instance = lambda ep: ep.name
-        return field
+        # base_fields — this is the seam that actually controls the
+        # per-row <select> options (2026-10-20 seam lesson).
+        if getattr(db_field, "name", None) == "model_ref":
+            kwargs["queryset"] = EndpointModel.objects.select_related(
+                "endpoint"
+            ).order_by("endpoint__name", "model_name")
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     def render_change_form(self, request, context, add=False, change=False,
                            form_url="", obj=None):

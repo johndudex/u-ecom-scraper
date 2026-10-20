@@ -375,37 +375,51 @@ def _is_litellm_model(model: str) -> bool:
     return model.startswith(_litellm_prefixes())
 
 
-def _endpoint_base_url(model: str) -> str:
-    """Registry override: base_url of the ACTIVE ModelEndpoint whose runtime
-    id matches ``model`` — "" → caller falls back to the global proxy URL.
+def _endpoint_route(model: str) -> tuple[str, str]:
+    """Registry override for a litellm-prefixed model: (base_url, api_key)
+    of the ACTIVE EndpointModel whose runtime id matches — "" values → the
+    caller falls back to the global proxy URL / global LITELLM_API_KEY.
 
-    Degrades to "" on ANY failure — the registry is a routing nicety and must
+    The key comes from the endpoint's ``api_key_env`` env var (endpoint
+    connections may be non-proxy providers, e.g. Z.AI direct). Degrades to
+    ("", "") on ANY failure — the registry is a routing nicety and must
     never take routing down. One indexed read per get_llm call (agent-build
     cadence, same as resolve_agent_model)."""
     try:
         # function-level import (module must stay importable before the app
         # registry is populated — same contract as resolve_agent_model).
-        from scraper.models import ModelEndpoint
+        import os
+
+        from scraper.models import EndpointModel
 
         for p in _litellm_prefixes():
             if model.startswith(p):
                 row = (
-                    ModelEndpoint.objects.filter(
-                        is_active=True, model_name=model[len(p):]
+                    EndpointModel.objects.filter(
+                        is_active=True,
+                        model_name=model[len(p):],
+                        endpoint__is_active=True,
                     )
-                    .exclude(base_url="")
-                    .only("base_url")
+                    .select_related("endpoint")
+                    .only(
+                        "model_name",
+                        "endpoint__base_url",
+                        "endpoint__api_key_env",
+                    )
                     .first()
                 )
                 if row:
-                    return row.base_url.rstrip("/")
+                    base = (row.endpoint.base_url or "").rstrip("/")
+                    env_name = (row.endpoint.api_key_env or "").strip()
+                    key = os.environ.get(env_name, "") if env_name else ""
+                    return base, key
                 break
     except Exception:
         logger.warning(
-            "[MODEL-CONFIG] endpoint base_url lookup failed (%s); using the "
-            "global proxy URL", sys.exc_info()[0].__name__,
+            "[MODEL-CONFIG] endpoint route lookup failed (%s); using the "
+            "global proxy URL and key", sys.exc_info()[0].__name__,
         )
-    return ""
+    return "", ""
 
 
 def _provider_for(model: str) -> tuple[str, str, str]:
@@ -419,12 +433,14 @@ def _provider_for(model: str) -> tuple[str, str, str]:
     if _is_litellm_model(model):
         for p in _litellm_prefixes():
             if model.startswith(p):
+                # EndpointModel registry override wins; blank/missing → the
+                # global proxy URL + global key (today's behavior, unchanged).
+                base_override, key_override = _endpoint_route(model)
                 return (
-                    # ModelEndpoint registry override wins; blank/missing →
-                    # the global proxy URL (today's behavior, unchanged).
-                    _endpoint_base_url(model)
+                    base_override
                     or getattr(settings, "LITELLM_BASE_URL", "https://llm.johnjf.xyz/v1"),
-                    getattr(settings, "LITELLM_API_KEY", ""),
+                    key_override
+                    or getattr(settings, "LITELLM_API_KEY", ""),
                     model[len(p):],
                 )
     return (

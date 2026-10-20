@@ -1881,6 +1881,13 @@ select {
 #result_list .related-widget-wrapper-link {
     display: none !important;
 }
+/* Django's tabular inline re-renders the row's __str__ in a bare <p>
+   under the first cell — pure duplication of the input's own value, and
+   it clips against the cell. Inline errors use ul.errorlist, not bare p,
+   so this hides only the echo. Group id follows the FK related_name. */
+#models-group td > p {
+    display: none !important;
+}
 #result_list td.field-name, #result_list td.field-site_name {
     font-weight: 600 !important;
     color: var(--ink) !important;
