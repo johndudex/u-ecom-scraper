@@ -1868,6 +1868,19 @@ fieldset.module fieldset h2,
     max-width: 100% !important;
     width: auto !important;
 }
+/* Django's stock base.css pins select { height: 1.875rem } (30px); with this
+   theme's 9px vertical padding that leaves a 10px content box and clips the
+   option text (seen on Agent Model Configs). Let the select size itself —
+   the padding then yields the same height as the theme's text inputs. */
+select {
+    height: auto !important;
+}
+/* Per-row related-object shortcut icons (change/add/delete/view) wrap to a
+   second line inside narrow list_editable cells — clutter; the Model
+   Endpoints page is the place for that. Hide them on changelist rows. */
+#result_list .related-widget-wrapper-link {
+    display: none !important;
+}
 #result_list td.field-name, #result_list td.field-site_name {
     font-weight: 600 !important;
     color: var(--ink) !important;
