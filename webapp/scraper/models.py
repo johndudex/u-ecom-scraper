@@ -1018,107 +1018,98 @@ def agent_model_choices():
     return [(k, k) for k in sorted(AGENT_MODEL_REGISTRY)]
 
 
-class Endpoint(models.Model):
-    """A callable LLM connection (admin UX wave, 2026-10-20 restructure).
+class ModelCredential(models.Model):
+    """A provider API key, encrypted at rest (user spec, 2026-10-20: "keys
+    in DB, but encrypt it … decrypt key can be env variable which backend
+    gets").
 
-    The user's model is LiteLLM's model manager: an ENDPOINT is a URL (plus
-    which env var holds its API key), and models are registered under it.
-    ``base_url`` blank → the global ``LITELLM_BASE_URL`` proxy.
-
-    API keys are NEVER stored here — ``api_key_env`` names the env var
-    (e.g. ``ZAI_API_KEY``); blank → the global ``LITELLM_API_KEY``.
+    ``encrypted_key`` is a Fernet token; the key material lives in the
+    ``MODEL_CONFIG_ENCRYPTION_KEY`` env var (see ``scraper.crypto`` — fail
+    closed, no derived fallback). ``key_hint`` is last-4 only, set at save
+    time for masked display. Plaintext never touches a model field.
+    Optionally referenced by :class:`ModelConfig` rows.
     """
 
     name = models.CharField(max_length=100, unique=True)
-    base_url = models.CharField(
-        max_length=300, blank=True, default="",
-        help_text="Leave blank to use the global LITELLM_BASE_URL proxy.",
-    )
-    api_key_env = models.CharField(
+    provider = models.CharField(
         max_length=100, blank=True, default="",
-        help_text="Name of the env var holding this endpoint's API key "
-        "(e.g. ZAI_API_KEY). Blank → the global LITELLM_API_KEY. "
-        "The key itself is never stored in the DB.",
+        help_text="Optional label, e.g. zai, openrouter, litellm.",
     )
-    is_active = models.BooleanField(default=True)
-    notes = models.TextField(blank=True, default="")
-    verify_ok = models.BooleanField(
-        null=True, default=None, help_text="None = never verified"
+    encrypted_key = models.BinaryField()
+    key_hint = models.CharField(
+        max_length=40, blank=True, default="",
+        help_text="Masked display (last 4). Set at save time; never the key.",
     )
-    verified_at = models.DateTimeField(null=True, blank=True)
-    verify_detail = models.CharField(max_length=300, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         app_label = "scraper"
         ordering = ["name"]
-        verbose_name = "Endpoint"
+        verbose_name = "Model Credential"
 
     def __str__(self):
         return self.name
 
-    def clean(self):
-        if self.base_url:
-            self.base_url = self.base_url.rstrip("/")
-            if self.base_url.split() != [self.base_url]:
-                raise ValidationError(
-                    {"base_url": "Base URL must not contain whitespace."}
-                )
-        if self.api_key_env and (
-            not self.api_key_env.replace("_", "").isalnum()
-            or self.api_key_env[0].isdigit()
-            or self.api_key_env != self.api_key_env.upper()
-        ):
-            raise ValidationError(
-                {"api_key_env": "Use the env var NAME, e.g. ZAI_API_KEY."}
-            )
 
+class ModelConfig(models.Model):
+    """A callable model: id + URL + optional credential (user spec item 1).
 
-class EndpointModel(models.Model):
-    """A model registered under an Endpoint (litellm's add-model shape).
+    ``model_id`` is the EXACT id ``base_url`` expects, typed verbatim (for a
+    proxy row that includes any vendor prefix the proxy routes on, e.g.
+    ``openrouter/z-ai/glm-5.3-flash``). ``base_url`` blank → the global
+    ``LITELLM_BASE_URL`` proxy, and ``runtime_model`` adds the app's
+    ``litellm/`` routing prefix. ``credential`` is optional — blank → the
+    global ``LITELLM_API_KEY``.
 
-    ``model_name`` is the id the ENDPOINT expects, stored WITHOUT the app's
-    routing prefix. ``AgentModelConfig.model`` stays the single runtime
-    string the pipeline reads (``agents.llm.resolve_agent_model`` is
-    untouched) — selecting a model mirrors ``runtime_model`` into the linked
-    agent rows (denormalized on purpose; a deleted row leaves the last
-    mirrored string behind as a manual fallback).
+    ``AgentModelConfig.model`` stays the single runtime string the pipeline
+    reads (``agents.llm.resolve_agent_model`` is untouched) — selecting a
+    model mirrors ``runtime_model`` into the linked agent rows (denormalized
+    on purpose; a deleted row leaves the last mirrored string behind as a
+    manual fallback).
     """
 
-    endpoint = models.ForeignKey(
-        "Endpoint", on_delete=models.PROTECT, related_name="models"
+    name = models.CharField(
+        max_length=100, unique=True,
+        help_text="Display name, e.g. GLM 5.3 flash (proxy).",
     )
-    model_name = models.CharField(
+    model_id = models.CharField(
         max_length=200,
-        help_text="Model id the endpoint expects, WITHOUT the routing "
-        "prefix, e.g. deepseek/deepseek-v4.1-flash-1017",
+        help_text="Exact model id this URL expects, e.g. "
+        "openrouter/z-ai/glm-5.3-flash (proxy) or glm-5.3 (direct).",
     )
-    display_name = models.CharField(
-        max_length=100, blank=True, default="",
-        help_text="Optional label; defaults to the model id.",
+    base_url = models.CharField(
+        max_length=300, blank=True, default="",
+        help_text="The model's API URL, e.g. https://api.z.ai/api/coding/"
+        "paas/v4. Leave blank to send it through the global LITELLM_BASE_URL "
+        "proxy (the id is then sent verbatim — include any vendor prefix the "
+        "proxy expects).",
+    )
+    credential = models.ForeignKey(
+        "ModelCredential", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="models",
+        help_text="Optional. Blank → the global LITELLM_API_KEY.",
     )
     is_active = models.BooleanField(default=True)
+    last_tests = models.JSONField(
+        default=dict, blank=True,
+        help_text="Latest Test-button results: {kind: {ok, detail, at, ms}}.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         app_label = "scraper"
-        ordering = ["endpoint__name", "model_name"]
-        constraints = [
-            models.UniqueConstraint(
-                fields=["endpoint", "model_name"],
-                name="uniq_endpoint_model",
-            )
-        ]
-        verbose_name = "Endpoint Model"
+        ordering = ["name"]
+        verbose_name = "Model"
 
     def __str__(self):
-        label = self.display_name or self.model_name
-        return f"{label} @ {self.endpoint.name}"
+        return self.name
 
     @property
     def _routing_prefix(self) -> str:
+        if self.base_url:
+            return ""  # direct row — the id is sent as-is
         raw = getattr(settings, "LITELLM_MODEL_PREFIXES", "litellm/")
         if isinstance(raw, str):
             raw = raw.split(",")
@@ -1127,19 +1118,30 @@ class EndpointModel(models.Model):
 
     @property
     def runtime_model(self) -> str:
-        """The exact string handed to get_llm (first prefix + model_name)."""
-        return f"{self._routing_prefix}{self.model_name}"
+        """The exact string handed to get_llm."""
+        return f"{self._routing_prefix}{self.model_id}"
 
     def clean(self):
-        if not self.model_name or self.model_name.split() != [self.model_name]:
+        if not self.model_id or self.model_id.split() != [self.model_id]:
             raise ValidationError(
-                {"model_name": "Model name must not contain whitespace."}
+                {"model_id": "Model id must not contain whitespace."}
             )
-        if self.model_name.startswith(self._routing_prefix):
-            raise ValidationError(
-                {"model_name": "Store the endpoint-side id WITHOUT the "
-                 "routing prefix (e.g. 'deepseek/deepseek-v4.1-flash-1017')."}
-            )
+        if self.base_url:
+            self.base_url = self.base_url.rstrip("/")
+            if self.base_url.split() != [self.base_url]:
+                raise ValidationError(
+                    {"base_url": "Base URL must not contain whitespace."}
+                )
+        # "litellm/" (any configured prefix) is OUR routing marker — typing
+        # it into model_id would double-prefix the runtime string.
+        raw = getattr(settings, "LITELLM_MODEL_PREFIXES", "litellm/")
+        prefixes = raw.split(",") if isinstance(raw, str) else list(raw)
+        for p in (x.strip() for x in prefixes):
+            if p and self.model_id.startswith(p):
+                raise ValidationError(
+                    {"model_id": f"Store the id WITHOUT the '{p}' routing "
+                     "prefix — proxy rows get it added automatically."}
+                )
 
     def save(self, *args, **kwargs):
         super().save(*args, **kwargs)
@@ -1171,12 +1173,12 @@ class AgentModelConfig(models.Model):
     # Auto-mirrored from ``model_ref`` when one is selected — callers using
     # save(update_fields=[...]) must include "model" for the mirror to land.
     model = models.CharField(max_length=200, blank=True, default="")
-    # Registry link (admin UX wave, litellm-style restructure): pick a
-    # registered model (which carries its endpoint) instead of typing raw
-    # strings. SET_NULL leaves the last mirrored string behind as a manual
-    # fallback.
+    # Registry link (Model Config section, 2026-10-20 reshape): pick a
+    # registered Model (which carries its URL + credential) instead of
+    # typing raw strings. SET_NULL leaves the last mirrored string behind
+    # as a manual fallback.
     model_ref = models.ForeignKey(
-        "EndpointModel", null=True, blank=True, on_delete=models.SET_NULL,
+        "ModelConfig", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="agent_configs",
     )
     enabled = models.BooleanField(default=False)

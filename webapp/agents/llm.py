@@ -375,48 +375,52 @@ def _is_litellm_model(model: str) -> bool:
     return model.startswith(_litellm_prefixes())
 
 
-def _endpoint_route(model: str) -> tuple[str, str]:
-    """Registry override for a litellm-prefixed model: (base_url, api_key)
-    of the ACTIVE EndpointModel whose runtime id matches — "" values → the
-    caller falls back to the global proxy URL / global LITELLM_API_KEY.
+def _model_route(model: str) -> tuple[str, str]:
+    """Registry override from the Models registry (Model Config section,
+    2026-10-20 reshape): (base_url, api_key) of the ACTIVE ModelConfig whose
+    runtime id matches — "" values → the caller falls back to the global
+    proxy URL / global LITELLM_API_KEY (or, for unregistered bare ids, the
+    legacy Z.AI branch).
 
-    The key comes from the endpoint's ``api_key_env`` env var (endpoint
-    connections may be non-proxy providers, e.g. Z.AI direct). Degrades to
-    ("", "") on ANY failure — the registry is a routing nicety and must
-    never take routing down. One indexed read per get_llm call (agent-build
-    cadence, same as resolve_agent_model)."""
+    litellm-prefixed ids match PROXY rows (base_url blank); bare ids match
+    DIRECT rows (base_url set). The key comes from the row's credential
+    (Fernet-decrypted from MODEL_CONFIG_ENCRYPTION_KEY); a missing or
+    unreadable credential → "" → the global key. Degrades to ("", "") on ANY
+    failure — the registry is a routing nicety and must never take routing
+    down. One indexed read per get_llm call (agent-build cadence, same as
+    resolve_agent_model)."""
     try:
         # function-level import (module must stay importable before the app
         # registry is populated — same contract as resolve_agent_model).
-        import os
+        from scraper.crypto import decrypt_secret
+        from scraper.models import ModelConfig
 
-        from scraper.models import EndpointModel
-
+        qs = ModelConfig.objects.filter(is_active=True).select_related(
+            "credential"
+        )
+        row = None
         for p in _litellm_prefixes():
             if model.startswith(p):
-                row = (
-                    EndpointModel.objects.filter(
-                        is_active=True,
-                        model_name=model[len(p):],
-                        endpoint__is_active=True,
-                    )
-                    .select_related("endpoint")
-                    .only(
-                        "model_name",
-                        "endpoint__base_url",
-                        "endpoint__api_key_env",
-                    )
-                    .first()
-                )
-                if row:
-                    base = (row.endpoint.base_url or "").rstrip("/")
-                    env_name = (row.endpoint.api_key_env or "").strip()
-                    key = os.environ.get(env_name, "") if env_name else ""
-                    return base, key
+                row = qs.filter(base_url="", model_id=model[len(p):]).first()
                 break
+        if row is None:
+            row = qs.exclude(base_url="").filter(model_id=model).first()
+        if row:
+            key = ""
+            if row.credential_id:
+                try:
+                    key = decrypt_secret(row.credential.encrypted_key)
+                except Exception:
+                    # Tampered token / rotated-away env key — degrade to the
+                    # global key, never break routing over config.
+                    logger.warning(
+                        "[MODEL-CONFIG] credential decrypt failed for %s; "
+                        "using the global key", row.name,
+                    )
+            return (row.base_url or "").rstrip("/"), key
     except Exception:
         logger.warning(
-            "[MODEL-CONFIG] endpoint route lookup failed (%s); using the "
+            "[MODEL-CONFIG] model route lookup failed (%s); using the "
             "global proxy URL and key", sys.exc_info()[0].__name__,
         )
     return "", ""
@@ -430,12 +434,13 @@ def _provider_for(model: str) -> tuple[str, str, str]:
     see ``ClassifiedRetryChatOpenAI._breaker_key`` — so record and lookup can
     never diverge). Everything else goes to Z.AI unchanged.
     """
+    # ModelConfig registry override wins; blank/missing → each branch's
+    # legacy posture (proxy rows → global proxy URL + LITELLM key; direct
+    # rows and unregistered ids → Z.AI), unchanged from before the registry.
+    base_override, key_override = _model_route(model)
     if _is_litellm_model(model):
         for p in _litellm_prefixes():
             if model.startswith(p):
-                # EndpointModel registry override wins; blank/missing → the
-                # global proxy URL + global key (today's behavior, unchanged).
-                base_override, key_override = _endpoint_route(model)
                 return (
                     base_override
                     or getattr(settings, "LITELLM_BASE_URL", "https://llm.johnjf.xyz/v1"),
@@ -444,8 +449,10 @@ def _provider_for(model: str) -> tuple[str, str, str]:
                     model[len(p):],
                 )
     return (
-        getattr(settings, "ZAI_BASE_URL", "https://api.z.ai/api/coding/paas/v4/"),
-        getattr(settings, "ZAI_API_KEY", ""),
+        base_override
+        or getattr(settings, "ZAI_BASE_URL", "https://api.z.ai/api/coding/paas/v4/"),
+        key_override
+        or getattr(settings, "ZAI_API_KEY", ""),
         model,
     )
 

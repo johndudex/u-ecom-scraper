@@ -1,0 +1,154 @@
+{# Model Config: admin-only /intake section. Pure HTML fragment, re-injected on every action; delegated handlers live in intake.html (innerHTML never executes scripts). Django gotcha: a short comment cannot span lines and cannot contain nested comment markers. #}
+<style>
+  #model-config-panel{position:fixed; top:54px; right:0; width:min(960px,96vw);
+    max-height:calc(100vh - 66px); overflow:auto; background:#fff; z-index:60;
+    border:1px solid #E2E8F0; border-right:none; box-shadow:-12px 0 32px rgba(15,23,42,.12);
+    border-radius:10px 0 0 10px; padding:16px 18px 22px; font-size:13.5px; color:#0F172A;}
+  #model-config-panel h3{margin:0 0 2px; font-size:15px; font-weight:700;}
+  #model-config-panel .mc-sub{color:#64748B; font-size:12.5px; margin:0 0 12px;}
+  #model-config-panel .mc-card{border:1px solid #E2E8F0; border-radius:8px; margin-bottom:14px; overflow-x:auto; overflow-y:hidden;}
+  #model-config-panel .mc-card h4{margin:0; padding:8px 12px; font-size:12px; font-weight:700;
+    text-transform:uppercase; letter-spacing:.06em; color:#475569; background:#F8FAFC;
+    border-bottom:1px solid #E2E8F0; display:flex; justify-content:space-between; align-items:center;}
+  #model-config-panel table{width:100%; border-collapse:collapse; font-size:12.8px;}
+  #model-config-panel th{padding:6px 10px; text-align:left; color:#64748B; font-weight:600;
+    border-bottom:1px solid #EEF2F7; white-space:nowrap;}
+  #model-config-panel td{padding:6px 10px; border-bottom:1px solid #F4F6FA; vertical-align:middle;
+    max-width:none; overflow:visible; white-space:normal;}
+  #model-config-panel tr:last-child td{border-bottom:none;}
+  #model-config-panel .mc-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#334155;}
+  #model-config-panel .mc-muted{color:#94A3B8;}
+  #model-config-panel .mc-form{display:flex; flex-wrap:wrap; gap:8px; padding:10px 12px;
+    border-top:1px solid #EEF2F7; background:#FCFDFE; align-items:flex-end;}
+  #model-config-panel .mc-form label{display:flex; flex-direction:column; gap:3px; font-size:11px;
+    font-weight:600; color:#64748B; text-transform:uppercase; letter-spacing:.04em;}
+  #model-config-panel .mc-form input[type=text],#model-config-panel .mc-form input[type=password],#model-config-panel .mc-form select{
+    font-size:12.8px; padding:6px 8px; border:1px solid #CBD5E1; border-radius:6px; min-width:120px; background:#fff;}
+  #model-config-panel .mc-form .mc-grow{flex:1 1 180px;}
+  #model-config-panel .badge-ok{color:#166534; background:#DCFCE7; border:1px solid #BBF7D0;
+    border-radius:99px; padding:1px 8px; font-size:11px; white-space:nowrap;}
+  #model-config-panel .badge-bad{color:#991B1B; background:#FEE2E2; border:1px solid #FECACA;
+    border-radius:99px; padding:1px 8px; font-size:11px; white-space:nowrap;}
+  #model-config-panel .mc-error{display:none; margin:0 0 10px; padding:8px 12px; border-radius:8px;
+    background:#FEE2E2; color:#991B1B; border:1px solid #FECACA; font-size:12.8px;}
+  #model-config-panel .mc-banner{margin:0 0 12px; padding:8px 12px; border-radius:8px;
+    background:#FEF3C7; color:#92400E; border:1px solid #FDE68A; font-size:12.8px;}
+  #model-config-panel .mc-close{cursor:pointer; border:none; background:none; color:#64748B; font-size:16px; line-height:1;}
+  .mc-switch[aria-pressed="true"]{background:#E0E7FF;}
+  /* Global .btn display rules beat the UA [hidden]{display:none} — keep the
+     add-mode Cancel buttons actually hidden. */
+  #model-config-panel [hidden]{display:none !important;}
+</style>
+<div style="display:flex; justify-content:space-between; align-items:flex-start;">
+  <div>
+    <h3>Model Config</h3>
+    <p class="mc-sub">Models (id + URL + credential), credentials, and which model each agent uses. Routing picks changes up at the next phase — no restart.</p>
+  </div>
+  <button type="button" class="mc-close" id="mc-close" title="Close">✕</button>
+</div>
+<div class="mc-error" id="mc-error"></div>
+{% if not mc_encryption_ready %}
+<div class="mc-banner">Credentials are disabled: {{ mc_setup_message }}</div>
+{% endif %}
+
+{{ mc_payload|json_script:"mc-payload" }}
+
+<div class="mc-card">
+  <h4><span>Models</span><span class="mc-muted" style="text-transform:none;letter-spacing:0" title="blank URL = global LiteLLM proxy · blank credential = global LITELLM_API_KEY">blank URL = global proxy</span></h4>
+  <table>
+    <thead><tr><th>Name</th><th>Model id</th><th>URL</th><th>Credential</th><th>Active</th><th>Tests</th><th></th></tr></thead>
+    <tbody>
+      {% for m in mc_models %}
+      <tr>
+        <td><strong>{{ m.name }}</strong></td>
+        <td class="mc-mono">{{ m.model_id }}</td>
+        <td class="mc-mono">{% if m.base_url %}{{ m.base_url }}{% else %}<span class="mc-muted">global proxy</span>{% endif %}</td>
+        <td>{% if m.credential_id %}{% for c in mc_credentials %}{% if c.id == m.credential_id %}{{ c.name }} <span class="mc-mono">{{ c.key_hint }}</span>{% endif %}{% endfor %}{% else %}<span class="mc-muted">global key</span>{% endif %}</td>
+        <td>{% if m.is_active %}✓{% else %}<span class="mc-muted">off</span>{% endif %}</td>
+        <td style="white-space:nowrap">
+          {% for kind, r in m.last_tests.items %}{% if r.ok %}<span class="badge-ok">{{ kind }} ✓ {{ r.ms }}ms</span>{% else %}<span class="badge-bad" title="{{ r.detail }}">{{ kind }} ✗</span>{% endif %} {% endfor %}
+        </td>
+        <td style="text-align:right">
+          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-test="call" data-id="{{ m.id }}" title="Send a real 1-token completion with this row's URL + credential">Test call</button>
+          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-test="models" data-id="{{ m.id }}" title="GET /models and check the id is in the allowlist">Test /models</button>
+          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-edit-model="{{ m.id }}">Edit</button>
+          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-del-model="{{ m.id }}">Delete</button>
+        </td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="7" class="mc-muted">No models yet — add one below (e.g. your proxy GLM row: id <span class="mc-mono">openrouter/z-ai/glm-5.3-flash</span>, blank URL).</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <form class="mc-form" id="mc-model-form" data-mc-form="model" data-add-label="Add model">
+    <input type="hidden" name="id" value="">
+    <label class="mc-grow">Name <input type="text" name="name" placeholder="GLM 5.3 flash (proxy)"></label>
+    <label class="mc-grow">Model id <input type="text" name="model_id" list="mc-catalog" placeholder="openrouter/z-ai/glm-5.3-flash"></label>
+    <datalist id="mc-catalog">{% for cid in mc_catalog %}<option value="{{ cid }}"></option>{% endfor %}</datalist>
+    <label class="mc-grow">URL <input type="text" name="base_url" placeholder="blank = global proxy"></label>
+    <label>Credential
+      <select name="credential">
+        <option value="">(global LITELLM_API_KEY)</option>
+        {% for c in mc_credentials %}<option value="{{ c.id }}">{{ c.name }} {{ c.key_hint }}</option>{% endfor %}
+      </select>
+    </label>
+    <label style="flex-direction:row; align-items:center; gap:5px; text-transform:none"><input type="checkbox" name="is_active" checked> active</label>
+    <button type="submit" class="btn btn-primary btn-sm">Add model</button>
+    <button type="button" class="btn btn-ghost btn-sm" id="mc-model-cancel" hidden>Cancel</button>
+  </form>
+</div>
+
+<div class="mc-card">
+  <h4><span>Model Credentials</span><span class="mc-muted" style="text-transform:none;letter-spacing:0" title="encrypted at rest (Fernet) · shown last-4 only · optionally used by models">Fernet-encrypted · last-4 only</span></h4>
+  <table>
+    <thead><tr><th>Name</th><th>Provider</th><th>Key</th><th></th></tr></thead>
+    <tbody>
+      {% for c in mc_credentials %}
+      <tr>
+        <td><strong>{{ c.name }}</strong></td>
+        <td>{% if c.provider %}{{ c.provider }}{% else %}<span class="mc-muted">—</span>{% endif %}</td>
+        <td class="mc-mono">{{ c.key_hint }}</td>
+        <td style="text-align:right">
+          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-edit-cred="{{ c.id }}">Edit</button>
+          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-del-cred="{{ c.id }}">Delete</button>
+        </td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="4" class="mc-muted">No credentials yet — models without one use the global LITELLM_API_KEY.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <form class="mc-form" id="mc-cred-form" data-mc-form="cred" data-add-label="Add credential">
+    <input type="hidden" name="id" value="">
+    <label class="mc-grow">Name <input type="text" name="name" placeholder="zai main"></label>
+    <label>Provider <input type="text" name="provider" placeholder="zai"></label>
+    <label class="mc-grow">API key <input type="password" name="key" placeholder="paste key — never shown again" {% if not mc_encryption_ready %}disabled{% endif %}></label>
+    <button type="submit" class="btn btn-primary btn-sm">Add credential</button>
+    <button type="button" class="btn btn-ghost btn-sm" id="mc-cred-cancel" hidden>Cancel</button>
+  </form>
+</div>
+
+<div class="mc-card">
+  <h4><span>Agent Model Config</span><span class="mc-muted" style="text-transform:none;letter-spacing:0" title="which model each agent uses · off = env default">off = env default</span></h4>
+  <table>
+    <thead><tr><th>Agent</th><th>Model</th><th>Enabled</th><th>Effective string</th><th></th></tr></thead>
+    <tbody>
+      {% for a in mc_agents %}
+      <tr>
+        <td><strong>{{ a.agent }}</strong></td>
+        <td>
+          <select data-mc-agent-model="{{ a.agent }}">
+            <option value="">(manual model string)</option>
+            {% for m in mc_models %}{% if m.is_active %}<option value="{{ m.id }}" {% if a.model_ref_id == m.id %}selected{% endif %}>{{ m.name }}</option>{% endif %}{% endfor %}
+          </select>
+        </td>
+        <td><input type="checkbox" data-mc-agent-enabled="{{ a.agent }}" {% if a.enabled %}checked{% endif %}></td>
+        <td class="mc-mono">{% if a.model %}{{ a.model }}{% else %}<span class="mc-muted">(env)</span>{% endif %}</td>
+        <td style="text-align:right">
+          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-agent-save="{{ a.agent }}">Save</button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

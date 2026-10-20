@@ -382,6 +382,14 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     tokenListUrl: "{% url 'intake_token_list' %}",
     tokenCreateUrl: "{% url 'intake_token_create' %}",
     maintenanceUrl: "{% url 'intake_maintenance' %}",
+    // [model-config] Admin-only registry (models / credentials / agents).
+    modelConfigPanelUrl: "{% url 'intake_model_config_panel' %}",
+    modelConfigModelSaveUrl: "{% url 'intake_model_config_model_save' %}",
+    modelConfigModelDeleteUrl: "{% url 'intake_model_config_model_delete' %}",
+    modelConfigModelTestUrl: "{% url 'intake_model_config_model_test' %}",
+    modelConfigCredSaveUrl: "{% url 'intake_model_config_credential_save' %}",
+    modelConfigCredDeleteUrl: "{% url 'intake_model_config_credential_delete' %}",
+    modelConfigAgentSaveUrl: "{% url 'intake_model_config_agent_save' %}",
   };
 </script>
 </head>
@@ -394,6 +402,10 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
   <strong>System under maintenance</strong> — new tasks will not be picked up until maintenance ends.
   Your job stays <em>Pending</em> and starts automatically afterwards.<span id="maintenance-reason"></span>
 </div>
+
+<!-- [model-config] Admin-only drawer; the server-rendered fragment (models /
+     credentials / agents) is injected here and every action swaps it afresh. -->
+<div id="model-config-panel" hidden></div>
 
 <div class="topbar">
   <div class="topbar-inner">
@@ -414,6 +426,7 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     </div>
     <div style="display:flex; gap:10px; align-items:center;">
       {% if is_superuser %}<button class="btn btn-ghost btn-sm" id="maintenance-btn" type="button" title="Hold new jobs as Pending until you lift the hold (deploy window)">Maintenance</button>{% endif %}
+      {% if is_superuser %}<button class="btn btn-ghost btn-sm" id="model-config-btn" type="button" title="Models, credentials, and which model each agent uses">Model Config</button>{% endif %}
       <a class="btn btn-ghost btn-sm" id="status-link" href="/intake/status/" title="Every job rolled up per site × product — with CSV export">Prod Status</a>
       <button class="btn btn-ghost btn-sm" id="topbar-saved-link" type="button"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg> Jobs &amp; Saved</button>
       <button class="btn btn-ghost btn-sm" id="api-tokens-btn" type="button" title="API keys &amp; streaming tokens"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>API</button>
@@ -2692,6 +2705,110 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     }).catch(function(){ /* leave the banner as it was */ });
   });
   X('#saved-back').addEventListener('click', function(){ show(lastPrimaryScreen); });
+
+  // [model-config] Admin-only registry UI (models / credentials / agents).
+  // The backend re-renders the whole fragment on every action; handlers are
+  // DELEGATED on the persistent container so they survive innerHTML swaps,
+  // and edit-fill data comes from the fragment's json_script payload.
+  var mcPanel = X('#model-config-panel');
+  var mcBound = false;
+  function mcError(msg){
+    var el = X('#mc-error');
+    if(!el){ alert(msg); return; }
+    el.textContent = msg; el.style.display = 'block';
+  }
+  function mcApply(html){ mcPanel.innerHTML = html; }
+  function mcPost(url, fd){
+    fd = fd || new FormData();
+    return fetch(url, {
+      method: 'POST',
+      headers: {'X-Requested-With':'XMLHttpRequest','X-CSRFToken':INTAKE_CONFIG.csrfToken},
+      body: fd,
+    }).then(function(r){
+      return r.text().then(function(t){ return {ok:r.ok, status:r.status, text:t}; });
+    }).then(function(r){
+      if(r.ok){ mcApply(r.text); return; }
+      var msg = 'request failed (' + r.status + ')';
+      try{ msg = JSON.parse(r.text).error || msg; }catch(e){}
+      mcError(msg);
+    }).catch(function(){ mcError('network error'); });
+  }
+  function mcPayload(){
+    var el = document.getElementById('mc-payload');
+    try{ return JSON.parse(el.textContent); }catch(e){ return {models:[],credentials:[]}; }
+  }
+  function mcFill(form, values, idField){
+    form.querySelector('input[name=id]').value = values ? values[idField] : '';
+    Object.keys(values || {}).forEach(function(k){
+      var f = form.querySelector('[name='+k+']');
+      if(f){ if(f.type==='checkbox'){ f.checked = !!values[k]; } else { f.value = values[k]; } }
+    });
+    form.querySelector('button[type=submit]').textContent = values ? 'Save' : form.dataset.addLabel;
+    // getAttribute('id'), not form.id — HTMLFormElement's named getter
+    // returns the <input name="id"> control (see the submit handler).
+    form.querySelector('#' + form.getAttribute('id').replace('form', 'cancel')).hidden = !values;
+  }
+  X('#model-config-btn').addEventListener('click', function(){
+    if(!INTAKE_CONFIG.modelConfigPanelUrl) return;
+    if(!mcPanel.hidden){ mcPanel.hidden = true; return; }
+    if(mcPanel.innerHTML){ mcPanel.hidden = false; return; }
+    fetch(INTAKE_CONFIG.modelConfigPanelUrl, {headers:{'X-Requested-With':'XMLHttpRequest'}})
+      .then(function(r){ return r.text(); })
+      .then(function(html){ mcApply(html); mcPanel.hidden = false; })
+      .catch(function(){ mcError('could not load Model Config'); });
+  });
+  mcPanel.addEventListener('click', function(ev){
+    if(ev.target.id === 'mc-close'){ mcPanel.hidden = true; return; }
+    var btn = ev.target.closest('[data-mc-test],[data-mc-edit-model],[data-mc-del-model],[data-mc-edit-cred],[data-mc-del-cred],[data-mc-agent-save]');
+    if(!btn) return;
+    var fd;
+    if(btn.dataset.mcTest){
+      fd = new FormData(); fd.append('id', btn.dataset.id); fd.append('kind', btn.dataset.mcTest);
+      mcPost(INTAKE_CONFIG.modelConfigModelTestUrl, fd);
+    }else if(btn.dataset.mcEditModel !== undefined){
+      var m = mcPayload().models.filter(function(x){ return String(x.id)===btn.dataset.mcEditModel; })[0];
+      // the form field is "credential"; the payload carries credential_id
+      mcFill(X('#mc-model-form'), m ? {
+        id:m.id, name:m.name, model_id:m.model_id, base_url:m.base_url,
+        credential:(m.credential_id == null ? '' : String(m.credential_id)),
+        is_active:m.is_active,
+      } : null, 'id');
+    }else if(btn.dataset.mcEditCred !== undefined){
+      var c = mcPayload().credentials.filter(function(x){ return String(x.id)===btn.dataset.mcEditCred; })[0];
+      mcFill(X('#mc-cred-form'), c ? {id:c.id, name:c.name, provider:c.provider} : null, 'id');
+    }else if(btn.dataset.mcDelModel !== undefined){
+      if(!confirm('Delete this model? Agents linked to it keep their last mirrored string.')) return;
+      fd = new FormData(); fd.append('id', btn.dataset.mcDelModel);
+      mcPost(INTAKE_CONFIG.modelConfigModelDeleteUrl, fd);
+    }else if(btn.dataset.mcDelCred !== undefined){
+      if(!confirm('Delete this credential? Models using it fall back to the global key.')) return;
+      fd = new FormData(); fd.append('id', btn.dataset.mcDelCred);
+      mcPost(INTAKE_CONFIG.modelConfigCredDeleteUrl, fd);
+    }else if(btn.dataset.mcAgentSave !== undefined){
+      var agent = btn.dataset.mcAgentSave;
+      fd = new FormData();
+      fd.append('agent', agent);
+      fd.append('model_ref', mcPanel.querySelector('[data-mc-agent-model='+JSON.stringify(agent)+']').value || '');
+      fd.append('enabled', mcPanel.querySelector('[data-mc-agent-enabled='+JSON.stringify(agent)+']').checked ? 'true' : '');
+      mcPost(INTAKE_CONFIG.modelConfigAgentSaveUrl, fd);
+    }
+  });
+  mcPanel.addEventListener('submit', function(ev){
+    var form = ev.target.closest('form');
+    if(!form || !form.dataset.mcForm) return;
+    ev.preventDefault();
+    // form.id is NOT the id attribute — HTMLFormElement's named getter
+    // returns the <input name="id"> control, so routing reads a data attr.
+    var url = form.dataset.mcForm === 'model'
+      ? INTAKE_CONFIG.modelConfigModelSaveUrl
+      : INTAKE_CONFIG.modelConfigCredSaveUrl;
+    mcPost(url, new FormData(form));
+  });
+  mcPanel.addEventListener('click', function(ev){
+    if(ev.target.id === 'mc-model-cancel'){ mcFill(X('#mc-model-form'), null, 'id'); }
+    if(ev.target.id === 'mc-cred-cancel'){ mcFill(X('#mc-cred-form'), null, 'id'); }
+  });
+  [X('#mc-model-form'), X('#mc-cred-form')].forEach(function(f){ if(f){ f.dataset.addLabel = f.querySelector('button[type=submit]').textContent; } });
 
   X('#restart').addEventListener('click', function(){
     // [team-feedback fix] stop the previous job's live-update poll — only

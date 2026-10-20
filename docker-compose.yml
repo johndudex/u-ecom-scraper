@@ -63,6 +63,9 @@ services:
       LITELLM_BASE_URL: ${LITELLM_BASE_URL:-}
       LITELLM_API_KEY: ${LITELLM_API_KEY:-}
       LITELLM_ENABLED: ${LITELLM_ENABLED:-true}
+      # Model Credentials at-rest encryption (scraper.crypto) — Fernet key
+      # from .env; without it the credentials UI is fail-closed disabled.
+      MODEL_CONFIG_ENCRYPTION_KEY: ${MODEL_CONFIG_ENCRYPTION_KEY:-}
       DEBUG: "True"
       DJANGO_SETTINGS_MODULE: config.settings
       SECRET_KEY: dev-secret-key-change-in-production
@@ -114,6 +117,10 @@ services:
       LITELLM_BASE_URL: ${LITELLM_BASE_URL:-https://llm.johnjf.xyz/v1}
       LITELLM_API_KEY: ${LITELLM_API_KEY:-}
       LITELLM_ENABLED: ${LITELLM_ENABLED:-true}
+      # Routing seam decrypts per-endpoint credentials (agents/llm.py) —
+      # same key as the web process; rows with unreadable keys degrade to
+      # the global LITELLM_API_KEY (never break routing).
+      MODEL_CONFIG_ENCRYPTION_KEY: ${MODEL_CONFIG_ENCRYPTION_KEY:-}
       # canary 177-181 wall-clock lesson: per-invoke agent budget; .env sets 1800
       AGENT_INVOKE_TIMEOUT: ${AGENT_INVOKE_TIMEOUT:-900}
       # [wave-56b e2e] Activity-extension ceiling — _env_int (os.environ), NOT

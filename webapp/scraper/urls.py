@@ -1,6 +1,7 @@
 from django.urls import path
 
 from . import views
+from .api import model_config as api_model_config
 from .api import tokens as api_tokens
 
 urlpatterns = [
@@ -124,6 +125,13 @@ urlpatterns = [
     path("intake/jobs/", views.intake_jobs, name="intake_jobs"),
     path("intake/maintenance/", views.intake_maintenance, name="intake_maintenance"),
     path("intake/status/", views.intake_site_status, name="intake_site_status"),
+    path("intake/model-config/", api_model_config.panel, name="intake_model_config_panel"),
+    path("intake/model-config/models/save/", api_model_config.model_save, name="intake_model_config_model_save"),
+    path("intake/model-config/models/delete/", api_model_config.model_delete, name="intake_model_config_model_delete"),
+    path("intake/model-config/models/test/", api_model_config.model_test, name="intake_model_config_model_test"),
+    path("intake/model-config/credentials/save/", api_model_config.credential_save, name="intake_model_config_credential_save"),
+    path("intake/model-config/credentials/delete/", api_model_config.credential_delete, name="intake_model_config_credential_delete"),
+    path("intake/model-config/agents/save/", api_model_config.agent_save, name="intake_model_config_agent_save"),
     path("intake/tokens/", api_tokens.token_list, name="intake_token_list"),
     path("intake/tokens/create/", api_tokens.token_create, name="intake_token_create"),
     path("intake/tokens/<int:key_id>/revoke/", api_tokens.token_revoke, name="intake_token_revoke"),
