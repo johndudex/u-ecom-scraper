@@ -329,6 +329,7 @@ class TestModelConfigApi(TestCase):
             ("post", "credential_save"),
             ("post", "credential_delete"),
             ("post", "agent_save"),
+            ("post", "fetch_models"),
         ]:
             with self.subTest(name):
                 resp = self._req(method, name, user=pleb)
@@ -554,3 +555,226 @@ class TestModelConfigApi(TestCase):
         result = mc.last_tests["call"]
         self.assertFalse(result["ok"])
         self.assertIn("credential", result["detail"])
+
+
+class TestFetchModels(TestCase):
+    """LiteLLM-style add-model: pull the LIVE /models list from the row's
+    own endpoint + credential (pre-save), so the admin picks instead of
+    typing. Key material never appears in any response."""
+
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.user = _superuser()
+
+    def _req(self, data, user=None):
+        from scraper.api import model_config as api_mc
+
+        url = reverse("intake_model_config_fetch_models")
+        request = self.factory.post(url, data)
+        request.user = user or self.user
+        request.headers = {"x-requested-with": "XMLHttpRequest"}
+        return api_mc.fetch_models(request)
+
+    @staticmethod
+    def _fake_models_response(ids):
+        body = json.dumps({"data": [{"id": i} for i in ids]}).encode()
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return body
+
+        return _Resp()
+
+    def test_returns_live_model_ids(self):
+        with mock.patch(
+            "scraper.api.model_config.urlopen",
+            return_value=self._fake_models_response(["m/b", "m/a"]),
+        ) as up:
+            with override_settings(LITELLM_BASE_URL=""):
+                resp = self._req({"base_url": "https://p.example/v1"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(json.loads(resp.content)["models"], ["m/b", "m/a"])
+        req = up.call_args.args[0]
+        self.assertTrue(req.full_url.startswith("https://p.example/v1/models"))
+
+    def test_credential_key_used_and_never_echoed(self):
+        cred = _make_credential(name="zai")
+        with _env_key():
+            with mock.patch(
+                "scraper.api.model_config.urlopen",
+                return_value=self._fake_models_response(["m1"]),
+            ) as up:
+                resp = self._req(
+                    {"base_url": "https://z.example/v4",
+                     "credential": str(cred.pk)}
+                )
+        self.assertEqual(resp.status_code, 200)
+        auth = up.call_args.args[0].headers["Authorization"]
+        self.assertTrue(auth.startswith("Bearer "))
+        self.assertNotIn("sk-test", resp.content.decode())
+
+    def test_http_error_carries_status_code_only(self):
+        def boom(req, timeout=None):
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "nope", {}, None
+            )
+
+        with mock.patch("scraper.api.model_config.urlopen", boom):
+            resp = self._req({"base_url": "https://secret-host.example/v1"})
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(json.loads(resp.content)["error"], "HTTP 401 fetching /models")
+        self.assertNotIn("secret-host", resp.content.decode())
+
+    def test_transport_error_carries_class_only(self):
+        def boom(req, timeout=None):
+            raise urllib.error.URLError("secret-host-unreachable")
+
+        with mock.patch("scraper.api.model_config.urlopen", boom):
+            resp = self._req({"base_url": "https://secret-host.example/v1"})
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(json.loads(resp.content)["error"], "fetch failed: URLError")
+
+    def test_blank_url_without_global_fallback_is_400(self):
+        with override_settings(LITELLM_BASE_URL=""):
+            resp = self._req({"base_url": ""})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_global_key_fallback_when_no_credential(self):
+        """No credential picked → the global LITELLM_API_KEY authenticates
+        the fetch (same resolution as model_test), and the key value never
+        reaches the response."""
+        with override_settings(LITELLM_API_KEY="sk-global-fetch-key"):
+            with mock.patch(
+                "scraper.api.model_config.urlopen",
+                return_value=self._fake_models_response(["m1"]),
+            ) as up:
+                resp = self._req({"base_url": "https://p.example/v1"})
+        self.assertEqual(resp.status_code, 200)
+        auth = up.call_args.args[0].headers["Authorization"]
+        self.assertTrue(auth.startswith("Bearer "))
+        self.assertNotIn("sk-global-fetch-key", resp.content.decode())
+
+    def test_global_proxy_used_when_form_url_blank(self):
+        with override_settings(LITELLM_BASE_URL="https://proxy.example/v1"):
+            with mock.patch(
+                "scraper.api.model_config.urlopen",
+                return_value=self._fake_models_response(["m1"]),
+            ) as up:
+                resp = self._req({"base_url": ""})
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(
+            up.call_args.args[0].full_url.startswith("https://proxy.example/v1/models")
+        )
+
+    def test_unknown_credential_is_404(self):
+        resp = self._req({"base_url": "https://p.example/v1", "credential": "99999"})
+        self.assertEqual(resp.status_code, 404)
+
+    def test_unreadable_credential_names_class_only(self):
+        cred = _make_credential(encrypted_key=b"tampered-token")
+        with _env_key():
+            resp = self._req(
+                {"base_url": "https://p.example/v1", "credential": str(cred.pk)}
+            )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("credential unreadable", json.loads(resp.content)["error"])
+
+
+class TestModelConfigPage(TestCase):
+    """The standalone /model-config/ page (panel removed from /intake)."""
+
+    def setUp(self):
+        self.factory = RequestFactory()
+
+    def _get(self, user):
+        from scraper.api import model_config as api_mc
+
+        request = self.factory.get("/model-config/")
+        request.user = user
+        return api_mc.page(request)
+
+    def test_anon_redirects_to_login(self):
+        from django.contrib.auth.models import AnonymousUser
+
+        resp = self._get(AnonymousUser())
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("login", resp["Location"])
+
+    def test_non_superuser_forbidden(self):
+        pleb = get_user_model().objects.create_user("pleb2", "p2@e.com", "pw")
+        self.assertEqual(self._get(pleb).status_code, 403)
+
+    def test_superuser_renders_tabs_and_action_urls(self):
+        resp = self._get(_superuser())
+        self.assertEqual(resp.status_code, 200)
+        body = resp.content.decode()
+        for fragment in (
+            'data-mc-tab="models"',
+            'data-mc-tab="credentials"',
+            'data-mc-tab="agents"',
+            'id="mc-body"',
+            'id="mc-fetch-models"',
+            reverse("intake_model_config_model_save"),
+            reverse("intake_model_config_fetch_models"),
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, body)
+
+
+class TestProviderAndStatusColumns(TestCase):
+    """LiteLLM-style table: provider + status derived for display (no new
+    stored fields — provider comes from the credential, else the URL host,
+    else 'global proxy')."""
+
+    def test_provider_from_credential_then_host_then_global(self):
+        from scraper.api import model_config as api_mc
+
+        cred = _make_credential(name="zai main", provider="zai")
+        _make_model_config(name="via cred", credential=cred)
+        _make_model_config(
+            name="via host", base_url="https://proxy.example/v1"
+        )
+        _make_model_config(name="plain", base_url="")
+        ctx = api_mc._panel_context()
+        providers = {m["name"]: m["provider"] for m in ctx["mc_models"]}
+        self.assertEqual(providers["via cred"], "zai")
+        self.assertEqual(providers["via host"], "proxy.example")
+        self.assertEqual(providers["plain"], "global proxy")
+
+    def test_status_from_last_tests(self):
+        from scraper.api import model_config as api_mc
+
+        _make_model_config(
+            name="healthy", last_tests={"call": {"ok": True}}
+        )
+        _make_model_config(
+            name="failing", last_tests={"call": {"ok": False}}
+        )
+        _make_model_config(name="untested", last_tests={})
+        ctx = api_mc._panel_context()
+        status = {m["name"]: m["status"] for m in ctx["mc_models"]}
+        self.assertEqual(status["healthy"], "healthy")
+        self.assertEqual(status["failing"], "failing")
+        self.assertEqual(status["untested"], "untested")
+
+    def test_panel_html_carries_status_badges(self):
+        _make_model_config(name="healthy row", last_tests={"call": {"ok": True}})
+        body = self._panel_html()
+        self.assertIn("healthy row", body)
+        self.assertIn("mc-status-healthy", body)
+
+    @staticmethod
+    def _panel_html():
+        from django.test import RequestFactory
+        from scraper.api import model_config as api_mc
+
+        request = RequestFactory().get("/intake/model-config/")
+        request.user = _superuser()
+        request.headers = {"x-requested-with": "XMLHttpRequest"}
+        return api_mc.panel(request).content.decode()

@@ -1,7 +1,9 @@
-"""Model Config backend for the /intake admin section (2026-10-20 reshape).
+"""Model Config backend — standalone admin page at /model-config/ (2026-10-22).
 
-The user's three flat things, one admin-only section (the INVERSE of the
-token manager's superuser refusal — here superuser is REQUIRED):
+The user's three flat things, now a dedicated page with LiteLLM-style
+working (tabs: Models · Credentials · Agents; fetch the live /models list
+from a row's endpoint+credential; provider + status columns). Superuser is
+REQUIRED (the INVERSE of the token manager's refusal — here it's the gate):
 - Models: model id + URL + optional credential + Test buttons (a real
   1-token call AND a /models allowlist check — the user asked for both)
 - Model Credentials: Fernet-at-rest provider keys (scraper.crypto; the
@@ -9,21 +11,28 @@ token manager's superuser refusal — here superuser is REQUIRED):
 - Agent Model Config: each agent picks a Model; the mirror save in
   AgentModelConfig keeps the runtime string the pipeline reads.
 
-Contract: every mutation re-renders the panel (the client swaps innerHTML
-and re-reads the json_script payload — delegated handlers in intake.html
-are bound once and survive re-injection); errors return JSON {"error"}.
-Key material NEVER appears in any response — hints are last-4, test
-failures record exception classes and status codes only.
+Contract: every mutation re-renders the body fragment (the client swaps
+innerHTML into #mc-body and re-reads the json_script payload — delegated
+handlers in model_config.html are bound once and survive re-injection);
+errors return JSON {"error"}. Key material NEVER appears in any response —
+hints are last-4, test/fetch failures record exception classes and status
+codes only.
 """
 from __future__ import annotations
 
 import json
 import time
 import urllib.error
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from django.conf import settings
-from django.http import HttpResponse, JsonResponse
+from django.contrib.auth.decorators import login_required
+from django.http import (
+    HttpResponse,
+    HttpResponseForbidden,
+    JsonResponse,
+)
 from django.shortcuts import render
 from django.views.decorators.http import require_http_methods
 
@@ -53,6 +62,22 @@ def _staff_ajax(fn):
     return wrap
 
 
+def _provider_label(mc: ModelConfig) -> str:
+    """Display-only provider: credential's provider string, else the URL
+    host, else the global proxy. Not a stored field."""
+    if mc.credential_id and mc.credential.provider:
+        return mc.credential.provider
+    if mc.base_url:
+        return urlparse(mc.base_url).netloc or mc.base_url
+    return "global proxy"
+
+
+def _status_label(last_tests: dict | None) -> str:
+    if not last_tests:
+        return "untested"
+    return "healthy" if any(r.get("ok") for r in last_tests.values()) else "failing"
+
+
 def _panel_context() -> dict:
     models = [
         {
@@ -63,6 +88,8 @@ def _panel_context() -> dict:
             "credential_id": m.credential_id,
             "is_active": m.is_active,
             "last_tests": m.last_tests or {},
+            "provider": _provider_label(m),
+            "status": _status_label(m.last_tests),
         }
         for m in ModelConfig.objects.select_related("credential")
     ]
@@ -120,6 +147,64 @@ def _panel_response(request) -> HttpResponse:
 @_staff_ajax
 def panel(request):
     return _panel_response(request)
+
+
+@login_required
+def page(request):
+    """Standalone /model-config/ page (the /intake drawer was removed)."""
+    if not request.user.is_superuser:
+        return HttpResponseForbidden("Model Config is admin-only.")
+    return render(request, "scraper/model_config.html", _panel_context())
+
+
+@require_http_methods(["POST"])
+@_staff_ajax
+def fetch_models(request):
+    """LiteLLM-style add-model: GET /models on the FORM's url + credential
+    (pre-save) and return the live id list. Errors carry status codes and
+    exception classes only — never URLs, headers, or key material."""
+    base = (
+        request.POST.get("base_url", "").strip()
+        or str(getattr(settings, "LITELLM_BASE_URL", "") or "")
+    ).rstrip("/")
+    if not base:
+        return JsonResponse(
+            {"error": "no base URL (form and LITELLM_BASE_URL both blank)"},
+            status=400,
+        )
+    headers = {}
+    cred_id = request.POST.get("credential", "").strip()
+    if cred_id:
+        cred = ModelCredential.objects.filter(pk=cred_id).first()
+        if not cred:
+            return JsonResponse({"error": "unknown credential"}, status=404)
+        try:
+            key = decrypt_secret(cred.encrypted_key)
+        except Exception as exc:  # noqa: BLE001 — the class IS the detail
+            return JsonResponse(
+                {"error": f"credential unreadable: {type(exc).__name__}"},
+                status=400,
+            )
+    else:
+        # Same resolution as model_test: no credential row → the global
+        # LITELLM_API_KEY authenticates the fetch.
+        key = str(getattr(settings, "LITELLM_API_KEY", "") or "")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = Request(f"{base}/models", headers=headers)
+    try:
+        with urlopen(req, timeout=30) as resp:  # noqa: S310 — admin-configured URL
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return JsonResponse(
+            {"error": f"HTTP {exc.code} fetching /models"}, status=502
+        )
+    except Exception as exc:  # noqa: BLE001 — the class IS the detail
+        return JsonResponse(
+            {"error": f"fetch failed: {type(exc).__name__}"}, status=502
+        )
+    ids = [str(m.get("id")) for m in payload.get("data", []) if m.get("id")]
+    return JsonResponse({"models": ids})
 
 
 @require_http_methods(["POST"])
