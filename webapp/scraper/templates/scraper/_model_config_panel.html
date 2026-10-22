@@ -85,7 +85,9 @@
     <label class="mc-grow">Name <input type="text" name="name" placeholder="GLM 5.3 flash (proxy)"></label>
     <label class="mc-grow">Model id <input type="text" name="model_id" list="mc-catalog" placeholder="openrouter/z-ai/glm-5.3-flash"></label>
     <datalist id="mc-catalog">{% for cid in mc_catalog %}<option value="{{ cid }}"></option>{% endfor %}</datalist>
-    <label class="mc-grow">URL <input type="text" name="base_url" placeholder="blank = global proxy"></label>
+    <label class="mc-grow">URL <input type="text" name="base_url" list="mc-endpoints" placeholder="blank = global proxy">
+      <datalist id="mc-endpoints">{% for u in mc_endpoint_hints %}<option value="{{ u }}"></option>{% endfor %}</datalist>
+    </label>
     <label>Credential
       <select name="credential">
         <option value="">(global LITELLM_API_KEY)</option>

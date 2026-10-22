@@ -338,6 +338,37 @@ class TestModelConfigApi(TestCase):
         resp = self._req("get", "panel", ajax=False)
         self.assertEqual(resp.status_code, 400)
 
+    def test_endpoint_hints_known_urls_first(self):
+        """URL picker hints: global LiteLLM proxy first, then ZAI direct;
+        trailing slashes stripped."""
+        from scraper.api import model_config as api_mc
+
+        with override_settings(
+            LITELLM_BASE_URL="https://proxy.example/v1/",
+            ZAI_BASE_URL="https://zai.example/v4/",
+        ):
+            hints = api_mc._panel_context()["mc_endpoint_hints"]
+        self.assertEqual(hints, ["https://proxy.example/v1", "https://zai.example/v4"])
+
+    def test_endpoint_hints_dedupe_and_skip_blank(self):
+        from scraper.api import model_config as api_mc
+
+        with override_settings(
+            LITELLM_BASE_URL="https://same.example/v1", ZAI_BASE_URL=""
+        ):
+            hints = api_mc._panel_context()["mc_endpoint_hints"]
+        self.assertEqual(hints, ["https://same.example/v1"])
+
+    def test_panel_html_carries_endpoint_datalist(self):
+        with override_settings(
+            LITELLM_BASE_URL="https://proxy.example/v1",
+            ZAI_BASE_URL="https://zai.example/v4",
+        ):
+            body = self._req("get", "panel").content.decode()
+        self.assertIn('list="mc-endpoints"', body)
+        self.assertIn("https://proxy.example/v1", body)
+        self.assertIn("https://zai.example/v4", body)
+
     def test_panel_renders_rows_but_never_the_key(self):
         cred = _make_credential(name="zai main")
         _make_model_config(name="GLM direct", credential=cred)

@@ -91,6 +91,11 @@ def _panel_context() -> dict:
     except EncryptionNotConfigured as exc:
         encryption_ready = False
         setup_message = str(exc)
+    hints = []
+    for attr in ("LITELLM_BASE_URL", "ZAI_BASE_URL"):
+        url = str(getattr(settings, attr, "") or "").strip().rstrip("/")
+        if url and url not in hints:
+            hints.append(url)
     return {
         "mc_models": models,
         "mc_credentials": credentials,
@@ -98,6 +103,9 @@ def _panel_context() -> dict:
         "mc_catalog": fetch_model_catalog(),
         "mc_encryption_ready": encryption_ready,
         "mc_setup_message": setup_message,
+        # URL picker suggestions for the model form's base_url — the two
+        # known endpoints; any other value stays free-text.
+        "mc_endpoint_hints": hints,
         # Client-side edit-fill data (json_script keeps it XSS-safe); the
         # tables themselves are server-rendered.
         "mc_payload": {"models": models, "credentials": credentials},
