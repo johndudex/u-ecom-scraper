@@ -3,23 +3,40 @@
 {% block page_title %}Model Config · Scraper Console{% endblock %}
 
 {% block content %}
+<style>
+  /* Page chrome per DESIGN.md: 22px/600 title, secondary subtitle,
+     segmented-control tabs (void trough, raised active segment, accent text). */
+  #model-config-page .mc-head h2{margin:0; font-size:22px; font-weight:600; color:#F1F5F9;
+    letter-spacing:-0.01em;}
+  #model-config-page .mc-sub{color:#94A3B8; font-size:13px; margin:4px 0 0;}
+  #model-config-page #mc-tabs{display:inline-flex; gap:2px; background:#0B0F17;
+    border:1px solid #1E293B; border-radius:8px; padding:3px; margin-bottom:16px;}
+  #model-config-page .mc-tab{appearance:none; border:none; background:transparent; color:#94A3B8;
+    font-size:12.5px; font-weight:600; font-family:inherit; padding:6px 16px; border-radius:6px;
+    cursor:pointer; transition:background-color 150ms ease, color 150ms ease;}
+  #model-config-page .mc-tab:hover{color:#F1F5F9;}
+  /* active (even hovered — the pointer rests on a just-clicked tab) stays
+     raised + accent; declared after :hover and at higher specificity */
+  #model-config-page .mc-tab-active,
+  #model-config-page .mc-tab-active:hover{background:#1A2332; color:#22D3EE;}
+</style>
 <div id="model-config-page" class="max-w-5xl mx-auto" style="padding:20px 8px 48px;">
-  <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:14px;">
+  <div class="mc-head" style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:16px;">
     <div>
-      <h2 style="margin:0; font-size:18px; font-weight:700;">Model Config</h2>
-      <p class="mc-sub" style="color:#64748B; font-size:12.5px; margin:2px 0 0;">
+      <h2>Model Config</h2>
+      <p class="mc-sub">
         Models (id + URL + credential), credentials, and which model each agent uses.
         Routing picks changes up at the next phase — no restart.
       </p>
     </div>
-    <a class="btn btn-ghost btn-sm" href="{% url 'intake' %}">← Back to intake</a>
+    <a class="btn btn-secondary mc-btn-sm" style="flex-shrink:0; margin-left:16px;" href="{% url 'intake' %}">← Back to intake</a>
   </div>
 
   {# Tab chrome lives in the page; the fragment's panes are re-shown after every action re-render by mcApplyTab(). #}
-  <div id="mc-tabs" style="display:flex; gap:4px; border-bottom:1px solid #E2E8F0; margin-bottom:14px;">
-    <button type="button" class="btn btn-ghost btn-sm mc-tab" data-mc-tab="models">Models</button>
-    <button type="button" class="btn btn-ghost btn-sm mc-tab" data-mc-tab="credentials">Credentials</button>
-    <button type="button" class="btn btn-ghost btn-sm mc-tab" data-mc-tab="agents">Agents</button>
+  <div id="mc-tabs" role="tablist">
+    <button type="button" class="mc-tab mc-tab-active" data-mc-tab="models" role="tab">Models</button>
+    <button type="button" class="mc-tab" data-mc-tab="credentials" role="tab">Credentials</button>
+    <button type="button" class="mc-tab" data-mc-tab="agents" role="tab">Agents</button>
   </div>
 
   <div id="mc-body">{% include "scraper/_model_config_panel.html" %}</div>
@@ -50,12 +67,7 @@
     var activeTab = 'models';
     function mcApplyTab(){
       document.querySelectorAll('.mc-tab').forEach(function(t){
-        var active = t.dataset.mcTab === activeTab;
-        // dark text on the light chip — the ghost button's default white
-        // text is unreadable on #E0E7FF
-        t.style.background = active ? '#E0E7FF' : '';
-        t.style.color = active ? '#1E293B' : '';
-        t.style.fontWeight = active ? '700' : '';
+        t.classList.toggle('mc-tab-active', t.dataset.mcTab === activeTab);
       });
       BODY.querySelectorAll('[data-mc-pane]').forEach(function(p){
         p.hidden = p.dataset.mcPane !== activeTab;

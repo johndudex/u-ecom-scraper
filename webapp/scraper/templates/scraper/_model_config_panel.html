@@ -1,45 +1,72 @@
-{# Model Config body fragment: tab panes (Models · Credentials · Agents), re-rendered by every action; the /model-config/ page swaps it into #mc-body. LiteLLM-style: provider + status columns, live "Fetch models" dropdown. Pure HTML, no scripts (handlers are delegated in model_config.html). Django gotcha: a short comment cannot span lines and cannot contain nested comment markers. #}
+{# Model Config body fragment: tab panes (Models · Credentials · Agents), re-rendered by every action; the /model-config/ page swaps it into #mc-body. LiteLLM-style: provider + status columns, live "Fetch models" dropdown. Styled per DESIGN.md (dark panels, semantic status, mono data). Pure HTML, no scripts (handlers are delegated in model_config.html). Django gotcha: a short comment cannot span lines and cannot contain nested comment markers. #}
 <style>
-  /* The card is self-contained LIGHT (the approved panel look): the global
-     theme is dark and styles th/td/buttons globally, so every one of those
-     is explicitly overridden inside the card. */
-  #model-config-page .mc-card{border:1px solid #E2E8F0; border-radius:8px; margin-bottom:14px;
-    overflow-x:auto; overflow-y:hidden; background:#fff; color:#0F172A;}
-  #model-config-page .mc-card h4{margin:0; padding:8px 12px; font-size:12px; font-weight:700;
-    text-transform:uppercase; letter-spacing:.06em; color:#475569; background:#F8FAFC;
-    border-bottom:1px solid #E2E8F0; display:flex; justify-content:space-between; align-items:center;}
-  #model-config-page table{width:100%; border-collapse:collapse; font-size:12.8px; color:#0F172A;}
-  #model-config-page th{padding:6px 10px; text-align:left; color:#64748B; font-weight:600;
-    background:#fff; border-bottom:1px solid #EEF2F7; white-space:nowrap;}
-  #model-config-page td{padding:6px 10px; border-bottom:1px solid #F4F6FA; vertical-align:middle;
-    background:#fff; max-width:none; overflow:visible; white-space:normal;}
+  /* Design-system surfaces: bg-base cards on the void page, bg-raised table
+     heads/hover, semantic status colors, mono for ids/URLs. No shadows, no
+     gradients (DESIGN.md "What NOT to do"). */
+  #model-config-page .mc-card{border:1px solid #1E293B; border-radius:8px; margin-bottom:16px;
+    overflow-x:auto; overflow-y:hidden; background:#111827;}
+  #model-config-page .mc-card h4{margin:0; padding:11px 14px; font-size:11.5px; font-weight:600;
+    text-transform:uppercase; letter-spacing:.08em; color:#94A3B8; background:#151F31;
+    border-bottom:1px solid #1E293B; display:flex; justify-content:space-between; align-items:center; gap:12px;}
+  #model-config-page .mc-hint{font-weight:500; text-transform:none; letter-spacing:0;
+    color:#64748B; font-size:11.5px; white-space:nowrap;}
+  #model-config-page table{width:100%; border-collapse:collapse; font-size:13px; color:#F1F5F9;}
+  #model-config-page th{padding:8px 12px; text-align:left; color:#94A3B8; font-size:10.5px;
+    font-weight:600; text-transform:uppercase; letter-spacing:.08em; background:#1A2332;
+    border-bottom:1px solid #1E293B; white-space:nowrap;}
+  #model-config-page td{padding:10px 12px; border-bottom:1px solid #1E293B; vertical-align:middle;
+    max-width:none; overflow:visible; white-space:normal;}
+  #model-config-page tbody tr:hover td{background:#1A2332;}
   #model-config-page tr:last-child td{border-bottom:none;}
-  #model-config-page .mc-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#334155;}
-  #model-config-page .mc-muted{color:#94A3B8;}
-  #model-config-page .mc-form{display:flex; flex-wrap:wrap; gap:8px; padding:10px 12px;
-    border-top:1px solid #EEF2F7; background:#FCFDFE; align-items:flex-end;}
-  #model-config-page .mc-form label{display:flex; flex-direction:column; gap:3px; font-size:11px;
-    font-weight:600; color:#64748B; text-transform:uppercase; letter-spacing:.04em;}
+  #model-config-page .mc-mono{font-family:'JetBrains Mono',Consolas,monospace; font-size:12px; color:#E2E8F0;}
+  #model-config-page .mc-muted{color:#64748B;}
+  #model-config-page .mc-actions{text-align:right; white-space:nowrap;}
+  #model-config-page .mc-actions .btn + .btn{margin-left:6px;}
+  #model-config-page .mc-btn-sm{padding:5px 11px; font-size:12px; border-radius:6px;}
+  #model-config-page td select{font-size:12.5px; padding:6px 9px; border:1px solid #2D3B50;
+    border-radius:7px; background:#111827; color:#F1F5F9;}
+  #model-config-page td input[type=checkbox]{accent-color:#22D3EE; width:15px; height:15px;}
+
+  #model-config-page .mc-status{display:inline-block; border-radius:99px; padding:2px 9px;
+    font-family:'JetBrains Mono',Consolas,monospace; font-size:11px; font-weight:500;
+    text-transform:capitalize; white-space:nowrap;}
+  #model-config-page .mc-status-healthy{color:#34D399; background:rgba(52,211,153,.12);
+    border:1px solid rgba(52,211,153,.25);}
+  #model-config-page .mc-status-failing{color:#F87171; background:rgba(248,113,113,.12);
+    border:1px solid rgba(248,113,113,.25);}
+  #model-config-page .mc-status-untested{color:#94A3B8; background:#1A2332; border:1px solid #2D3B50;}
+  #model-config-page .badge-ok,#model-config-page .badge-bad{display:inline-block; border-radius:99px;
+    padding:1px 8px; font-family:'JetBrains Mono',Consolas,monospace; font-size:10.5px;
+    margin-left:6px; white-space:nowrap;}
+  #model-config-page .badge-ok{color:#34D399; background:rgba(52,211,153,.1);}
+  #model-config-page .badge-bad{color:#F87171; background:rgba(248,113,113,.1);}
+
+  #model-config-page .mc-form{display:flex; flex-wrap:wrap; gap:10px; padding:12px 14px;
+    border-top:1px solid #1E293B; background:#0B0F17; align-items:flex-end;}
+  #model-config-page .mc-form label{display:flex; flex-direction:column; gap:4px; font-size:10.5px;
+    font-weight:600; color:#94A3B8; text-transform:uppercase; letter-spacing:.06em;}
   #model-config-page .mc-form input[type=text],#model-config-page .mc-form input[type=password],#model-config-page .mc-form select{
-    font-size:12.8px; padding:6px 8px; border:1px solid #CBD5E1; border-radius:6px; min-width:120px;
-    background:#fff; color:#0F172A;}
-  #model-config-page .mc-form .mc-grow{flex:1 1 180px;}
-  /* Global .btn-ghost is light-text-on-dark — unreadable on the white card. */
-  #model-config-page .mc-card .btn-ghost{color:#334155; background:#fff; border:1px solid #CBD5E1;}
-  #model-config-page .badge-ok{color:#166534; background:#DCFCE7; border:1px solid #BBF7D0;
-    border-radius:99px; padding:1px 8px; font-size:11px; white-space:nowrap;}
-  #model-config-page .badge-bad{color:#991B1B; background:#FEE2E2; border:1px solid #FECACA;
-    border-radius:99px; padding:1px 8px; font-size:11px; white-space:nowrap;}
-  #model-config-page .mc-status{display:inline-block; border-radius:99px; padding:1px 8px;
-    font-size:11px; font-weight:600; text-transform:capitalize; white-space:nowrap;}
-  #model-config-page .mc-status-healthy{color:#166534; background:#DCFCE7; border:1px solid #BBF7D0;}
-  #model-config-page .mc-status-failing{color:#991B1B; background:#FEE2E2; border:1px solid #FECACA;}
-  #model-config-page .mc-status-untested{color:#475569; background:#F1F5F9; border:1px solid #E2E8F0;}
-  #model-config-page .mc-error{display:none; margin:0 0 10px; padding:8px 12px; border-radius:8px;
-    background:#FEE2E2; color:#991B1B; border:1px solid #FECACA; font-size:12.8px;}
-  #model-config-page .mc-banner{margin:0 0 12px; padding:8px 12px; border-radius:8px;
-    background:#FEF3C7; color:#92400E; border:1px solid #FDE68A; font-size:12.8px;}
-  #model-config-page .mc-fetch-line{display:flex; align-items:center; gap:6px;}
+    font-size:13px; padding:7px 10px; border:1px solid #2D3B50; border-radius:7px; min-width:130px;
+    background:#111827; color:#F1F5F9; font-family:inherit;}
+  #model-config-page .mc-form input:focus,#model-config-page .mc-form select:focus{outline:none;
+    border-color:#22D3EE; box-shadow:0 0 0 3px rgba(34,211,238,.15);}
+  #model-config-page .mc-form select option{background:#111827; color:#F1F5F9;}
+  #model-config-page .mc-grow{flex:1 1 190px;}
+  /* The checkbox + primary action + cancel move as ONE group (margin-left:auto
+     pins the group to the row end) — no orphaned controls on wrap. */
+  #model-config-page .mc-form-actions{display:flex; align-items:center; gap:8px;
+    margin-left:auto; padding-bottom:8px;}
+  #model-config-page .mc-form label.mc-check{flex-direction:row; align-items:center; gap:6px;
+    text-transform:none; letter-spacing:0; font-size:12px; font-weight:500; color:#94A3B8;}
+  #model-config-page .mc-check input{accent-color:#22D3EE; width:14px; height:14px;}
+  #model-config-page .mc-fetch-line{display:flex; align-items:center; gap:8px; padding-bottom:8px;}
+  #model-config-page .mc-fetch-line .mc-btn-sm{white-space:nowrap;}
+  #model-config-page #mc-fetch-status{font-size:12px;}
+
+  #model-config-page .mc-error{display:none; margin:0 0 12px; padding:9px 12px; border-radius:8px;
+    background:rgba(248,113,113,.12); color:#F87171; border:1px solid rgba(248,113,113,.3); font-size:13px;}
+  #model-config-page .mc-banner{margin:0 0 14px; padding:9px 12px; border-radius:8px;
+    background:rgba(251,191,36,.12); color:#FBBF24; border:1px solid rgba(251,191,36,.3); font-size:13px;}
   /* Global .btn display rules beat the UA [hidden]{display:none} — keep the
      add-mode Cancel buttons and inactive tab panes actually hidden. */
   #model-config-page [hidden]{display:none !important;}
@@ -53,7 +80,7 @@
 
 <div class="mc-pane" data-mc-pane="models">
 <div class="mc-card">
-  <h4><span>Models</span><span class="mc-muted" style="text-transform:none;letter-spacing:0" title="blank URL = global LiteLLM proxy · blank credential = global LITELLM_API_KEY">blank URL = global proxy</span></h4>
+  <h4><span>Models</span><span class="mc-hint" title="blank URL = global LiteLLM proxy · blank credential = global LITELLM_API_KEY">blank URL = global proxy</span></h4>
   <table>
     <thead><tr><th>Name</th><th>Provider</th><th>Model id</th><th>URL</th><th>Credential</th><th>Active</th><th>Status</th><th></th></tr></thead>
     <tbody>
@@ -64,16 +91,16 @@
         <td class="mc-mono">{{ m.model_id }}</td>
         <td class="mc-mono">{% if m.base_url %}{{ m.base_url }}{% else %}<span class="mc-muted">global proxy</span>{% endif %}</td>
         <td>{% if m.credential_id %}{% for c in mc_credentials %}{% if c.id == m.credential_id %}{{ c.name }} <span class="mc-mono">{{ c.key_hint }}</span>{% endif %}{% endfor %}{% else %}<span class="mc-muted">global key</span>{% endif %}</td>
-        <td>{% if m.is_active %}✓{% else %}<span class="mc-muted">off</span>{% endif %}</td>
+        <td>{% if m.is_active %}<span style="color:#34D399">✓</span>{% else %}<span class="mc-muted">off</span>{% endif %}</td>
         <td style="white-space:normal">
           <span class="mc-status mc-status-{{ m.status }}">{{ m.status }}</span>
           {% for kind, r in m.last_tests.items %}{% if r.ok %}<span class="badge-ok" title="{{ r.detail }}">{{ kind }} ✓ {{ r.ms }}ms</span>{% else %}<span class="badge-bad" title="{{ r.detail }}">{{ kind }} ✗</span>{% endif %} {% endfor %}
         </td>
-        <td style="text-align:right">
-          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-test="call" data-id="{{ m.id }}" title="Send a real 1-token completion with this row's URL + credential">Test call</button>
-          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-test="models" data-id="{{ m.id }}" title="GET /models and check the id is in the allowlist">Test /models</button>
-          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-edit-model="{{ m.id }}">Edit</button>
-          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-del-model="{{ m.id }}">Delete</button>
+        <td class="mc-actions">
+          <button type="button" class="btn btn-secondary mc-btn-sm" data-mc-test="call" data-id="{{ m.id }}" title="Send a real 1-token completion with this row's URL + credential">Test call</button>
+          <button type="button" class="btn btn-secondary mc-btn-sm" data-mc-test="models" data-id="{{ m.id }}" title="GET /models and check the id is in the allowlist">Test /models</button>
+          <button type="button" class="btn btn-secondary mc-btn-sm" data-mc-edit-model="{{ m.id }}">Edit</button>
+          <button type="button" class="btn btn-danger mc-btn-sm" data-mc-del-model="{{ m.id }}">Delete</button>
         </td>
       </tr>
       {% empty %}
@@ -88,7 +115,7 @@
       <datalist id="mc-model-ids">{% for cid in mc_catalog %}<option value="{{ cid }}"></option>{% endfor %}</datalist>
     </label>
     <span class="mc-fetch-line">
-      <button type="button" class="btn btn-ghost btn-sm" id="mc-fetch-models" title="GET /models on this form's URL + credential and fill the dropdown">Fetch models</button>
+      <button type="button" class="btn btn-secondary mc-btn-sm" id="mc-fetch-models" title="GET /models on this form's URL + credential and fill the dropdown">Fetch models</button>
       <span id="mc-fetch-status" class="mc-muted"></span>
     </span>
     <label class="mc-grow">URL <input type="text" name="base_url" list="mc-endpoints" placeholder="blank = global proxy">
@@ -100,16 +127,18 @@
         {% for c in mc_credentials %}<option value="{{ c.id }}">{{ c.name }} {{ c.key_hint }}</option>{% endfor %}
       </select>
     </label>
-    <label style="flex-direction:row; align-items:center; gap:5px; text-transform:none"><input type="checkbox" name="is_active" checked> active</label>
-    <button type="submit" class="btn btn-primary btn-sm">Add model</button>
-    <button type="button" class="btn btn-ghost btn-sm" id="mc-model-cancel" hidden>Cancel</button>
+    <span class="mc-form-actions">
+      <label class="mc-check"><input type="checkbox" name="is_active" checked> active</label>
+      <button type="submit" class="btn btn-primary mc-btn-sm">Add model</button>
+      <button type="button" class="btn btn-secondary mc-btn-sm" id="mc-model-cancel" hidden>Cancel</button>
+    </span>
   </form>
 </div>
 </div>
 
 <div class="mc-pane" data-mc-pane="credentials" hidden>
 <div class="mc-card">
-  <h4><span>Model Credentials</span><span class="mc-muted" style="text-transform:none;letter-spacing:0" title="encrypted at rest (Fernet) · shown last-4 only · optionally used by models">Fernet-encrypted · last-4 only</span></h4>
+  <h4><span>Model Credentials</span><span class="mc-hint" title="encrypted at rest (Fernet) · shown last-4 only · optionally used by models">Fernet-encrypted · last-4 only</span></h4>
   <table>
     <thead><tr><th>Name</th><th>Provider</th><th>Key</th><th></th></tr></thead>
     <tbody>
@@ -118,9 +147,9 @@
         <td><strong>{{ c.name }}</strong></td>
         <td>{% if c.provider %}{{ c.provider }}{% else %}<span class="mc-muted">—</span>{% endif %}</td>
         <td class="mc-mono">{{ c.key_hint }}</td>
-        <td style="text-align:right">
-          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-edit-cred="{{ c.id }}">Edit</button>
-          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-del-cred="{{ c.id }}">Delete</button>
+        <td class="mc-actions">
+          <button type="button" class="btn btn-secondary mc-btn-sm" data-mc-edit-cred="{{ c.id }}">Edit</button>
+          <button type="button" class="btn btn-danger mc-btn-sm" data-mc-del-cred="{{ c.id }}">Delete</button>
         </td>
       </tr>
       {% empty %}
@@ -133,15 +162,17 @@
     <label class="mc-grow">Name <input type="text" name="name" placeholder="zai main"></label>
     <label>Provider <input type="text" name="provider" placeholder="zai"></label>
     <label class="mc-grow">API key <input type="password" name="key" placeholder="paste key — never shown again" {% if not mc_encryption_ready %}disabled{% endif %}></label>
-    <button type="submit" class="btn btn-primary btn-sm">Add credential</button>
-    <button type="button" class="btn btn-ghost btn-sm" id="mc-cred-cancel" hidden>Cancel</button>
+    <span class="mc-form-actions">
+      <button type="submit" class="btn btn-primary mc-btn-sm">Add credential</button>
+      <button type="button" class="btn btn-secondary mc-btn-sm" id="mc-cred-cancel" hidden>Cancel</button>
+    </span>
   </form>
 </div>
 </div>
 
 <div class="mc-pane" data-mc-pane="agents" hidden>
 <div class="mc-card">
-  <h4><span>Agent Model Config</span><span class="mc-muted" style="text-transform:none;letter-spacing:0" title="which model each agent uses · off = env default">off = env default</span></h4>
+  <h4><span>Agent Model Config</span><span class="mc-hint" title="which model each agent uses · off = env default">off = env default</span></h4>
   <table>
     <thead><tr><th>Agent</th><th>Model</th><th>Enabled</th><th>Effective string</th><th></th></tr></thead>
     <tbody>
@@ -156,8 +187,8 @@
         </td>
         <td><input type="checkbox" data-mc-agent-enabled="{{ a.agent }}" {% if a.enabled %}checked{% endif %}></td>
         <td class="mc-mono">{% if a.model %}{{ a.model }}{% else %}<span class="mc-muted">(env)</span>{% endif %}</td>
-        <td style="text-align:right">
-          <button type="button" class="btn btn-ghost btn-sm mc-switch" data-mc-agent-save="{{ a.agent }}">Save</button>
+        <td class="mc-actions">
+          <button type="button" class="btn btn-primary mc-btn-sm" data-mc-agent-save="{{ a.agent }}">Save</button>
         </td>
       </tr>
       {% endfor %}
