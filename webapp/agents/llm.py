@@ -377,18 +377,16 @@ def _is_litellm_model(model: str) -> bool:
 
 def _model_route(model: str) -> tuple[str, str]:
     """Registry override from the Models registry (Model Config section,
-    2026-10-20 reshape): (base_url, api_key) of the ACTIVE ModelConfig whose
-    runtime id matches — "" values → the caller falls back to the global
-    proxy URL / global LITELLM_API_KEY (or, for unregistered bare ids, the
-    legacy Z.AI branch).
-
-    litellm-prefixed ids match PROXY rows (base_url blank); bare ids match
-    DIRECT rows (base_url set). The key comes from the row's credential
-    (Fernet-decrypted from MODEL_CONFIG_ENCRYPTION_KEY); a missing or
-    unreadable credential → "" → the global key. Degrades to ("", "") on ANY
-    failure — the registry is a routing nicety and must never take routing
-    down. One indexed read per get_llm call (agent-build cadence, same as
-    resolve_agent_model)."""
+    2026-10-20 reshape; every row URL'd since 0054): (base_url, api_key) of
+    the ACTIVE ModelConfig whose runtime id matches. Bare ids match the
+    URL'd rows (the norm); legacy "litellm/…"-prefixed strings still match
+    blank-URL rows (pre-0054 mirrors) — "" values → the caller's branch
+    fallbacks. The key comes from the row's credential (Fernet-decrypted
+    from MODEL_CONFIG_ENCRYPTION_KEY); a missing or unreadable credential →
+    "" → the caller pairs the row's URL with the env LITELLM_API_KEY.
+    Degrades to ("", "") on ANY failure — the registry is a routing nicety
+    and must never take routing down. One indexed read per get_llm call
+    (agent-build cadence, same as resolve_agent_model)."""
     try:
         # function-level import (module must stay importable before the app
         # registry is populated — same contract as resolve_agent_model).
@@ -429,30 +427,41 @@ def _model_route(model: str) -> tuple[str, str]:
 def _provider_for(model: str) -> tuple[str, str, str]:
     """Resolve (base_url, api_key, model_name_to_send) for a model.
 
-    LiteLLM-prefixed models route to ``LITELLM_BASE_URL`` with the prefix
-    stripped client-side (the breaker key stays the FULL configured string —
-    see ``ClassifiedRetryChatOpenAI._breaker_key`` — so record and lookup can
-    never diverge). Everything else goes to Z.AI unchanged.
+    A registry row's own URL wins outright, and its key is ITS credential or
+    the env ``LITELLM_API_KEY`` — never another provider's branch key (the
+    row's URL and key must pair). Legacy LiteLLM-prefixed strings without a
+    URL'd row route to ``LITELLM_BASE_URL`` with the prefix stripped
+    client-side (the breaker key stays the FULL configured string — see
+    ``ClassifiedRetryChatOpenAI._breaker_key``). Everything unregistered goes
+    to Z.AI unchanged.
     """
     # ModelConfig registry override wins; blank/missing → each branch's
-    # legacy posture (proxy rows → global proxy URL + LITELLM key; direct
-    # rows and unregistered ids → Z.AI), unchanged from before the registry.
+    # legacy posture (legacy proxy rows → global proxy URL + LITELLM key;
+    # unregistered ids → Z.AI).
     base_override, key_override = _model_route(model)
+    if base_override:
+        name = model
+        if _is_litellm_model(model):
+            for p in _litellm_prefixes():
+                if model.startswith(p):
+                    name = model[len(p):]
+                    break
+        return (
+            base_override,
+            key_override or getattr(settings, "LITELLM_API_KEY", ""),
+            name,
+        )
     if _is_litellm_model(model):
         for p in _litellm_prefixes():
             if model.startswith(p):
                 return (
-                    base_override
-                    or getattr(settings, "LITELLM_BASE_URL", "https://llm.johnjf.xyz/v1"),
-                    key_override
-                    or getattr(settings, "LITELLM_API_KEY", ""),
+                    getattr(settings, "LITELLM_BASE_URL", "https://llm.johnjf.xyz/v1"),
+                    key_override or getattr(settings, "LITELLM_API_KEY", ""),
                     model[len(p):],
                 )
     return (
-        base_override
-        or getattr(settings, "ZAI_BASE_URL", "https://api.z.ai/api/coding/paas/v4/"),
-        key_override
-        or getattr(settings, "ZAI_API_KEY", ""),
+        getattr(settings, "ZAI_BASE_URL", "https://api.z.ai/api/coding/paas/v4/"),
+        getattr(settings, "ZAI_API_KEY", ""),
         model,
     )
 

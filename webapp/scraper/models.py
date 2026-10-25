@@ -1053,14 +1053,16 @@ class ModelCredential(models.Model):
 
 
 class ModelConfig(models.Model):
-    """A callable model: id + URL + optional credential (user spec item 1).
+    """A callable model: id + its OWN URL + optional credential.
 
-    ``model_id`` is the EXACT id ``base_url`` expects, typed verbatim (for a
-    proxy row that includes any vendor prefix the proxy routes on, e.g.
-    ``openrouter/z-ai/glm-5.3-flash``). ``base_url`` blank → the global
-    ``LITELLM_BASE_URL`` proxy, and ``runtime_model`` adds the app's
-    ``litellm/`` routing prefix. ``credential`` is optional — blank → the
-    global ``LITELLM_API_KEY``.
+    There is NO default/global endpoint: every row names the ``base_url`` it
+    is called at, and ``model_id`` is the EXACT id that URL expects, typed
+    verbatim (e.g. ``openrouter/z-ai/glm-5.3-flash`` behind the LiteLLM
+    proxy, ``glm-5.3`` at Z.AI direct). ``runtime_model`` is that bare id —
+    no routing prefix is ever prepended; ``agents.llm`` routes the id to the
+    row's own URL. ``credential`` is optional — blank → the env
+    ``LITELLM_API_KEY`` (the env-key fallback is deliberate; only the URL
+    default was removed).
 
     ``AgentModelConfig.model`` stays the single runtime string the pipeline
     reads (``agents.llm.resolve_agent_model`` is untouched) — selecting a
@@ -1071,24 +1073,24 @@ class ModelConfig(models.Model):
 
     name = models.CharField(
         max_length=100, unique=True,
-        help_text="Display name, e.g. GLM 5.3 flash (proxy).",
+        help_text="Display name, e.g. GLM 5.3 flash.",
     )
     model_id = models.CharField(
         max_length=200,
-        help_text="Exact model id this URL expects, e.g. "
-        "openrouter/z-ai/glm-5.3-flash (proxy) or glm-5.3 (direct).",
+        help_text="Exact model id this URL expects, sent verbatim — e.g. "
+        "openrouter/z-ai/glm-5.3-flash behind the LiteLLM proxy, glm-5.3 "
+        "at Z.AI direct.",
     )
     base_url = models.CharField(
-        max_length=300, blank=True, default="",
-        help_text="The model's API URL, e.g. https://api.z.ai/api/coding/"
-        "paas/v4. Leave blank to send it through the global LITELLM_BASE_URL "
-        "proxy (the id is then sent verbatim — include any vendor prefix the "
-        "proxy expects).",
+        max_length=300,
+        help_text="REQUIRED — the API URL this model is called at, e.g. "
+        "https://llm.johnjf.xyz/v1 or https://api.z.ai/api/coding/paas/v4. "
+        "There is no default URL.",
     )
     credential = models.ForeignKey(
         "ModelCredential", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="models",
-        help_text="Optional. Blank → the global LITELLM_API_KEY.",
+        help_text="Optional. Blank → the env LITELLM_API_KEY.",
     )
     is_active = models.BooleanField(default=True)
     last_tests = models.JSONField(
@@ -1107,19 +1109,9 @@ class ModelConfig(models.Model):
         return self.name
 
     @property
-    def _routing_prefix(self) -> str:
-        if self.base_url:
-            return ""  # direct row — the id is sent as-is
-        raw = getattr(settings, "LITELLM_MODEL_PREFIXES", "litellm/")
-        if isinstance(raw, str):
-            raw = raw.split(",")
-        prefixes = [p.strip() for p in raw if p.strip()]
-        return prefixes[0] if prefixes else "litellm/"
-
-    @property
     def runtime_model(self) -> str:
-        """The exact string handed to get_llm."""
-        return f"{self._routing_prefix}{self.model_id}"
+        """The exact string handed to get_llm: the model_id verbatim."""
+        return self.model_id
 
     def clean(self):
         if not self.model_id or self.model_id.split() != [self.model_id]:
@@ -1132,15 +1124,16 @@ class ModelConfig(models.Model):
                 raise ValidationError(
                     {"base_url": "Base URL must not contain whitespace."}
                 )
-        # "litellm/" (any configured prefix) is OUR routing marker — typing
-        # it into model_id would double-prefix the runtime string.
+        # "litellm/" (any configured prefix) is the pipeline's reserved
+        # routing marker — legacy mirrored strings start with it, so it can
+        # never be a real model id typed by the admin.
         raw = getattr(settings, "LITELLM_MODEL_PREFIXES", "litellm/")
         prefixes = raw.split(",") if isinstance(raw, str) else list(raw)
         for p in (x.strip() for x in prefixes):
             if p and self.model_id.startswith(p):
                 raise ValidationError(
                     {"model_id": f"Store the id WITHOUT the '{p}' routing "
-                     "prefix — proxy rows get it added automatically."}
+                     "prefix — the id is sent to this row's URL verbatim."}
                 )
 
     def save(self, *args, **kwargs):

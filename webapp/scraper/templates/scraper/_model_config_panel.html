@@ -84,7 +84,7 @@
 
 <div class="mc-pane" data-mc-pane="models">
 <div class="mc-card">
-  <h4><span>Models</span><span class="mc-hint" title="blank URL = global LiteLLM proxy · blank credential = global LITELLM_API_KEY">blank URL = global proxy</span></h4>
+  <h4><span>Models</span><span class="mc-hint" title="every model names its own URL — there is no default endpoint · blank credential = env LITELLM_API_KEY">every model has its own URL</span></h4>
   <table>
     <thead><tr><th>Name</th><th>Provider</th><th>Model id</th><th>URL</th><th>Credential</th><th>Active</th><th>Status</th><th></th></tr></thead>
     <tbody>
@@ -93,8 +93,8 @@
         <td class="mc-trunc" title="{{ m.name }}"><strong>{{ m.name }}</strong></td>
         <td class="mc-trunc" style="max-width:110px" title="{{ m.provider }}">{{ m.provider }}</td>
         <td class="mc-mono mc-trunc mc-trunc-id" title="{{ m.model_id }}">{{ m.model_id }}</td>
-        <td class="mc-mono mc-trunc mc-trunc-url" title="{{ m.base_url|default:'global proxy' }}">{% if m.base_url %}{{ m.base_url }}{% else %}<span class="mc-muted">global proxy</span>{% endif %}</td>
-        <td class="mc-trunc mc-trunc-cred" title="{% if m.credential_id %}{% for c in mc_credentials %}{% if c.id == m.credential_id %}{{ c.name }} {{ c.key_hint }}{% endif %}{% endfor %}{% else %}global LITELLM_API_KEY{% endif %}">{% if m.credential_id %}{% for c in mc_credentials %}{% if c.id == m.credential_id %}{{ c.name }} <span class="mc-mono">{{ c.key_hint }}</span>{% endif %}{% endfor %}{% else %}<span class="mc-muted">global key</span>{% endif %}</td>
+        <td class="mc-mono mc-trunc mc-trunc-url" title="{{ m.base_url }}">{% if m.base_url %}{{ m.base_url }}{% else %}<span class="mc-muted">—</span>{% endif %}</td>
+        <td class="mc-trunc mc-trunc-cred" title="{% if m.credential_id %}{% for c in mc_credentials %}{% if c.id == m.credential_id %}{{ c.name }} {{ c.key_hint }}{% endif %}{% endfor %}{% else %}env LITELLM_API_KEY{% endif %}">{% if m.credential_id %}{% for c in mc_credentials %}{% if c.id == m.credential_id %}{{ c.name }} <span class="mc-mono">{{ c.key_hint }}</span>{% endif %}{% endfor %}{% else %}<span class="mc-muted">env key</span>{% endif %}</td>
         <td>{% if m.is_active %}<span style="color:#34D399">✓</span>{% else %}<span class="mc-muted">off</span>{% endif %}</td>
         <td class="mc-status-cell" title="{{ m.tests_title }}">
           <span class="mc-status mc-status-{{ m.status }}">{{ m.status }}</span>{% if m.worst_test %}{% with kind=m.worst_test.0 r=m.worst_test.1 %}{% if r.ok %}<span class="badge-ok" title="{{ r.detail }}">{{ kind }} ✓</span>{% else %}<span class="badge-bad" title="{{ r.detail }}">{{ kind }} ✗</span>{% endif %}{% endwith %}{% endif %}{% if m.status == "failing" %}{% for kind, r in m.last_tests.items %}{% if not r.ok %}<span class="mc-test-detail" title="{{ r.detail }}">{{ r.detail }}</span>{% endif %}{% endfor %}{% endif %}
@@ -143,7 +143,7 @@
         </td>
       </tr>
       {% empty %}
-      <tr><td colspan="4" class="mc-muted">No credentials yet — models without one use the global LITELLM_API_KEY.</td></tr>
+      <tr><td colspan="4" class="mc-muted">No credentials yet — models without one use the env LITELLM_API_KEY.</td></tr>
       {% endfor %}
     </tbody>
   </table>

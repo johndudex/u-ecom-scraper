@@ -101,10 +101,10 @@
     <form id="mc-modal-model-form" data-mode="model" hidden>
       <input type="hidden" name="id" value="">
       <div class="mc-grid-2">
-        <label>URL <input type="text" name="base_url" list="mc-endpoints" placeholder="blank = global proxy"></label>
+        <label>URL <input type="text" name="base_url" list="mc-endpoints" required placeholder="https:// — the API URL this model is called at (no default)"></label>
         <label>Credential
           <select name="credential">
-            <option value="">(global LITELLM_API_KEY)</option>
+            <option value="">(env LITELLM_API_KEY)</option>
             {% for c in mc_credentials %}<option value="{{ c.id }}">{{ c.name }} {{ c.key_hint }}</option>{% endfor %}
           </select>
         </label>
@@ -115,7 +115,7 @@
       </div>
       <div class="mc-caption" id="mc-fetch-status"></div>
       <div class="mc-grid-2" style="grid-template-columns:1fr auto; align-items:end;">
-        <label>Name <input type="text" name="name" placeholder="e.g. GLM 5.3 flash (proxy)"></label>
+        <label>Name <input type="text" name="name" placeholder="e.g. GLM 5.3 flash"></label>
         <label class="mc-check"><input type="checkbox" name="is_active" checked> active</label>
       </div>
       <datalist id="mc-model-ids">{% for cid in mc_catalog %}<option value="{{ cid }}"></option>{% endfor %}</datalist>

@@ -63,13 +63,11 @@ def _staff_ajax(fn):
 
 
 def _provider_label(mc: ModelConfig) -> str:
-    """Display-only provider: credential's provider string, else the URL
-    host, else the global proxy. Not a stored field."""
+    """Display-only provider: credential's provider string, else the row's
+    own URL host. Not a stored field."""
     if mc.credential_id and mc.credential.provider:
         return mc.credential.provider
-    if mc.base_url:
-        return urlparse(mc.base_url).netloc or mc.base_url
-    return "global proxy"
+    return urlparse(mc.base_url).netloc or mc.base_url
 
 
 def _status_label(last_tests: dict | None) -> str:
@@ -185,13 +183,11 @@ def fetch_models(request):
     """LiteLLM-style add-model: GET /models on the FORM's url + credential
     (pre-save) and return the live id list. Errors carry status codes and
     exception classes only — never URLs, headers, or key material."""
-    base = (
-        request.POST.get("base_url", "").strip()
-        or str(getattr(settings, "LITELLM_BASE_URL", "") or "")
-    ).rstrip("/")
+    base = request.POST.get("base_url", "").strip().rstrip("/")
     if not base:
+        # There is no default endpoint — the form's URL is the only target.
         return JsonResponse(
-            {"error": "no base URL (form and LITELLM_BASE_URL both blank)"},
+            {"error": "A URL is required — every model names its own."},
             status=400,
         )
     headers = {}
@@ -342,13 +338,12 @@ def model_test(request):
 
 
 def _resolve_test_target(mc: ModelConfig) -> tuple[str, str] | tuple[None, str]:
-    """(base_url, key) for a Test click, or (None, error_detail)."""
-    base = (
-        mc.base_url
-        or str(getattr(settings, "LITELLM_BASE_URL", "") or "")
-    ).rstrip("/")
+    """(base_url, key) for a Test click, or (None, error_detail). No env
+    fallback: the row's URL is the only target (blank rows are legacy-only —
+    the field is required)."""
+    base = mc.base_url.strip().rstrip("/")
     if not base:
-        return None, "no base URL (row and LITELLM_BASE_URL both blank)"
+        return None, "no base URL on this row — edit it and set one"
     if mc.credential_id:
         try:
             key = decrypt_secret(mc.credential.encrypted_key)

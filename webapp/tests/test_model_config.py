@@ -1,7 +1,8 @@
 """Model Config registry — the /intake admin section (2026-10-20 reshape).
 
 User shape (the spec, verbatim in spirit): three flat things —
-1. Models: model id + model URL + optional credential + Test buttons
+1. Models: model id + its OWN URL (REQUIRED — there is no default/global
+   endpoint a blank URL falls back to) + optional credential + Test buttons
 2. Agent Model Config: each agent picks a model from (1)
 3. Model Credentials: per-provider keys, encrypted at rest (Fernet, key from
    the MODEL_CONFIG_ENCRYPTION_KEY env var), optionally attached to (1).
@@ -46,6 +47,9 @@ def _make_credential(**kw):
 def _make_model_config(**kw):
     kw.setdefault("name", f"model-{ModelConfig.objects.count()}")
     kw.setdefault("model_id", "prov/model-1")
+    # Realistic default URL — every row must name its endpoint (blank is
+    # only ever used deliberately, to exercise the legacy/defensive paths).
+    kw.setdefault("base_url", "https://models.example/v1")
     return baker.make(ModelConfig, **kw)
 
 
@@ -105,26 +109,23 @@ class TestCrypto(TestCase):
     LITELLM_BASE_URL="https://proxy.example/v1",
 )
 class TestModelConfigModels(TestCase):
-    def test_runtime_model_proxy_row_gets_internal_prefix(self):
-        # base_url blank → global proxy; the model_id is the EXACT id the
-        # proxy expects (vendor prefix included, typed verbatim by the user).
+    def test_base_url_is_required(self):
+        # "There is no default url" — a model row MUST name the endpoint it
+        # is called at. Blank is a validation error, never a proxy fallback.
+        mc = _make_model_config(base_url="")
+        with self.assertRaises(ValidationError):
+            mc.full_clean()
+
+    def test_runtime_model_is_always_the_bare_id(self):
+        # The runtime string is the model_id verbatim — no routing prefix is
+        # ever prepended; the row's own URL does the routing.
         mc = _make_model_config(
-            model_id="openrouter/z-ai/glm-5.3-flash", base_url=""
+            model_id="openrouter/z-ai/glm-5.3-flash",
+            base_url="https://proxy.example/v1",
         )
         self.assertEqual(
-            mc.runtime_model, "litellm/openrouter/z-ai/glm-5.3-flash"
+            mc.runtime_model, "openrouter/z-ai/glm-5.3-flash"
         )
-
-    def test_runtime_model_direct_row_is_bare(self):
-        mc = _make_model_config(
-            model_id="glm-5.3", base_url="https://api.z.ai/api/coding/paas/v4"
-        )
-        self.assertEqual(mc.runtime_model, "glm-5.3")
-
-    def test_runtime_model_uses_first_configured_prefix(self):
-        mc = _make_model_config(base_url="")
-        with self.settings(LITELLM_MODEL_PREFIXES="openrouter/,litellm/"):
-            self.assertEqual(mc.runtime_model, "openrouter/prov/model-1")
 
     def test_clean_strips_trailing_slash_from_base_url(self):
         mc = _make_model_config(base_url="https://alt.example/v1/")
@@ -137,21 +138,21 @@ class TestModelConfigModels(TestCase):
             mc.clean()
 
     def test_clean_rejects_internal_prefix_in_model_id(self):
-        # "litellm/" is OUR routing marker — typing it into model_id would
-        # double-prefix the runtime string.
-        mc = _make_model_config(model_id="litellm/prov/m", base_url="")
+        # "litellm/" is the pipeline's reserved routing marker (legacy
+        # mirrored strings start with it) — never part of a real model id.
+        mc = _make_model_config(model_id="litellm/prov/m")
         with self.assertRaises(ValidationError):
             mc.clean()
 
     def test_model_save_refreshes_mirrors_on_linked_rows(self):
-        mc = _make_model_config(base_url="")
+        mc = _make_model_config(base_url="https://proxy.example/v1")
         cfg = _make_config(agent="code-writer", model_ref=mc, enabled=True)
-        self.assertEqual(cfg.model, "litellm/prov/model-1")
+        self.assertEqual(cfg.model, "prov/model-1")
 
         mc.model_id = "prov/model-2"
         mc.save()
         cfg.refresh_from_db()
-        self.assertEqual(cfg.model, "litellm/prov/model-2")
+        self.assertEqual(cfg.model, "prov/model-2")
 
 
 @override_settings(
@@ -174,22 +175,22 @@ class TestAgentModelRef(TestCase):
         self.assertEqual(cfg.model, "glm-5-turbo")
 
     def test_model_deletion_falls_back_to_last_mirrored_string(self):
-        mc = _make_model_config(base_url="")
+        mc = _make_model_config(base_url="https://proxy.example/v1")
         cfg = _make_config(agent="skill-learner", model_ref=mc, enabled=True)
         mc.delete()
         cfg.refresh_from_db()
         self.assertIsNone(cfg.model_ref)
-        self.assertEqual(cfg.model, "litellm/prov/model-1")
+        self.assertEqual(cfg.model, "prov/model-1")
 
     def test_resolver_returns_admin_source_for_linked_row(self):
         # The pipeline seam (resolve_agent_model) must be unchanged: the
         # mirrored string is what it reads, source stays "admin".
         from agents.llm import resolve_agent_model
 
-        mc = _make_model_config(base_url="")
+        mc = _make_model_config(base_url="https://proxy.example/v1")
         _make_config(agent="site-analyzer", model_ref=mc, enabled=True)
         model, source = resolve_agent_model("site-analyzer")
-        self.assertEqual((model, source), ("litellm/prov/model-1", "admin"))
+        self.assertEqual((model, source), ("prov/model-1", "admin"))
 
 
 @override_settings(
@@ -198,32 +199,20 @@ class TestAgentModelRef(TestCase):
     ZAI_API_KEY="test-zai-key",
 )
 class TestModelAwareProvider(TestCase):
-    """The routing seam: registry rows override (base_url, api_key) — and a
+    """The routing seam: registry rows override (base_url, api_key) — a
     registry row with an UNREADABLE key degrades to the global key, never an
-    exception (routing must not go down over config)."""
+    exception (routing must not go down over config). The no-global-proxy
+    reshape changed exactly one branch: a matched URL'd row with NO
+    credential gets the env LITELLM_API_KEY (its URL+key must pair), NOT the
+    Z.AI branch key the generic fallback used to hand out. Legacy shapes
+    below (blank-URL rows matched by 'litellm/…' strings) keep behaving
+    exactly as before — pre-0054 agent rows still carry such mirrored
+    strings until each site is re-saved."""
 
     def _provider_for(self, model):
         from agents.llm import _provider_for
 
         return _provider_for(model)
-
-    def test_proxy_row_uses_global_proxy_url(self):
-        _make_model_config(model_id="prov/model-1", base_url="")
-        base, _, name = self._provider_for("litellm/prov/model-1")
-        self.assertEqual(base, "https://proxy.example/v1")
-        self.assertEqual(name, "prov/model-1")
-
-    def test_proxy_row_credential_overrides_key(self):
-        cred = _make_credential()
-        with _env_key():
-            _make_model_config(model_id="prov/model-1", base_url="", credential=cred)
-            _, key, _ = self._provider_for("litellm/prov/model-1")
-        self.assertEqual(key, "sk-test-1234567890")
-
-    def test_proxy_row_without_credential_uses_global_key(self):
-        _make_model_config(model_id="prov/model-1", base_url="")
-        _, key, _ = self._provider_for("litellm/prov/model-1")
-        self.assertEqual(key, "test-key")
 
     def test_direct_row_uses_its_own_url_and_key(self):
         cred = _make_credential()
@@ -237,6 +226,29 @@ class TestModelAwareProvider(TestCase):
         self.assertEqual((base, key, name), (
             "https://direct.example/v1", "sk-test-1234567890", "glm-5.3",
         ))
+
+    def test_legacy_blank_url_row_still_resolves_via_env(self):
+        # Legacy shape: a blank-URL row (pre-0054, ORM-saved) matched by its
+        # prefixed string returns no URL → the env fallback routes it, same
+        # as before the reshape.
+        _make_model_config(model_id="prov/model-1", base_url="")
+        base, _, name = self._provider_for("litellm/prov/model-1")
+        self.assertEqual(base, "https://proxy.example/v1")
+        self.assertEqual(name, "prov/model-1")
+
+    def test_legacy_row_credential_overrides_key(self):
+        cred = _make_credential()
+        with _env_key():
+            _make_model_config(model_id="prov/model-1", base_url="", credential=cred)
+            _, key, _ = self._provider_for("litellm/prov/model-1")
+        self.assertEqual(key, "sk-test-1234567890")
+
+    def test_row_without_credential_uses_global_key(self):
+        # Credential stays OPTIONAL — the env LITELLM_API_KEY fallback is
+        # deliberate (the user objected to the URL default, not the key's).
+        _make_model_config(model_id="prov/model-1")
+        _, key, _ = self._provider_for("prov/model-1")
+        self.assertEqual(key, "test-key")
 
     def test_unknown_bare_model_still_routes_to_zai(self):
         # Legacy branch unchanged: unregistered bare ids go to Z.AI.
@@ -407,26 +419,38 @@ class TestModelConfigApi(TestCase):
     def test_model_save_create_update(self):
         resp = self._req("post", "model_save", {
             "name": "GLM proxy", "model_id": "openrouter/z-ai/glm-5.3-flash",
-            "base_url": "", "credential": "", "is_active": "true",
+            "base_url": "https://proxy.example/v1",
+            "credential": "", "is_active": "true",
         })
         self.assertEqual(resp.status_code, 200)
         mc = ModelConfig.objects.get(name="GLM proxy")
-        self.assertEqual(mc.runtime_model, "litellm/openrouter/z-ai/glm-5.3-flash")
+        # The runtime string is the id verbatim — the row's URL routes it.
+        self.assertEqual(mc.runtime_model, "openrouter/z-ai/glm-5.3-flash")
 
         resp = self._req("post", "model_save", {
             "id": str(mc.pk), "name": "GLM renamed",
             "model_id": "openrouter/z-ai/glm-5.3-flash",
-            "base_url": "", "credential": "", "is_active": "true",
+            "base_url": "https://proxy.example/v1",
+            "credential": "", "is_active": "true",
         })
         self.assertEqual(resp.status_code, 200)
         mc.refresh_from_db()
         self.assertEqual(mc.name, "GLM renamed")
         self.assertEqual(ModelConfig.objects.count(), 1)
 
+    def test_model_save_blank_url_rejected(self):
+        resp = self._req("post", "model_save", {
+            "name": "no url", "model_id": "prov/m", "base_url": "",
+            "credential": "", "is_active": "true",
+        })
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(ModelConfig.objects.exists())
+
     def test_model_save_rejects_prefixed_id(self):
         resp = self._req("post", "model_save", {
             "name": "bad", "model_id": "litellm/prov/m",
-            "base_url": "", "credential": "", "is_active": "true",
+            "base_url": "https://proxy.example/v1",
+            "credential": "", "is_active": "true",
         })
         self.assertEqual(resp.status_code, 400)
         self.assertIn("prefix", json.loads(resp.content)["error"])
@@ -483,13 +507,13 @@ class TestModelConfigApi(TestCase):
         self.assertIsNone(mc.credential)
 
     def test_agent_save_mirrors_and_clears(self):
-        mc = _make_model_config(base_url="")
+        mc = _make_model_config(base_url="https://proxy.example/v1")
         resp = self._req("post", "agent_save", {
             "agent": "code-writer", "model_ref": str(mc.pk), "enabled": "true",
         })
         self.assertEqual(resp.status_code, 200)
         cfg = AgentModelConfig.objects.get(agent="code-writer")
-        self.assertEqual(cfg.model, "litellm/prov/model-1")
+        self.assertEqual(cfg.model, "prov/model-1")
         self.assertTrue(cfg.enabled)
 
         resp = self._req("post", "agent_save", {
@@ -499,7 +523,7 @@ class TestModelConfigApi(TestCase):
         cfg.refresh_from_db()
         self.assertIsNone(cfg.model_ref)
         self.assertFalse(cfg.enabled)
-        self.assertEqual(cfg.model, "litellm/prov/model-1")  # manual fallback
+        self.assertEqual(cfg.model, "prov/model-1")  # manual fallback
 
     def test_agent_save_unknown_agent_rejected(self):
         resp = self._req("post", "agent_save", {
@@ -508,7 +532,7 @@ class TestModelConfigApi(TestCase):
         self.assertEqual(resp.status_code, 404)
 
     def test_model_test_call_ok(self):
-        mc = _make_model_config(base_url="")
+        mc = _make_model_config(base_url="https://prov.example/v1")
 
         def fake_urlopen(req, timeout=None):
             return FakeResp(
@@ -525,8 +549,27 @@ class TestModelConfigApi(TestCase):
         self.assertTrue(result["ok"])
         self.assertIn("200", result["detail"])
 
-    def test_model_test_models_allowlist(self):
+    def test_model_test_blank_url_does_not_fall_back_to_env(self):
+        # Even for a legacy blank-URL row the Test button must NOT silently
+        # fire at the env's global endpoint — it reports the missing URL.
+        # (If urlopen IS reached the fake makes the row look healthy, so the
+        # assertFalse fails loudly in the red phase.)
         mc = _make_model_config(base_url="")
+        with mock.patch(
+            "scraper.api.model_config.urlopen",
+            return_value=FakeResp(b'{"choices": [{"message": {"content": "x"}}]}'),
+        ):
+            resp = self._req("post", "model_test", {
+                "id": str(mc.pk), "kind": "call",
+            })
+        self.assertEqual(resp.status_code, 200)
+        mc.refresh_from_db()
+        result = mc.last_tests["call"]
+        self.assertFalse(result["ok"])
+        self.assertIn("no base URL", result["detail"])
+
+    def test_model_test_models_allowlist(self):
+        mc = _make_model_config(base_url="https://prov.example/v1")
 
         def fake_urlopen(req, timeout=None):
             return FakeResp(
@@ -542,7 +585,9 @@ class TestModelConfigApi(TestCase):
         self.assertTrue(mc.last_tests["models"]["ok"])
 
         # and a miss reads as a false, nameable result
-        mc2 = _make_model_config(model_id="absent/model", base_url="")
+        mc2 = _make_model_config(
+            model_id="absent/model", base_url="https://prov.example/v1"
+        )
         with mock.patch("scraper.api.model_config.urlopen", fake_urlopen):
             self._req("post", "model_test", {"id": str(mc2.pk), "kind": "models"})
         mc2.refresh_from_db()
@@ -550,7 +595,7 @@ class TestModelConfigApi(TestCase):
         self.assertIn("allowlist", mc2.last_tests["models"]["detail"])
 
     def test_model_test_failure_records_class_only(self):
-        mc = _make_model_config(base_url="")
+        mc = _make_model_config(base_url="https://prov.example/v1")
 
         def boom(req, timeout=None):
             raise urllib.error.URLError("secret-host-unreachable")
@@ -568,7 +613,9 @@ class TestModelConfigApi(TestCase):
 
     def test_model_test_unreadable_credential(self):
         cred = _make_credential(encrypted_key=b"tampered-token")
-        mc = _make_model_config(base_url="", credential=cred)
+        mc = _make_model_config(
+            base_url="https://prov.example/v1", credential=cred
+        )
         with _env_key():
             resp = self._req("post", "model_test", {
                 "id": str(mc.pk), "kind": "call",
@@ -683,17 +730,17 @@ class TestFetchModels(TestCase):
         self.assertTrue(auth.startswith("Bearer "))
         self.assertNotIn("sk-global-fetch-key", resp.content.decode())
 
-    def test_global_proxy_used_when_form_url_blank(self):
+    def test_blank_form_url_is_400_even_when_global_env_set(self):
+        # "There is no default url": the form's URL is the ONLY target — a
+        # blank one is rejected even though LITELLM_BASE_URL is configured.
         with override_settings(LITELLM_BASE_URL="https://proxy.example/v1"):
             with mock.patch(
                 "scraper.api.model_config.urlopen",
                 return_value=self._fake_models_response(["m1"]),
             ) as up:
                 resp = self._req({"base_url": ""})
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(
-            up.call_args.args[0].full_url.startswith("https://proxy.example/v1/models")
-        )
+        self.assertEqual(resp.status_code, 400)
+        up.assert_not_called()
 
     def test_unknown_credential_is_404(self):
         resp = self._req({"base_url": "https://p.example/v1", "credential": "99999"})
@@ -787,10 +834,10 @@ class TestModelConfigPage(TestCase):
 
 class TestProviderAndStatusColumns(TestCase):
     """LiteLLM-style table: provider + status derived for display (no new
-    stored fields — provider comes from the credential, else the URL host,
-    else 'global proxy')."""
+    stored fields — provider comes from the credential, else the row's own
+    URL host; there is no third 'global proxy' branch)."""
 
-    def test_provider_from_credential_then_host_then_global(self):
+    def test_provider_from_credential_then_host(self):
         from scraper.api import model_config as api_mc
 
         cred = _make_credential(name="zai main", provider="zai")
@@ -798,12 +845,10 @@ class TestProviderAndStatusColumns(TestCase):
         _make_model_config(
             name="via host", base_url="https://proxy.example/v1"
         )
-        _make_model_config(name="plain", base_url="")
         ctx = api_mc._panel_context()
         providers = {m["name"]: m["provider"] for m in ctx["mc_models"]}
         self.assertEqual(providers["via cred"], "zai")
         self.assertEqual(providers["via host"], "proxy.example")
-        self.assertEqual(providers["plain"], "global proxy")
 
     def test_status_from_last_tests(self):
         from scraper.api import model_config as api_mc
