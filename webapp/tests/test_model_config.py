@@ -360,12 +360,35 @@ class TestModelConfigApi(TestCase):
             hints = api_mc._panel_context()["mc_endpoint_hints"]
         self.assertEqual(hints, ["https://same.example/v1"])
 
-    def test_panel_html_carries_endpoint_datalist(self):
+    def test_payload_includes_agents_for_client_summary(self):
+        """The header summary (N models · N active · N agents routed) is
+        computed client-side after every fragment swap — so the json_script
+        payload must carry the agents, not just the tables."""
+        from scraper.api.model_config import _panel_context
+
+        _make_config(agent="code-writer", model_ref=None, enabled=True)
+        ctx = _panel_context()
+        self.assertIn("agents", ctx["mc_payload"])
+        # Migration 0052 seeds ALL agent rows, ordered by agent name — look
+        # the row up, never assume position.
+        row = next(
+            a for a in ctx["mc_payload"]["agents"]
+            if a["agent"] == "code-writer"
+        )
+        self.assertIs(row["enabled"], True)
+
+    def test_page_carries_endpoint_datalist(self):
+        """The endpoint picker moved into the add-model modal (page chrome),
+        so the datalist renders on the page, not in the fragment."""
+        from scraper.api import model_config as api_mc
+
         with override_settings(
             LITELLM_BASE_URL="https://proxy.example/v1",
             ZAI_BASE_URL="https://zai.example/v4",
         ):
-            body = self._req("get", "panel").content.decode()
+            request = self.factory.get("/model-config/")
+            request.user = self.user
+            body = api_mc.page(request).content.decode()
         self.assertIn('list="mc-endpoints"', body)
         self.assertIn("https://proxy.example/v1", body)
         self.assertIn("https://zai.example/v4", body)
@@ -725,6 +748,41 @@ class TestModelConfigPage(TestCase):
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, body)
+
+    def test_page_has_header_cta_summary_and_modal(self):
+        """LiteLLM-style working: add/edit happen in a dialog opened from the
+        page header CTA — not a permanent form strip under the table."""
+        resp = self._get(_superuser())
+        body = resp.content.decode()
+        for fragment in (
+            'id="mc-open-add"',       # header CTA
+            'id="mc-summary"',        # models · active · routed line
+            'id="mc-add-modal"',      # the dialog shell
+            'id="mc-modal-model-form"',
+            'id="mc-modal-cred-form"',
+            'list="mc-endpoints"',
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, body)
+
+    def test_sidebar_entry_gated_to_superuser(self):
+        """Model Config is a first-class console section — sidebar item for
+        admins, invisible to everyone else. The console sidebar lives in
+        base.html (intake.html is self-contained and has none)."""
+        from django.test import Client
+
+        super_client = Client()
+        super_client.force_login(_superuser())
+        with self.subTest("superuser sees the sidebar entry"):
+            body = super_client.get(reverse("home")).content.decode()
+            self.assertIn('data-nav="model-config"', body)
+
+        pleb = get_user_model().objects.create_user("pleb3", "p3@e.com", "pw")
+        pleb_client = Client()
+        pleb_client.force_login(pleb)
+        with self.subTest("non-superuser does not"):
+            body = pleb_client.get(reverse("home")).content.decode()
+            self.assertNotIn('data-nav="model-config"', body)
 
 
 class TestProviderAndStatusColumns(TestCase):

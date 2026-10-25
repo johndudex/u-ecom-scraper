@@ -5,10 +5,12 @@
 {% block content %}
 <style>
   /* Page chrome per DESIGN.md: 22px/600 title, secondary subtitle,
-     segmented-control tabs (void trough, raised active segment, accent text). */
+     segmented-control tabs, LiteLLM-style header CTA + add/edit dialog. */
   #model-config-page .mc-head h2{margin:0; font-size:22px; font-weight:600; color:#F1F5F9;
     letter-spacing:-0.01em;}
   #model-config-page .mc-sub{color:#94A3B8; font-size:13px; margin:4px 0 0;}
+  #model-config-page .mc-summary{color:#64748B; font-size:12px; margin:8px 0 0;
+    font-family:'JetBrains Mono',Consolas,monospace;}
   #model-config-page #mc-tabs{display:inline-flex; gap:2px; background:#0B0F17;
     border:1px solid #1E293B; border-radius:8px; padding:3px; margin-bottom:16px;}
   #model-config-page .mc-tab{appearance:none; border:none; background:transparent; color:#94A3B8;
@@ -19,17 +21,60 @@
      raised + accent; declared after :hover and at higher specificity */
   #model-config-page .mc-tab-active,
   #model-config-page .mc-tab-active:hover{background:#1A2332; color:#22D3EE;}
+  /* The dialog sits OUTSIDE #model-config-page (survives fragment swaps),
+     so its small/icon buttons need their own scope — the fragment's
+     #model-config-page-prefixed rules don't reach in here. */
+  #mc-add-modal .mc-icon-btn{display:inline-flex; align-items:center; justify-content:center;
+    width:28px; height:26px; padding:0; border-radius:6px;}
+  #mc-add-modal .mc-icon-btn svg{width:14px; height:14px;}
+  #mc-add-modal .mc-btn-sm{padding:5px 11px; font-size:12px; border-radius:6px;}
+
+  /* The add/edit dialog (same pattern as intake's modals). */
+  .mc-modal-overlay{position:fixed; inset:0; z-index:50; background:rgba(10,12,18,.6);
+    display:flex; align-items:center; justify-content:center; padding:20px;}
+  .mc-modal-overlay.hidden{display:none;}
+  .mc-modal-panel{width:520px; max-width:100%; max-height:88vh; overflow:auto;
+    background:#111827; border:1px solid #2D3B50; border-radius:10px; padding:18px;}
+  .mc-modal-head{display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;}
+  .mc-modal-head h3{margin:0; font-size:15px; font-weight:600; color:#F1F5F9;}
+  .mc-modal-error{display:none; margin:0 0 12px; padding:8px 12px; border-radius:8px;
+    background:rgba(248,113,113,.12); color:#F87171; border:1px solid rgba(248,113,113,.3);
+    font-size:12.5px;}
+  #mc-add-modal form label{display:flex; flex-direction:column; gap:4px; font-size:10.5px;
+    font-weight:600; color:#94A3B8; text-transform:uppercase; letter-spacing:.06em;
+    margin-bottom:12px;}
+  #mc-add-modal form input[type=text],#mc-add-modal form input[type=password],
+  #mc-add-modal form select{font-size:13px; padding:8px 10px; border:1px solid #2D3B50;
+    border-radius:7px; background:#0B0F17; color:#F1F5F9; font-family:inherit; width:100%;}
+  #mc-add-modal form input:focus,#mc-add-modal form select:focus{outline:none;
+    border-color:#22D3EE; box-shadow:0 0 0 3px rgba(34,211,238,.15);}
+  #mc-add-modal form select option{background:#111827; color:#F1F5F9;}
+  #mc-add-modal .mc-grid-2{display:grid; grid-template-columns:1fr 1fr; gap:12px;}
+  #mc-add-modal .mc-row{display:flex; align-items:flex-end; gap:10px;}
+  #mc-add-modal .mc-row label{flex:1;}
+  #mc-add-modal .mc-row .btn{margin-bottom:12px; white-space:nowrap;}
+  #mc-add-modal .mc-check{flex-direction:row; align-items:center; gap:6px;
+    text-transform:none; letter-spacing:0; font-size:12px; font-weight:500; color:#94A3B8;
+    padding:8px 0 12px;}
+  #mc-add-modal .mc-check input{accent-color:#22D3EE; width:14px; height:14px;}
+  #mc-add-modal .mc-caption{min-height:16px; margin:-6px 0 12px; font-size:12px; color:#94A3B8;}
+  .mc-modal-foot{display:flex; justify-content:flex-end; gap:8px; margin-top:6px;
+    padding-top:14px; border-top:1px solid #1E293B;}
 </style>
-<div id="model-config-page" class="max-w-5xl mx-auto" style="padding:20px 8px 48px;">
-  <div class="mc-head" style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:16px;">
+<div id="model-config-page" class="max-w-6xl mx-auto" style="padding:20px 8px 48px;">
+  <div class="mc-head" style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:16px; gap:16px;">
     <div>
       <h2>Model Config</h2>
       <p class="mc-sub">
         Models (id + URL + credential), credentials, and which model each agent uses.
         Routing picks changes up at the next phase — no restart.
       </p>
+      <p class="mc-summary" id="mc-summary"></p>
     </div>
-    <a class="btn btn-secondary mc-btn-sm" style="flex-shrink:0; margin-left:16px;" href="{% url 'intake' %}">← Back to intake</a>
+    <div style="display:flex; align-items:center; gap:10px; flex-shrink:0;">
+      <a class="btn btn-secondary mc-btn-sm" href="{% url 'intake' %}">← Back to intake</a>
+      <button type="button" class="btn btn-primary mc-btn-sm" id="mc-open-add" style="padding:8px 14px; font-size:12.5px;">+ Add model</button>
+    </div>
   </div>
 
   {# Tab chrome lives in the page; the fragment's panes are re-shown after every action re-render by mcApplyTab(). #}
@@ -41,17 +86,71 @@
 
   <div id="mc-body">{% include "scraper/_model_config_panel.html" %}</div>
 </div>
+
+{# Add/edit dialog — page chrome on purpose: the body fragment is replaced on every mutation, so the dialog must live OUTSIDE #mc-body to survive a save. #}
+<div id="mc-add-modal" class="mc-modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="mc-modal-title">
+  <div class="mc-modal-panel">
+    <div class="mc-modal-head">
+      <h3 id="mc-modal-title">Add model</h3>
+      <button type="button" class="btn btn-secondary mc-icon-btn" id="mc-modal-x" aria-label="Close">
+        <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="mc-modal-error" id="mc-modal-error"></div>
+
+    <form id="mc-modal-model-form" data-mode="model" hidden>
+      <input type="hidden" name="id" value="">
+      <div class="mc-grid-2">
+        <label>URL <input type="text" name="base_url" list="mc-endpoints" placeholder="blank = global proxy"></label>
+        <label>Credential
+          <select name="credential">
+            <option value="">(global LITELLM_API_KEY)</option>
+            {% for c in mc_credentials %}<option value="{{ c.id }}">{{ c.name }} {{ c.key_hint }}</option>{% endfor %}
+          </select>
+        </label>
+      </div>
+      <div class="mc-row">
+        <label>Model id <input type="text" name="model_id" list="mc-model-ids" placeholder="Fetch models, or type the id"></label>
+        <button type="button" class="btn btn-secondary mc-btn-sm" id="mc-fetch-models" title="GET /models on this form's URL + credential and fill the dropdown">Fetch models</button>
+      </div>
+      <div class="mc-caption" id="mc-fetch-status"></div>
+      <div class="mc-grid-2" style="grid-template-columns:1fr auto; align-items:end;">
+        <label>Name <input type="text" name="name" placeholder="e.g. GLM 5.3 flash (proxy)"></label>
+        <label class="mc-check"><input type="checkbox" name="is_active" checked> active</label>
+      </div>
+      <datalist id="mc-model-ids">{% for cid in mc_catalog %}<option value="{{ cid }}"></option>{% endfor %}</datalist>
+      <datalist id="mc-endpoints">{% for u in mc_endpoint_hints %}<option value="{{ u }}"></option>{% endfor %}</datalist>
+      <div class="mc-modal-foot">
+        <button type="button" class="btn btn-secondary mc-btn-sm" id="mc-modal-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary mc-btn-sm" data-add-label="Add model">Add model</button>
+      </div>
+    </form>
+
+    <form id="mc-modal-cred-form" data-mode="cred" hidden>
+      <input type="hidden" name="id" value="">
+      <label>Name <input type="text" name="name" placeholder="zai main"></label>
+      <label>Provider <input type="text" name="provider" placeholder="zai"></label>
+      <label>API key <input type="password" name="key" placeholder="paste key — never shown again" {% if not mc_encryption_ready %}disabled{% endif %}></label>
+      <div class="mc-modal-foot">
+        <button type="button" class="btn btn-secondary mc-btn-sm" id="mc-modal-cancel-cred">Cancel</button>
+        <button type="submit" class="btn btn-primary mc-btn-sm" data-add-label="Add credential">Add credential</button>
+      </div>
+    </form>
+  </div>
+</div>
 {% endblock %}
 
 {% block extra_js %}
 <script>
-  // [model-config] Standalone page. The backend re-renders the body fragment
-  // on every action; handlers are DELEGATED on the persistent #mc-body so
-  // they survive innerHTML swaps, and edit-fill data comes from the
-  // fragment's json_script payload. Tab chrome persists in the page.
+  // [model-config] Standalone page, LiteLLM-style working: the tables live
+  // in the fragment (#mc-body, replaced on every mutation); add/edit happen
+  // in the page-level dialog; handlers are DELEGATED so they survive
+  // innerHTML swaps; edit-fill + header summary read the fragment's
+  // json_script payload.
   (function(){
     var X = function(s){ return document.querySelector(s); };
     var BODY = X('#mc-body');
+    var MODAL = X('#mc-add-modal');
     var CSRF = '{{ csrf_token }}';
     var URLS = {
       test: "{% url 'intake_model_config_model_test' %}",
@@ -63,7 +162,7 @@
       fetch: "{% url 'intake_model_config_fetch_models' %}",
     };
 
-    // --- tabs -----------------------------------------------------------
+    // --- tabs + header CTA ----------------------------------------------
     var activeTab = 'models';
     function mcApplyTab(){
       document.querySelectorAll('.mc-tab').forEach(function(t){
@@ -72,20 +171,46 @@
       BODY.querySelectorAll('[data-mc-pane]').forEach(function(p){
         p.hidden = p.dataset.mcPane !== activeTab;
       });
+      var cta = X('#mc-open-add');
+      if(activeTab === 'agents'){ cta.hidden = true; }
+      else{
+        cta.hidden = false;
+        cta.textContent = activeTab === 'credentials' ? '+ Add credential' : '+ Add model';
+      }
     }
     document.querySelectorAll('.mc-tab').forEach(function(t){
       t.addEventListener('click', function(){ activeTab = t.dataset.mcTab; mcApplyTab(); });
     });
 
-    // --- shared plumbing ------------------------------------------------
+    // --- header summary (models · active · agents routed) ----------------
+    function mcPayload(){
+      var el = document.getElementById('mc-payload');
+      try{ return JSON.parse(el.textContent); }catch(e){ return {models:[],credentials:[],agents:[]}; }
+    }
+    function updateSummary(){
+      var p = mcPayload();
+      var models = p.models || [];
+      var agents = p.agents || [];
+      var active = models.filter(function(m){ return m.is_active; }).length;
+      var routed = agents.filter(function(a){ return a.enabled && a.model_ref_id; }).length;
+      X('#mc-summary').textContent =
+        models.length + (models.length === 1 ? ' model · ' : ' models · ') +
+        active + ' active · ' +
+        routed + '/' + agents.length + ' agents routed';
+    }
+
+    // --- shared plumbing --------------------------------------------------
     function mcError(msg){
       var el = BODY.querySelector('#mc-error');
       if(!el){ alert(msg); return; }
       el.textContent = msg; el.style.display = 'block';
     }
-    function mcApply(html){ BODY.innerHTML = html; mcApplyTab(); }
-    function mcPost(url, fd){
-      fd = fd || new FormData();
+    function mcApply(html){
+      BODY.innerHTML = html;
+      mcApplyTab();
+      updateSummary();
+    }
+    function mcPost(url, fd, onDone){
       return fetch(url, {
         method: 'POST',
         headers: {'X-Requested-With':'XMLHttpRequest','X-CSRFToken':CSRF},
@@ -93,58 +218,119 @@
       }).then(function(r){
         return r.text().then(function(t){ return {ok:r.ok, status:r.status, text:t}; });
       }).then(function(r){
-        if(r.ok){ mcApply(r.text); return; }
+        if(r.ok){ mcApply(r.text); if(onDone) onDone(); return; }
         var msg = 'request failed (' + r.status + ')';
         try{ msg = JSON.parse(r.text).error || msg; }catch(e){}
         mcError(msg);
       }).catch(function(){ mcError('network error'); });
     }
-    function mcPayload(){
-      var el = document.getElementById('mc-payload');
-      try{ return JSON.parse(el.textContent); }catch(e){ return {models:[],credentials:[]}; }
-    }
-    function mcFill(form, values, idField){
-      form.querySelector('input[name=id]').value = values ? values[idField] : '';
-      Object.keys(values || {}).forEach(function(k){
-        var f = form.querySelector('[name='+k+']');
-        if(f){ if(f.type==='checkbox'){ f.checked = !!values[k]; } else { f.value = values[k]; } }
-      });
-      form.querySelector('button[type=submit]').textContent = values ? 'Save' : form.dataset.addLabel;
-      // getAttribute('id'), not form.id — HTMLFormElement's named getter
-      // returns the <input name="id"> control (see the submit handler).
-      form.querySelector('#' + form.getAttribute('id').replace('form', 'cancel')).hidden = !values;
-    }
 
-    // --- LiteLLM-style live model fetch (pre-save) -----------------------
-    BODY.addEventListener('click', function(ev){
-      if(ev.target.id === 'mc-fetch-models'){
-        var form = X('#mc-model-form');
-        var fd = new FormData();
-        fd.append('base_url', form.querySelector('[name=base_url]').value);
-        fd.append('credential', form.querySelector('[name=credential]').value);
-        var status = X('#mc-fetch-status');
-        status.textContent = 'fetching…';
-        fetch(URLS.fetch, {
-          method:'POST',
-          headers:{'X-Requested-With':'XMLHttpRequest','X-CSRFToken':CSRF},
-          body: fd,
-        }).then(function(r){ return r.json().then(function(j){ return {ok:r.ok, j:j}; }); })
-          .then(function(r){
-            if(!r.ok){ status.textContent = r.j.error || 'fetch failed'; return; }
-            var dl = X('#mc-model-ids');
-            // createElement (not innerHTML) — ids come from a remote endpoint.
-            dl.innerHTML = '';
-            r.j.models.forEach(function(id){
-              var o = document.createElement('option');
-              o.value = id; dl.appendChild(o);
-            });
-            status.textContent = r.j.models.length + ' models — pick from the dropdown or type your own';
-          })
-          .catch(function(){ status.textContent = 'fetch failed'; });
-        return;
+    // --- the add/edit dialog ---------------------------------------------
+    function modalError(msg){
+      var el = X('#mc-modal-error');
+      if(msg){ el.textContent = msg; el.style.display = 'block'; }
+      else{ el.style.display = 'none'; }
+    }
+    function setSubmitLabel(form, editing){
+      form.querySelector('button[type=submit]').textContent =
+        editing ? 'Save' : form.querySelector('button[type=submit]').dataset.addLabel;
+    }
+    function openModal(mode, id){
+      modalError(null);
+      var mForm = X('#mc-modal-model-form');
+      var cForm = X('#mc-modal-cred-form');
+      mForm.hidden = mode !== 'model';
+      cForm.hidden = mode !== 'cred';
+      X('#mc-modal-title').textContent =
+        id ? 'Edit ' + (mode === 'model' ? 'model' : 'credential')
+           : (mode === 'model' ? 'Add model' : 'Add credential');
+      if(mode === 'model'){
+        mForm.reset();
+        mForm.querySelector('input[name=id]').value = '';
+        if(id){
+          var m = mcPayload().models.filter(function(x){ return String(x.id)===String(id); })[0];
+          if(m){
+            mForm.querySelector('input[name=id]').value = m.id;
+            mForm.querySelector('input[name=name]').value = m.name || '';
+            mForm.querySelector('input[name=model_id]').value = m.model_id || '';
+            mForm.querySelector('input[name=base_url]').value = m.base_url || '';
+            mForm.querySelector('select[name=credential]').value =
+              m.credential_id == null ? '' : String(m.credential_id);
+            mForm.querySelector('input[name=is_active]').checked = !!m.is_active;
+          }
+        }
+        X('#mc-fetch-status').textContent = '';
+        setSubmitLabel(mForm, !!id);
+      }else{
+        cForm.reset();
+        cForm.querySelector('input[name=id]').value = '';
+        if(id){
+          var c = mcPayload().credentials.filter(function(x){ return String(x.id)===String(id); })[0];
+          if(c){
+            cForm.querySelector('input[name=id]').value = c.id;
+            cForm.querySelector('input[name=name]').value = c.name || '';
+            cForm.querySelector('input[name=provider]').value = c.provider || '';
+          }
+        }
+        setSubmitLabel(cForm, !!id);
       }
-      if(ev.target.id === 'mc-model-cancel'){ mcFill(X('#mc-model-form'), null, 'id'); }
-      if(ev.target.id === 'mc-cred-cancel'){ mcFill(X('#mc-cred-form'), null, 'id'); }
+      MODAL.classList.remove('hidden');
+      var first = (mode === 'model' ? mForm : cForm).querySelector('input:not([type=hidden]):not([disabled])');
+      if(first) first.focus();
+    }
+    function closeModal(){ MODAL.classList.add('hidden'); }
+    X('#mc-open-add').addEventListener('click', function(){
+      openModal(activeTab === 'credentials' ? 'cred' : 'model');
+    });
+    X('#mc-modal-x').addEventListener('click', closeModal);
+    X('#mc-modal-cancel').addEventListener('click', closeModal);
+    X('#mc-modal-cancel-cred').addEventListener('click', closeModal);
+    MODAL.addEventListener('mousedown', function(ev){
+      if(ev.target === MODAL) closeModal();  // backdrop click
+    });
+    document.addEventListener('keydown', function(ev){
+      if(ev.key === 'Escape' && !MODAL.classList.contains('hidden')) closeModal();
+    });
+
+    // --- LiteLLM-style live model fetch (pre-save, inside the dialog) ----
+    X('#mc-fetch-models').addEventListener('click', function(){
+      var form = X('#mc-modal-model-form');
+      var fd = new FormData();
+      fd.append('base_url', form.querySelector('[name=base_url]').value);
+      fd.append('credential', form.querySelector('[name=credential]').value);
+      var status = X('#mc-fetch-status');
+      status.textContent = 'fetching…';
+      fetch(URLS.fetch, {
+        method:'POST',
+        headers:{'X-Requested-With':'XMLHttpRequest','X-CSRFToken':CSRF},
+        body: fd,
+      }).then(function(r){ return r.json().then(function(j){ return {ok:r.ok, j:j}; }); })
+        .then(function(r){
+          if(!r.ok){ status.textContent = r.j.error || 'fetch failed'; return; }
+          var dl = X('#mc-model-ids');
+          // createElement (not innerHTML) — ids come from a remote endpoint.
+          dl.innerHTML = '';
+          r.j.models.forEach(function(id){
+            var o = document.createElement('option');
+            o.value = id; dl.appendChild(o);
+          });
+          status.textContent = r.j.models.length + ' models — pick from the dropdown or type your own';
+        })
+        .catch(function(){ status.textContent = 'fetch failed'; });
+    });
+
+    // dialog submits: success swaps the fragment and closes the dialog;
+    // errors stay INSIDE the dialog.
+    MODAL.addEventListener('submit', function(ev){
+      var form = ev.target.closest('form');
+      if(!form) return;
+      ev.preventDefault();
+      var url = form.dataset.mode === 'model' ? URLS.modelSave : URLS.credSave;
+      mcPost(url, new FormData(form), closeModal);
+    });
+
+    // --- table actions (delegated — the fragment gets replaced) ----------
+    BODY.addEventListener('click', function(ev){
       var btn = ev.target.closest('[data-mc-test],[data-mc-edit-model],[data-mc-del-model],[data-mc-edit-cred],[data-mc-del-cred],[data-mc-agent-save]');
       if(!btn) return;
       var fd;
@@ -152,16 +338,9 @@
         fd = new FormData(); fd.append('id', btn.dataset.id); fd.append('kind', btn.dataset.mcTest);
         mcPost(URLS.test, fd);
       }else if(btn.dataset.mcEditModel !== undefined){
-        var m = mcPayload().models.filter(function(x){ return String(x.id)===btn.dataset.mcEditModel; })[0];
-        // the form field is "credential"; the payload carries credential_id
-        mcFill(X('#mc-model-form'), m ? {
-          id:m.id, name:m.name, model_id:m.model_id, base_url:m.base_url,
-          credential:(m.credential_id == null ? '' : String(m.credential_id)),
-          is_active:m.is_active,
-        } : null, 'id');
+        openModal('model', btn.dataset.mcEditModel);
       }else if(btn.dataset.mcEditCred !== undefined){
-        var c = mcPayload().credentials.filter(function(x){ return String(x.id)===btn.dataset.mcEditCred; })[0];
-        mcFill(X('#mc-cred-form'), c ? {id:c.id, name:c.name, provider:c.provider} : null, 'id');
+        openModal('cred', btn.dataset.mcEditCred);
       }else if(btn.dataset.mcDelModel !== undefined){
         if(!confirm('Delete this model? Agents linked to it keep their last mirrored string.')) return;
         fd = new FormData(); fd.append('id', btn.dataset.mcDelModel);
@@ -179,19 +358,17 @@
         mcPost(URLS.agentSave, fd);
       }
     });
-    BODY.addEventListener('submit', function(ev){
-      var form = ev.target.closest('form');
-      if(!form || !form.dataset.mcForm) return;
-      ev.preventDefault();
-      // form.id is NOT the id attribute — HTMLFormElement's named getter
-      // returns the <input name="id"> control, so routing reads a data attr.
-      var url = form.dataset.mcForm === 'model' ? URLS.modelSave : URLS.credSave;
-      mcPost(url, new FormData(form));
+    // Agent rows: Save is dead until the row actually changed (accent = intent).
+    BODY.addEventListener('change', function(ev){
+      var t = ev.target;
+      if(!t.matches('[data-mc-agent-model],[data-mc-agent-enabled]')) return;
+      var save = BODY.querySelector('[data-mc-agent-save='+JSON.stringify(
+        t.dataset.mcAgentModel || t.dataset.mcAgentEnabled)+']');
+      if(save){ save.disabled = false; save.classList.add('mc-dirty'); }
     });
-    BODY.querySelectorAll('#mc-model-form,#mc-cred-form').forEach(function(f){
-      f.dataset.addLabel = f.querySelector('button[type=submit]').textContent;
-    });
+
     mcApplyTab();
+    updateSummary();
   })();
 </script>
 {% endblock %}

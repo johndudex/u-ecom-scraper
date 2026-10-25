@@ -78,6 +78,22 @@ def _status_label(last_tests: dict | None) -> str:
     return "healthy" if any(r.get("ok") for r in last_tests.values()) else "failing"
 
 
+def _worst_test(last_tests: dict | None) -> tuple[str, dict] | None:
+    """The one badge shown inline: a failing kind if any, else the last
+    kind. Every kind's detail stays in the cell tooltip."""
+    if not last_tests:
+        return None
+    failing = [(k, r) for k, r in last_tests.items() if not r.get("ok")]
+    return (failing or list(last_tests.items()))[-1]
+
+
+def _tests_title(last_tests: dict | None) -> str:
+    """Cell tooltip: one 'kind: detail' line per recorded test."""
+    if not last_tests:
+        return "never tested — use the pin / list buttons"
+    return "\n".join(f"{k}: {r.get('detail', '')}" for k, r in last_tests.items())
+
+
 def _panel_context() -> dict:
     models = [
         {
@@ -90,6 +106,8 @@ def _panel_context() -> dict:
             "last_tests": m.last_tests or {},
             "provider": _provider_label(m),
             "status": _status_label(m.last_tests),
+            "worst_test": _worst_test(m.last_tests),
+            "tests_title": _tests_title(m.last_tests),
         }
         for m in ModelConfig.objects.select_related("credential")
     ]
@@ -133,9 +151,13 @@ def _panel_context() -> dict:
         # URL picker suggestions for the model form's base_url — the two
         # known endpoints; any other value stays free-text.
         "mc_endpoint_hints": hints,
-        # Client-side edit-fill data (json_script keeps it XSS-safe); the
-        # tables themselves are server-rendered.
-        "mc_payload": {"models": models, "credentials": credentials},
+        # Client-side edit-fill + header-summary data (json_script keeps it
+        # XSS-safe); the tables themselves are server-rendered.
+        "mc_payload": {
+            "models": models,
+            "credentials": credentials,
+            "agents": agents,
+        },
     }
 
 
