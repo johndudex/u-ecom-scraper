@@ -464,6 +464,19 @@ HEALTH_STRICT = os.environ.get("HEALTH_STRICT", "").strip().lower() in (
 )
 
 
+def _health_poll_failure(reason: str) -> bool:
+    """Log ONE line per failed /health poll, then read as "no".
+
+    RCA 2026-10-27 (prod 10/26 park storm): a failed poll used to vanish —
+    bare ``except`` → ``False`` — so the pre-flight's 120s of failures left
+    zero evidence on the worker side while browser_service's own logs looked
+    healthy. Reason strings carry status codes and exception class names
+    only, never a response body.
+    """
+    logger.warning("browser_service /health poll failed: %s", reason[:200])
+    return False
+
+
 def browser_service_healthy() -> bool:
     """[wave-33 T33-2] True when browser_service answers 200 AND is browsable.
 
@@ -483,16 +496,23 @@ def browser_service_healthy() -> bool:
             f"{BROWSER_SERVICE_URL}/health", timeout=HEALTH_TIMEOUT_S
         )
         if resp.status_code != 200:
-            return False
-        body = resp.json() or {}
+            return _health_poll_failure(f"http={resp.status_code}")
+        try:
+            body = resp.json() or {}
+        except ValueError:
+            return _health_poll_failure("non-json body")
         status = body.get("status")
         if status == "ok":
             return True
         if HEALTH_STRICT:
-            return False
-        return status == "degraded" and body.get("browsable") is True
-    except Exception:
-        return False
+            return _health_poll_failure(f"status={status} (strict)")
+        if status == "degraded" and body.get("browsable") is True:
+            return True
+        return _health_poll_failure(
+            f"status={status} browsable={body.get('browsable')}"
+        )
+    except Exception as exc:  # transport — the reason class IS the evidence
+        return _health_poll_failure(f"{type(exc).__name__}: {exc}")
 
 
 def browser_service_strict_ok() -> bool:
@@ -508,10 +528,16 @@ def browser_service_strict_ok() -> bool:
             f"{BROWSER_SERVICE_URL}/health", timeout=HEALTH_TIMEOUT_S
         )
         if resp.status_code != 200:
-            return False
-        return bool((resp.json() or {}).get("status") == "ok")
-    except Exception:
-        return False
+            return _health_poll_failure(f"http={resp.status_code} (strict)")
+        try:
+            body = resp.json() or {}
+        except ValueError:
+            return _health_poll_failure("non-json body (strict)")
+        if body.get("status") == "ok":
+            return True
+        return _health_poll_failure(f"status={body.get('status')} (strict)")
+    except Exception as exc:
+        return _health_poll_failure(f"{type(exc).__name__}: {exc}")
 
 
 # [wave-33 E1] tester-skip counter — WEBAPP-side by design: the skips happen

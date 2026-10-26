@@ -383,6 +383,7 @@ def _bhttp_ns(monkeypatch, status_code, body, strict=""):
         "logger": __import__("logging").getLogger("t33"),
     }
     src = _read(BHTTP_PATH)
+    exec(compile(_grab(src, "_health_poll_failure"), "<g>", "exec"), ns)
     exec(compile(_grab(src, "browser_service_healthy"), "<g>", "exec"), ns)
     exec(compile(_grab(src, "browser_service_strict_ok"), "<g>", "exec"), ns)
     return ns

@@ -28,6 +28,7 @@ Run: docker compose exec -T -e DJANGO_SETTINGS_MODULE=config.settings -e PYTHONP
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import sys
@@ -277,6 +278,91 @@ class TestBrowserServiceHealthy:
 
         monkeypatch.setattr(bh, "browser_service_healthy", lambda: True)
         assert bh.wait_for_browser_service(max_wait_s=5.0, poll_s=0.01) is True
+
+
+def _browser_http_log_records(caplog):
+    return [
+        r for r in caplog.records
+        if "browser_http" in r.name and r.levelno >= logging.WARNING
+    ]
+
+
+class TestHealthPollFailuresAreLoud:
+    """RCA 2026-10-27 (prod 10/26 park storm): a failed /health poll used to
+    vanish (bare ``except`` → ``False``), so celery logged NOTHING while the
+    pre-flight burned its 120s window — 12 failed polls, zero evidence, and
+    the outage was undiagnosable from the worker side. Every failed poll must
+    now leave ONE warning carrying the reason class (status code or exception
+    class name — never a response body)."""
+
+    def test_transport_error_logs_exception_class(self, monkeypatch, caplog):
+        import agents.tools.browser_http as bh
+
+        def _boom(*a, **k):
+            raise bh.httpx.ConnectError("refused")
+
+        monkeypatch.setattr(bh.httpx, "get", _boom)
+        with caplog.at_level(logging.WARNING):
+            assert bh.browser_service_healthy() is False
+        msgs = " | ".join(r.getMessage() for r in _browser_http_log_records(caplog))
+        assert "ConnectError" in msgs
+        assert "/health" in msgs
+
+    def test_http_503_logs_status_code(self, monkeypatch, caplog):
+        import agents.tools.browser_http as bh
+
+        class _Resp:
+            status_code = 503
+
+            def json(self):
+                return {"status": "degraded_persistent"}
+
+        monkeypatch.setattr(bh.httpx, "get", lambda *a, **k: _Resp())
+        with caplog.at_level(logging.WARNING):
+            assert bh.browser_service_healthy() is False
+        msgs = " | ".join(r.getMessage() for r in _browser_http_log_records(caplog))
+        assert "http=503" in msgs
+
+    def test_verdict_rejection_logs_body_status(self, monkeypatch, caplog):
+        import agents.tools.browser_http as bh
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"status": "starting", "browsable": False}
+
+        monkeypatch.setattr(bh.httpx, "get", lambda *a, **k: _Resp())
+        with caplog.at_level(logging.WARNING):
+            assert bh.browser_service_healthy() is False
+        msgs = " | ".join(r.getMessage() for r in _browser_http_log_records(caplog))
+        assert "status=starting" in msgs
+
+    def test_strict_ok_transport_error_logs_too(self, monkeypatch, caplog):
+        import agents.tools.browser_http as bh
+
+        def _boom(*a, **k):
+            raise bh.httpx.ReadTimeout("timed out")
+
+        monkeypatch.setattr(bh.httpx, "get", _boom)
+        with caplog.at_level(logging.WARNING):
+            assert bh.browser_service_strict_ok() is False
+        msgs = " | ".join(r.getMessage() for r in _browser_http_log_records(caplog))
+        assert "ReadTimeout" in msgs
+
+    def test_healthy_poll_logs_nothing(self, monkeypatch, caplog):
+        import agents.tools.browser_http as bh
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"status": "ok"}
+
+        monkeypatch.setattr(bh.httpx, "get", lambda *a, **k: _Resp())
+        with caplog.at_level(logging.WARNING):
+            assert bh.browser_service_healthy() is True
+        assert _browser_http_log_records(caplog) == []
 
 
 @pytest.mark.django_db
