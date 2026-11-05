@@ -356,5 +356,84 @@ class TestParkingWiring:
         assert wt.PROVIDER_REDRIVE_MAX == 2
 
 
+# ─── [2026-11-05 F3] mid-stream transport deaths park like the rest ─────────
+#
+# Workbook row L92 (chemistwarehouse.com.au, prod): the writer died twice with
+# `peer closed connection without sending complete message body (incomplete
+# chunked read)` — a mid-stream httpx transport death. The string-only
+# classifier missed it (llm.py:60 documents the shape: "Mid-stream transport
+# deaths arrive as BARE httpx exceptions"), so the job finalized honest-FAILED
+# instead of parking for the 25-min re-drive. Fix: (a) two new STRING
+# signatures, (b) a CLASS-name arm — the exception class name arrives in
+# `_error_class` (graph.py:3747/:4027 write `type(exc).__name__`; llm.py
+# re-raises the last exception after the retry budget) — with explicit
+# NEVER-PARK classes so the window-death escalation ladders keep their own
+# verdicts.
+
+
+class TestTransportDeathClassification:
+    def test_peer_closed_connection_signature_parks(self):
+        from agents.graph import _is_provider_dead_note
+
+        assert _is_provider_dead_note(
+            "peer closed connection without sending complete message body "
+            "(incomplete chunked read)"
+        )
+
+    def test_incomplete_chunked_read_signature_parks(self):
+        from agents.graph import _is_provider_dead_note
+
+        assert _is_provider_dead_note("incomplete chunked read")
+
+    def test_chemistwarehouse_verbatim_note_parks(self):
+        from agents.graph import _is_provider_dead_note
+
+        assert _is_provider_dead_note(
+            "RemoteProtocolError: peer closed connection without sending "
+            "complete message body (incomplete chunked read)"
+        )
+
+    def test_transport_class_arm_constants_exist(self):
+        import agents.graph as g
+
+        for cls in (
+            "RemoteProtocolError",
+            "ReadError",
+            "ConnectError",
+            "WriteError",
+            "TransportError",
+            "APIConnectionError",
+            "APITimeoutError",
+            "InternalServerError",
+        ):
+            assert cls in g._PROVIDER_DEAD_CLASSES
+
+    def test_never_park_classes_are_excluded(self):
+        import agents.graph as g
+
+        # The window-death escalation ladders (W30/T12 wall-clock, budget,
+        # lease) keep their own verdicts — their class names must never open
+        # the park arm even if a note string collides.
+        for cls in ("WallClockTimeout", "BudgetRefused", "ExecutionLeaseLostError"):
+            assert cls in g._PROVIDER_NEVER_PARK_CLASSES
+            assert cls not in g._PROVIDER_DEAD_CLASSES
+
+    def test_double_death_arm_uses_the_class_tuple_with_exclusions(self):
+        import inspect
+
+        import agents.graph as g
+
+        src = inspect.getsource(g._invoke_code_writer)
+        # The class arm + the never-park guard both appear at the park site.
+        assert "_PROVIDER_DEAD_CLASSES" in src
+        assert "_PROVIDER_NEVER_PARK_CLASSES" in src
+
+    def test_syntax_error_class_still_goes_to_cleanup(self):
+        """A deterministic writer bug is a site verdict — never a park."""
+        from agents.graph import _is_provider_dead_note
+
+        assert not _is_provider_dead_note("SyntaxError: invalid syntax")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

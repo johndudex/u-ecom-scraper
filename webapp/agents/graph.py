@@ -6740,6 +6740,40 @@ _PROVIDER_DEAD_SIGNATURES = (
     "timed out",
     "apitimeout",
     "overloaded",
+    # [2026-11-05 F3] Mid-stream transport deaths (chemistwarehouse L92: the
+    # writer died twice on "peer closed connection without sending complete
+    # message body (incomplete chunked read)") arrive as BARE httpx exception
+    # text — llm.py's retry loop re-raises the last exception, so str(exc) is
+    # all the note ever carries. They are provider time-slices exactly like
+    # the connection errors above; finalizing FAILED threw away a fully-paid
+    # probe+traverse+derivation.
+    "peer closed connection",
+    "incomplete chunked read",
+)
+
+# [2026-11-05 F3] The CLASS-name arm: `_error_class` carries
+# `type(exc).__name__` (written at the invocation wrappers) and survives even
+# when the note string is a bare re-raised transport error. Literal tuple =
+# webapp/agents/llm.py `_TRANSIENT_ERRORS` (the httpx leaf classes arrive via
+# TransportError ancestry). Deliberately NARROW — see the exclusion set below.
+_PROVIDER_DEAD_CLASSES = (
+    "RemoteProtocolError",
+    "ReadError",
+    "ConnectError",
+    "WriteError",
+    "TransportError",
+    "APIConnectionError",
+    "APITimeoutError",
+    "InternalServerError",
+)
+
+# Deaths with their OWN escalation ladders must never open the park arm, even
+# when a note string collides: wall-clock feeds W30/T12, BudgetRefused feeds
+# the F2 economics ladder, ExecutionLeaseLostError feeds the lease watchdog.
+_PROVIDER_NEVER_PARK_CLASSES = (
+    "WallClockTimeout",
+    "BudgetRefused",
+    "ExecutionLeaseLostError",
 )
 
 
@@ -9524,8 +9558,18 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                     # a delayed re-drive (probe/traverse/strategy artifacts are
                     # preserved; check_tracker resumes from them) instead of
                     # finalizing FAILED. Everything else keeps the honest
-                    # cleanup failure.
-                    if _is_provider_dead_note(_err_note):
+                    # cleanup failure. [2026-11-05 F3] The note string alone
+                    # missed mid-stream transport deaths (their bare str(exc)
+                    # carried none of the old signatures) — the `_error_class`
+                    # name is the robust half, gated by the never-park set so
+                    # the wall-clock/budget/lease ladders keep their verdicts.
+                    if (
+                        _cw_class not in _PROVIDER_NEVER_PARK_CLASSES
+                        and (
+                            _is_provider_dead_note(_err_note)
+                            or _cw_class in _PROVIDER_DEAD_CLASSES
+                        )
+                    ):
                         logger.error(
                             "_invoke_code_writer: repeated no-draft writer failures "
                             "on a provider-class error → park_provider_dead "
