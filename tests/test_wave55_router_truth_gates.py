@@ -875,7 +875,7 @@ class TestFinalizeMissingCoreStamp:
         from django.utils import timezone
 
         from scraper import tasks
-        from scraper.models import ScrapeJob
+        from scraper.models import ScrapeJob, Step
 
         key = "scrapers/x-example/output_2026-09-20_050000_000001_3.json"
         _fm(monkeypatch, [key], {key: json.dumps(
@@ -885,6 +885,11 @@ class TestFinalizeMissingCoreStamp:
             url="https://x.example/", status=ScrapeJob.STATUS_RUNNING,
             page_type="product", input_mode="url_list",
             started_at=timezone.now() - timezone.timedelta(hours=1))
+        # [2026-11-05 gate repair] productive claim ⇒ the execution Step exists
+        # (F6's ladder guard honestly fails the Step-less hollow).
+        Step.objects.create(
+            job=job, phase="execution", status=Step.STATUS_DONE,
+            started_at=timezone.now() - timezone.timedelta(minutes=5))
         _freeze_state(monkeypatch, {
             "site_slug": "x-example", "input_mode": "url_list",
             "execution_status": "SUCCESS", "product_count": 10,
@@ -930,7 +935,7 @@ class TestFinalizeMissingCoreStamp:
         from django.utils import timezone
 
         from scraper import tasks
-        from scraper.models import ScrapeJob
+        from scraper.models import ScrapeJob, Step
 
         key = "scrapers/x-example/output_2026-09-20_050000_000001_3.json"
         _fm(monkeypatch, [key], {key: json.dumps(
@@ -945,6 +950,11 @@ class TestFinalizeMissingCoreStamp:
             url="https://x.example/", status=ScrapeJob.STATUS_RUNNING,
             page_type="product", input_mode="url_list",
             started_at=timezone.now() - timezone.timedelta(hours=1))
+        # [2026-11-05 gate repair] productive claim ⇒ the execution Step exists
+        # (F6's ladder guard honestly fails the Step-less hollow).
+        Step.objects.create(
+            job=job, phase="execution", status=Step.STATUS_DONE,
+            started_at=timezone.now() - timezone.timedelta(minutes=5))
         _freeze_state(monkeypatch, {
             "site_slug": "x-example", "input_mode": "url_list",
             "execution_status": "SUCCESS", "product_count": 3,

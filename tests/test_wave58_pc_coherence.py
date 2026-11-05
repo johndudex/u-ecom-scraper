@@ -35,7 +35,8 @@ import django  # noqa: E402
 django.setup()
 
 from scraper import tasks  # noqa: E402
-from scraper.models import ScrapeJob  # noqa: E402  (django setup first)
+from django.utils import timezone  # noqa: E402  (django setup first)
+from scraper.models import ScrapeJob, Step  # noqa: E402  (django setup first)
 
 pytestmark = pytest.mark.django_db
 
@@ -221,6 +222,12 @@ class TestFailedRowPcCoherence:
         path = _output_file([_row(i) for i in range(3)])
         job.output_file = path
         job.save(update_fields=["output_file"])
+        # [2026-11-05 gate repair] the COMPLETED pin drives a genuinely
+        # productive run — F6's ladder guard requires its execution Step
+        # (wave-55 C4 doctrine: productive runs HAVE a Step).
+        Step.objects.create(
+            job=job, phase="execution", status=Step.STATUS_DONE,
+            started_at=timezone.now() - timezone.timedelta(minutes=5))
         _freeze_state(monkeypatch, {
             "execution_status": "SUCCESS", "product_count": 7,
             "output_file": path, "input_mode": "url_list",

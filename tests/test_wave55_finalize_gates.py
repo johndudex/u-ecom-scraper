@@ -125,6 +125,13 @@ def _finalize(monkeypatch, tmp_path, rows, key_suffix="3", **job_kw):
     writes = _fm(monkeypatch, [key], {key: json.dumps({"products": rows})})
     monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
     job = _job(**job_kw)
+    # [2026-11-05 gate repair] F6's ladder guard fails any productive claim
+    # without an execution Step — these pins exercise the price-bar machinery
+    # over a genuinely productive run, so the phase-clock row exists (wave-55
+    # C4 doctrine: productive runs HAVE a Step).
+    Step.objects.create(
+        job=job, phase="execution", status=Step.STATUS_DONE,
+        started_at=timezone.now() - timezone.timedelta(minutes=5))
     _freeze_state(monkeypatch, {
         "site_slug": "x-example", "input_mode": "url_list",
         "execution_status": "SUCCESS", "product_count": len(rows),
@@ -526,6 +533,11 @@ class TestFinalizeAppliesTheGates:
         writes = _fm(monkeypatch, [key], {key: json.dumps(rows)})
         monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
         job = _job()
+        # [2026-11-05 gate repair] productive claim ⇒ the execution Step
+        # exists (F6's ladder guard honestly fails the Step-less hollow).
+        Step.objects.create(
+            job=job, phase="execution", status=Step.STATUS_DONE,
+            started_at=timezone.now() - timezone.timedelta(minutes=5))
         _freeze_state(monkeypatch, {
             "site_slug": "x-example", "input_mode": "url_list",
             "execution_status": "SUCCESS", "product_count": 2,
