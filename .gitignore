@@ -103,3 +103,4 @@ scripts/test_nav_*.py
 # CloakBrowser runtime .pth patch
 cloak_stealth.pth
 shared-data/
+data/prod.cookiehdr

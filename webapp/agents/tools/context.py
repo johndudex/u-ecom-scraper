@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import sys
 import threading
 import uuid
 from collections import OrderedDict
@@ -73,6 +74,41 @@ _cancelled_lock = threading.Lock()
 # a zombie looping LLM rounds can refuse hundreds of times and the map
 # must not grow with it.
 _refusal_counts: OrderedDict[str, int] = OrderedDict()
+
+# [2026-11-05 gate RCA] This file can load under two names —
+# ``agents.tools.context`` and ``webapp.agents.tools.context`` — as two
+# DISTINCT module objects with two DISTINCT ``_ctx`` dicts and two DISTINCT
+# cancelled-id sets (``/app`` puts ``webapp.agents.*`` on sys.path as a
+# namespace package, and any webapp-named submodule import — e.g. run_
+# execution's ``from webapp.agents.graph import _start_heartbeat`` or the
+# webapp suite's ``from webapp.agents.tools.filesystem_tools import ...`` —
+# re-executes the file once the invocation_registry twin-package alias is
+# in sys.modules). A split store makes a cancellation latched under one
+# name invisible to the BaseTool guard installed under the other — seen in
+# gate run #2 as 46 nondeterministic latch failures, and the same class
+# invocation_registry.py fixed for its abandoned-walk store. Whichever
+# identity imports FIRST owns the store; the other name aliases it.
+# ``setdefault`` (never assignment): a second import can not replace the
+# first-won object.
+#
+# The twin PACKAGE is aliased too and the child attribute set on it,
+# because ``import webapp.agents.tools.context as x`` compiles to
+# IMPORT_FROM lookups on the parent chain and the import system
+# short-circuits a sys.modules hit WITHOUT importing the parents — alias
+# the submodule alone and the twin import dies on a missing parent
+# attribute.
+_THIS = sys.modules[__name__]
+
+if __name__ == "agents.tools.context":
+    _TWIN_PKG_NAME = "webapp.agents.tools"
+else:
+    _TWIN_PKG_NAME = "agents.tools"
+_TWIN_NAME = f"{_TWIN_PKG_NAME}.context"
+
+sys.modules.setdefault(_TWIN_NAME, _THIS)
+_own_pkg = sys.modules[__package__]
+_twin_pkg = sys.modules.setdefault(_TWIN_PKG_NAME, _own_pkg)
+setattr(_twin_pkg, "context", _THIS)
 
 # One-time runtime verification that context actually propagates through the
 # executor layer ToolNode uses (get_executor_for_config). If a langchain-core

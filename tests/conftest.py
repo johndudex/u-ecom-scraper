@@ -29,17 +29,27 @@ def _disarm_invocation_cancel():
     [wave-24 W24-1] The latch gained a per-invocation cancelled-id set that
     ``set_tool_context`` deliberately never resets — purge it too, via the
     dedicated test-support reset.
+
+    [2026-11-05 gate RCA] The tool deadline is part of the same process-global
+    hygiene: ``_invoke_agent_with_timeout`` stamps ``set_tool_deadline()`` for
+    every invocation and production clears it via the node's ``finally:
+    clear_tool_context()`` — which a direct ``ag._invoke_agent_with_timeout``
+    call in a unit test bypasses. A stale deadline leaves run_scraper's
+    job-81 skip guard reading "needs ~600s, ~0s left" for every later
+    browser-dispatch test.
     """
     from agents.tools.context import (
         is_invocation_cancelled,
         reset_invocation_latches,
         set_tool_context,
+        set_tool_deadline,
     )
 
     def _rearm():
         if is_invocation_cancelled():
             set_tool_context({}, agent_name="")
         reset_invocation_latches()
+        set_tool_deadline(None)
 
     _rearm()
     yield

@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from contextlib import contextmanager
 from typing import Any
@@ -118,6 +119,37 @@ from .tools.context import (
 )
 from .tools.filesystem_tools import WRITER_LOOP_BREAKER_CLASSES
 from .tools.probe_tools import fingerprint_profile as _fingerprint_profile
+
+# [2026-11-05 gate RCA] This module can load under two names —
+# ``agents.graph`` and ``webapp.agents.graph`` — as two DISTINCT module
+# objects (``/app`` puts ``webapp.agents.*`` on sys.path as a namespace
+# package; any webapp-named import — e.g. run_execution's function-level
+# ``from webapp.agents.graph import _start_heartbeat`` — re-executes the
+# whole file once the invocation_registry twin-package alias is in
+# sys.modules). Two copies mean two ``tools.context`` stores, two
+# ``create_react_agent`` fleets, two BaseTool cancel-guard patches (last
+# patch wins) — a zombie latched under one name is invisible to the guard
+# installed under the other. Gate run #2 surfaced this as 46
+# nondeterministic latch failures. Same fix as invocation_registry.py:
+# whichever identity imports FIRST owns the module object; the other name
+# aliases it (``setdefault``, never assignment). The twin PACKAGE is
+# aliased too and the child attribute set on it, because
+# ``import webapp.agents.graph as x`` compiles to IMPORT_FROM lookups on
+# the parent chain and the import system short-circuits a sys.modules hit
+# WITHOUT importing the parents — alias the submodule alone and the twin
+# import dies on a missing parent attribute.
+_THIS = sys.modules[__name__]
+
+if __name__ == "agents.graph":
+    _TWIN_PKG_NAME = "webapp.agents"
+else:
+    _TWIN_PKG_NAME = "agents"
+_TWIN_NAME = f"{_TWIN_PKG_NAME}.graph"
+
+sys.modules.setdefault(_TWIN_NAME, _THIS)
+_own_pkg = sys.modules[__package__]
+_twin_pkg = sys.modules.setdefault(_TWIN_PKG_NAME, _own_pkg)
+setattr(_twin_pkg, "graph", _THIS)
 
 logger = logging.getLogger(__name__)
 

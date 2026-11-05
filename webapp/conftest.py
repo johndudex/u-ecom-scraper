@@ -23,3 +23,34 @@ def _ensure_test_superuser(django_db_blocker):
             User.objects.create_superuser(
                 username="testadmin", password="testpass", email=""
             )
+
+
+@pytest.fixture(autouse=True)
+def _disarm_invocation_cancel():
+    """Mirror of tests/conftest.py's fixture, for this suite.
+
+    The tool context (cancel latch + tool deadline) is a process-global
+    shared by BOTH suites once the twin-name alias shims (2026-11-05 gate
+    RCA) made ``agents.*`` and ``webapp.agents.*`` one module object — and
+    both suites run in the same pytest process in the full gate. Without
+    this, any earlier test that latched a cancel or stamped a tool deadline
+    poisons every later tool-using test here (seen live: scrape_dispatch's
+    browser dispatches skipped by run_scraper's job-81 deadline guard with a
+    stale "~0s left" deadline).
+    """
+    from agents.tools.context import (
+        is_invocation_cancelled,
+        reset_invocation_latches,
+        set_tool_context,
+        set_tool_deadline,
+    )
+
+    def _rearm():
+        if is_invocation_cancelled():
+            set_tool_context({}, agent_name="")
+        reset_invocation_latches()
+        set_tool_deadline(None)
+
+    _rearm()
+    yield
+    _rearm()
