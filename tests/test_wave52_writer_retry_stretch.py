@@ -13,7 +13,12 @@ test_llm_provider.py).
 import unittest.mock
 
 import django
-from django.test import SimpleTestCase
+# [2026-11-05 gate repair] TestCase, not SimpleTestCase: the autouse
+# _ensure_test_superuser fixture queries the DB at setup, and pytest-django
+# forbids DB access in SimpleTestCase subclasses (DatabaseOperationForbidden)
+# — the "11 baseline-identical errors" every full-suite gate has carried
+# since the wave-55 era. These pins need no DB, but TestCase costs nothing.
+from django.test import TestCase
 
 django.setup()
 
@@ -23,7 +28,7 @@ from webapp.agents import subagents as sub  # noqa: E402
 _LLM_SRC = open(mod.__file__, encoding="utf-8").read()
 
 
-class TestCodewriterRetryOverrides(SimpleTestCase):
+class TestCodewriterRetryOverrides(TestCase):
     def test_default_stretched_ladder(self):
         """Resolver returns the stretched writer ladder by default."""
         ov = mod._codewriter_retry_overrides()
@@ -46,7 +51,7 @@ class TestCodewriterRetryOverrides(SimpleTestCase):
         assert cfg["backoff_cap"] == 30.0
 
 
-class TestBackoffMathWithWriterCfg(SimpleTestCase):
+class TestBackoffMathWithWriterCfg(TestCase):
     def test_writer_cap_bounds_sleep(self):
         """The ceiling passed to uniform is min(cap, base·2^n) — with the
         writer ladder the 90s cap binds from n=3 onward."""
@@ -73,7 +78,7 @@ class TestBackoffMathWithWriterCfg(SimpleTestCase):
         assert worst_sleeps <= 200, worst_sleeps
 
 
-class TestClassifiedRetryOverrideWiring(SimpleTestCase):
+class TestClassifiedRetryOverrideWiring(TestCase):
     def _instance(self):
         return mod.ClassifiedRetryChatOpenAI(
             max_retries=0,
@@ -115,7 +120,7 @@ class TestClassifiedRetryOverrideWiring(SimpleTestCase):
         assert getattr(llm2, "_retry_cfg_override", None) is None
 
 
-class TestSubagentsWiring(SimpleTestCase):
+class TestSubagentsWiring(TestCase):
     def test_writer_build_wires_override(self):
         """_build_agent passes the stretched ladder for the code-writer stem
         (the first cut; kept as the anchor case)."""
