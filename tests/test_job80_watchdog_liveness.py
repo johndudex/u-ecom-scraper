@@ -65,7 +65,7 @@ class _FakeInspect:
 
 
 class TestTaskLiveness:
-    def _patch(self, monkeypatch, reply, ping_reply=_DERIVED):
+    def _patch(self, monkeypatch, reply, ping_reply=_DERIVED, membership=None):
         import scraper.tasks as wt
 
         captured = {}
@@ -76,6 +76,15 @@ class TestTaskLiveness:
 
         monkeypatch.setattr(
             "celery.current_app.control.inspect", fake_inspect, raising=False
+        )
+        # [2026-11-05 gate repair] wave-55 (job-1222) added the third leg:
+        # "absent" is only trusted when the answering set covers
+        # _cluster_membership. Default the membership to the replying workers
+        # so the absent pins exercise the full three-leg contract.
+        monkeypatch.setattr(
+            wt, "_cluster_membership",
+            lambda: membership if membership is not None else set(reply or {}),
+            raising=False,
         )
         return wt, captured
 
@@ -92,6 +101,20 @@ class TestTaskLiveness:
             "worker2@railway": [],
         })
         assert wt._task_liveness("abc-123") == "absent"
+
+    def test_silent_cluster_member_degrades_to_unknown(self, monkeypatch):
+        """[wave-55 job-1222] Two probes agreeing is still a partial answer
+        when a cluster member answered NEITHER probe — the unseen worker may
+        be the one holding the task. Agreement without coverage degrades to
+        unknown (silence rule), never 'absent'."""
+        wt, _ = self._patch(
+            monkeypatch,
+            {"worker1@railway": [{"id": "other-999"}],
+             "worker2@railway": []},
+            membership={"worker1@railway", "worker2@railway",
+                        "worker3@railway"},
+        )
+        assert wt._task_liveness("abc-123") == "unknown"
 
     def test_partial_reply_degrades_to_unknown(self, monkeypatch):
         """[wave-14 job-133] A PARTIAL inspect reply (one PidBox — often just
