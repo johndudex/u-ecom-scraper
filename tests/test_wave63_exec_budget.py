@@ -124,7 +124,7 @@ class TestTemplateBudgetEnv:
         sit in neither the coverage-fail set nor the access-wall set."""
         sys.path.insert(0, os.path.join(ROOT, "webapp"))
         try:
-            from webapp.agents.nodes.route_after_testing import (  # noqa: E402
+            from agents.nodes.route_after_testing import (  # noqa: E402
                 _ACCESS_WALL_STOP_REASONS,
                 _COVERAGE_FAIL_STOP_REASONS,
             )

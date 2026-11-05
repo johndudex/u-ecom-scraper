@@ -87,9 +87,9 @@ class TestF1AliasBelt:
         import django
 
         django.setup()
-        # webapp.agents.nodes re-exports a FUNCTION named run_execution (the
+        # agents.nodes re-exports a FUNCTION named run_execution (the
         # node); importlib reaches the module itself.
-        re_mod = importlib.import_module("webapp.agents.nodes.run_execution")
+        re_mod = importlib.import_module("agents.nodes.run_execution")
 
         env = re_mod._exec_budget_env(3000)
         assert env[CONTRACT_ENV] == "3000"
@@ -101,7 +101,7 @@ class TestF1AliasBelt:
         import django
 
         django.setup()
-        re_mod = importlib.import_module("webapp.agents.nodes.run_execution")
+        re_mod = importlib.import_module("agents.nodes.run_execution")
 
         assert re_mod._exec_budget_env(0) == {}
         assert re_mod._exec_budget_env(-5) == {}
@@ -155,7 +155,7 @@ class TestF2WriterPrompt:
 # ---------------------------------------------------------------------------
 class TestF3ContractScan:
     def _func(self):
-        from webapp.agents.draft_safety import missing_contract_env_issue
+        from agents.draft_safety import missing_contract_env_issue
 
         return missing_contract_env_issue
 

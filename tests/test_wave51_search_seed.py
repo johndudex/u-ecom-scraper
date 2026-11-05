@@ -29,7 +29,7 @@ import django  # noqa: E402
 
 django.setup()
 
-from webapp.agents.nodes.setup_workspace import _seed_urls_for_workspace  # noqa: E402
+from agents.nodes.setup_workspace import _seed_urls_for_workspace  # noqa: E402
 
 SEED = [
     "https://www.briscoes.co.nz/product/1116109/magic-bullet-blender/",

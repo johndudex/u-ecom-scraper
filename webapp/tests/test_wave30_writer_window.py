@@ -33,7 +33,7 @@ import threading
 import time
 import types
 
-from webapp.agents import graph as g
+from agents import graph as g
 
 
 class FakeClock:

@@ -68,46 +68,46 @@ def _state(mode="list_page", url=PDP, criteria="", nav_listing=PROMO,
 
 class TestUnifiedChain:
     def test_no_verdict_is_the_job310_order(self):
-        from webapp.agents.nodes.run_execution import listing_primary_chain
+        from agents.nodes.run_execution import listing_primary_chain
 
         chain = listing_primary_chain(_state(criteria=CRITERIA))
         assert [u for u, _s in chain] == [CRITERIA, PDP, PROMO]
         assert [s for _u, s in chain] == ["criteria", "job_url", "promotion"]
 
     def test_criteria_outranks_the_job_url(self):
-        from webapp.agents.nodes.run_execution import resolve_listing_candidate
+        from agents.nodes.run_execution import resolve_listing_candidate
 
         primary, _alt, note = resolve_listing_candidate(_state(criteria=CRITERIA))
         assert primary == CRITERIA and note == "criteria"
 
     def test_653_replay_verdict_demotes_the_dead_primary(self):
-        from webapp.agents.nodes.run_execution import listing_primary_chain
+        from agents.nodes.run_execution import listing_primary_chain
 
         chain = listing_primary_chain(_state(verdict=dict(VERDICT_653)))
         assert chain[0] == (PROMO, "promotion(demoted)")
         assert chain[1] == (PDP, "job_url")
 
     def test_verdict_for_a_foreign_candidate_demotes_nothing(self):
-        from webapp.agents.nodes.run_execution import listing_primary_chain
+        from agents.nodes.run_execution import listing_primary_chain
 
         v = dict(VERDICT_653, candidate="https://www.ultrabeauty.com/other")
         chain = listing_primary_chain(_state(verdict=v))
         assert [u for u, _s in chain] == [PDP, PROMO]
 
     def test_navigation_mode_has_no_job_url_rung(self):
-        from webapp.agents.nodes.run_execution import listing_primary_chain
+        from agents.nodes.run_execution import listing_primary_chain
 
         chain = listing_primary_chain(_state(mode="navigation", criteria=CRITERIA))
         assert [u for u, _s in chain] == [CRITERIA, PROMO]
 
     def test_url_list_and_search_term_have_no_chain(self):
-        from webapp.agents.nodes.run_execution import resolve_listing_candidate
+        from agents.nodes.run_execution import resolve_listing_candidate
 
         assert resolve_listing_candidate(_state(mode="url_list")) == ("", "", "")
         assert resolve_listing_candidate(_state(mode="search_term")) == ("", "", "")
 
     def test_f17_drops_cross_domain_with_fall_through(self):
-        from webapp.agents.nodes.run_execution import resolve_listing_candidate
+        from agents.nodes.run_execution import resolve_listing_candidate
 
         primary, _alt, note = resolve_listing_candidate(
             _state(criteria=CROSS, nav_listing=PROMO)
@@ -117,7 +117,7 @@ class TestUnifiedChain:
 
 class TestFallbackChain:
     def test_three_deep_promotion_criteria_job_url(self):
-        from webapp.agents.nodes.run_execution import listing_fallback_chain
+        from agents.nodes.run_execution import listing_fallback_chain
 
         # the FULL 3-deep survivor list — which survivor serves is the
         # consumer's call (resolve skips the chain head, the rescue skips
@@ -127,7 +127,7 @@ class TestFallbackChain:
         ]
 
     def test_verdict_dead_candidate_is_excluded(self):
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             listing_fallback_chain,
             resolve_listing_candidate,
         )
@@ -143,7 +143,7 @@ class TestFallbackChain:
         assert alt == ""
 
     def test_ledger_dead_fallback_is_skipped(self):
-        from webapp.agents.nodes.run_execution import listing_fallback_chain
+        from agents.nodes.run_execution import listing_fallback_chain
 
         v = dict(
             VERDICT_653,
@@ -161,7 +161,7 @@ class TestFallbackChain:
         assert listing_fallback_chain(st) == [PDP]
 
     def test_cross_domain_dropped(self):
-        from webapp.agents.nodes.run_execution import listing_fallback_chain
+        from agents.nodes.run_execution import listing_fallback_chain
 
         # the cross-host promotion is F17-dropped; the same-domain job URL
         # stays (the rescue consumer skips it only while it is the URL that
@@ -173,9 +173,9 @@ class TestConsumerParity:
     """tester env, probe candidates, and the resolver answer identically."""
 
     def test_no_verdict_all_consumers_say_job_url(self):
-        from webapp.agents.graph import _probe_listing_candidates
-        from webapp.agents.nodes.run_execution import resolve_listing_candidate
-        from webapp.agents.tools import shell_tools
+        from agents.graph import _probe_listing_candidates
+        from agents.nodes.run_execution import resolve_listing_candidate
+        from agents.tools import shell_tools
 
         st = _state()
         primary, _alt, _note = resolve_listing_candidate(st)
@@ -184,9 +184,9 @@ class TestConsumerParity:
         assert primary == probe_primary == tester_cand == PDP
 
     def test_verdict_all_consumers_say_promotion(self):
-        from webapp.agents.graph import _probe_listing_candidates
-        from webapp.agents.nodes.run_execution import resolve_listing_candidate
-        from webapp.agents.tools import shell_tools
+        from agents.graph import _probe_listing_candidates
+        from agents.nodes.run_execution import resolve_listing_candidate
+        from agents.tools import shell_tools
 
         st = _state(verdict=dict(VERDICT_653))
         primary, _alt, note = resolve_listing_candidate(st)
@@ -198,7 +198,7 @@ class TestConsumerParity:
     def test_hint_routes_through_the_resolver(self):
         # consumer #4: the tester message builder's --listing-url hint.
         src = inspect.getsource(
-            __import__("webapp.agents.subagents", fromlist=["x"])
+            __import__("agents.subagents", fromlist=["x"])
         )
         i = src.find('elif "listing-url" in _accepted:')
         assert i != -1, "listing-url hint branch missing"
@@ -207,7 +207,7 @@ class TestConsumerParity:
         )
 
     def test_state_channel_declared(self):
-        from webapp.agents.state import ScrapeState
+        from agents.state import ScrapeState
 
         assert "listing_probe_verdict" in ScrapeState.__annotations__, (
             "undeclared channels are silently stripped from node updates "
@@ -229,7 +229,7 @@ def _yield(candidate, attempts, dead=True, stop="empty_render"):
 
 class TestArmListingProbeVerdict:
     def _helper(self):
-        from webapp.agents.graph import _arm_listing_probe_verdict
+        from agents.graph import _arm_listing_probe_verdict
 
         return _arm_listing_probe_verdict
 
@@ -285,7 +285,7 @@ class TestArmListingProbeVerdict:
     def test_predicate_is_probe_yield_dead_not_raw_zero(self):
         # R5: the arming consults _probe_yield_dead — a healthy yield with a
         # junk `found` split, and every dead shape, through ONE predicate.
-        from webapp.agents.graph import _probe_yield_dead
+        from agents.graph import _probe_yield_dead
 
         junk = {"discovered_urls": 1, "stop_reason": "short_page",
                 "coverage": {"found": 0}}
@@ -301,7 +301,7 @@ class TestSuppressionSeamAndModeBranches:
     def test_transient_suppression_is_verdict_aware(self):
         # R4: other-candidate positive evidence no longer silences a
         # verdict-armed dead primary (the 653 shape).
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         src = inspect.getsource(graph)
         i = src.find("and report.get(\"discovery_transient\")")
@@ -314,14 +314,14 @@ class TestSuppressionSeamAndModeBranches:
     def test_search_term_env_branch_untouched(self):
         # T6c: a search job's discovery is owned by --query; a non-query
         # candidate must not pin the gate. The elif arm still exists.
-        import webapp.agents.nodes.run_execution as re_mod
+        import agents.nodes.run_execution as re_mod
 
         src = inspect.getsource(re_mod)
         assert 'elif input_mode == "search_term":' in src
         assert "NOT setting SCRAPER_LISTING_URL" in src
 
     def test_url_list_seed_branch_untouched(self):
-        import webapp.agents.nodes.run_execution as re_mod
+        import agents.nodes.run_execution as re_mod
 
         src = inspect.getsource(re_mod)
         assert 'elif input_mode == "url_list":' in src
@@ -331,7 +331,7 @@ class TestSuppressionSeamAndModeBranches:
         # R3: the unified chain is list_page/navigation-only; the wave-58
         # url_list seed arm keeps serving the tester verbatim.
         from src.discovery_quality import url_list_discovery_seed  # noqa: F401
-        from webapp.agents.tools import shell_tools
+        from agents.tools import shell_tools
 
         st = {
             "input_mode": "url_list",
@@ -346,7 +346,7 @@ class TestSuppressionSeamAndModeBranches:
         # search_term keeps the legacy promotion→criteria branch (T6c owns
         # search_term's env gate; the tester branch is unchanged). Same-domain
         # promotion — the legacy branch is F17-guarded like everything else.
-        from webapp.agents.tools import shell_tools
+        from agents.tools import shell_tools
 
         st = {
             "input_mode": "search_term",

@@ -62,7 +62,7 @@ class TestProbeFallsThrough:
     """
 
     def test_cross_host_primary_falls_through_to_same_host_alt(self):
-        from webapp.agents.graph import _probe_listing_env_candidate
+        from agents.graph import _probe_listing_env_candidate
 
         # list_page: criteria (cross-host) dropped by the resolver, the
         # same-domain job URL survives — the env lands on it, never on the
@@ -71,7 +71,7 @@ class TestProbeFallsThrough:
         assert _probe_listing_env_candidate(st) == JOB_URL
 
     def test_same_host_override_wins_without_fallthrough(self):
-        from webapp.agents.graph import _probe_listing_env_candidate
+        from agents.graph import _probe_listing_env_candidate
 
         st = _state(criteria=CROSS_LISTING, nav_listing=SAME_LISTING)
         assert (
@@ -80,7 +80,7 @@ class TestProbeFallsThrough:
         )
 
     def test_cross_host_override_falls_to_chain(self):
-        from webapp.agents.graph import _probe_listing_env_candidate
+        from agents.graph import _probe_listing_env_candidate
 
         # The retry's navigator promotion is F17-guarded too; a dropped
         # override falls to the surviving chain, not to "". [wave-61] the
@@ -92,7 +92,7 @@ class TestProbeFallsThrough:
         )
 
     def test_all_candidates_cross_host_or_empty_yields_empty(self):
-        from webapp.agents.graph import _probe_listing_env_candidate
+        from agents.graph import _probe_listing_env_candidate
 
         # [wave-61] every NAVIGATOR/criteria candidate is cross-host, but the
         # job URL is same-domain and survives — the env lands on it (the
@@ -101,14 +101,14 @@ class TestProbeFallsThrough:
         assert _probe_listing_env_candidate(st) == JOB_URL
 
     def test_no_job_registrable_is_unguarded(self):
-        from webapp.agents.graph import _probe_listing_env_candidate
+        from agents.graph import _probe_listing_env_candidate
 
         # '' on the job's registrable means "cannot judge" — never gate.
         st = _state(criteria=CROSS_LISTING, nav_listing="", url="not a url")
         assert _probe_listing_env_candidate(st) == CROSS_LISTING
 
     def test_probe_wiring_uses_the_chain_walk(self):
-        from webapp.agents import graph
+        from agents import graph
 
         src = inspect.getsource(graph._probe_phase1_discovery_once)
         assert "_probe_listing_env_candidate(" in src, (
@@ -129,7 +129,7 @@ class TestTesterToolGuard:
     """
 
     def _helper(self):
-        from webapp.agents.tools import shell_tools
+        from agents.tools import shell_tools
 
         return shell_tools._tester_listing_candidate
 
@@ -184,7 +184,7 @@ class TestTesterToolGuard:
         assert st["search_criteria"] == multi
 
     def test_run_scraper_wiring_uses_the_guard(self):
-        from webapp.agents.tools import shell_tools
+        from agents.tools import shell_tools
 
         # run_scraper is nested inside the get_shell_tools factory.
         src = inspect.getsource(shell_tools.get_shell_tools)

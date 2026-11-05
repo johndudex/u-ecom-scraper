@@ -27,9 +27,9 @@ django.setup()
 import pytest  # noqa: E402
 from django.test import override_settings  # noqa: E402
 
-import webapp.agents.graph as g  # noqa: E402
-import webapp.agents.subagents as sub  # noqa: E402
-from webapp.agents import draft_context as dc  # noqa: E402
+import agents.graph as g  # noqa: E402
+import agents.subagents as sub  # noqa: E402
+from agents import draft_context as dc  # noqa: E402
 
 SP = "BASE SYSTEM PROMPT"
 

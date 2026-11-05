@@ -78,13 +78,13 @@ def _patch_bh(monkeypatch, name: str, value) -> None:
     """Patch ``name`` on EVERY loaded browser_http module object.
 
     The repo has two package roots (``agents.*`` used by scraper/tasks absolute
-    imports, ``webapp.agents.*`` used by graph's relative imports) — they are
+    imports, ``agents.*`` used by graph's relative imports) — they are
     distinct module objects with separate attrs, so a patch on one can silently
     miss the code under test.
     """
     import importlib
 
-    for mod_name in ("agents.tools.browser_http", "webapp.agents.tools.browser_http"):
+    for mod_name in ("agents.tools.browser_http", "agents.tools.browser_http"):
         try:
             mod = importlib.import_module(mod_name)
         except Exception:
@@ -235,6 +235,7 @@ class TestScrapeResultUnavailable:
         assert out.status == 503
 
 
+@pytest.mark.real_health_gates
 class TestBrowserServiceHealthy:
     def test_ok_true_only_on_200_ok(self, monkeypatch):
         import agents.tools.browser_http as bh
@@ -287,6 +288,7 @@ def _browser_http_log_records(caplog):
     ]
 
 
+@pytest.mark.real_health_gates
 class TestHealthPollFailuresAreLoud:
     """RCA 2026-10-27 (prod 10/26 park storm): a failed /health poll used to
     vanish (bare ``except`` → ``False``), so celery logged NOTHING while the
@@ -535,7 +537,7 @@ def _exec_state(**over):
 @pytest.mark.django_db
 class TestRouteAfterExecutionPark:
     def _route(self, state):
-        from webapp.agents.graph import _route_after_execution
+        from agents.graph import _route_after_execution
 
         return _route_after_execution(state)
 
@@ -569,7 +571,7 @@ class TestParkNode:
     def test_park_node_writes_status_and_ends(self, monkeypatch):
         from model_bakery import baker
 
-        import webapp.agents.graph as g
+        import agents.graph as g
         from scraper.models import ScrapeJob
 
         job = baker.make(ScrapeJob, url="https://example.com", status=ScrapeJob.STATUS_RUNNING)
@@ -588,7 +590,7 @@ class TestParkNode:
         reason from the tester's report itself."""
         from model_bakery import baker
 
-        import webapp.agents.graph as g
+        import agents.graph as g
         from scraper.models import ScrapeJob
 
         job = baker.make(ScrapeJob, url="https://example.com", status=ScrapeJob.STATUS_RUNNING)
@@ -604,7 +606,7 @@ class TestParkNode:
 
 class TestClassifyParkUnhealthy:
     def test_navigate_unavailable_classifies_park(self):
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         report = {
             "overall_assessment": "FAIL",
@@ -616,7 +618,7 @@ class TestClassifyParkUnhealthy:
 
     def test_precedes_zero_item_strategy_branch(self):
         """A downed gateway on an http strategy must NOT read as 'no items'."""
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         report = {
             "overall_assessment": "FAIL",
@@ -628,7 +630,7 @@ class TestClassifyParkUnhealthy:
 
     def test_throttle_still_classifies_retest(self):
         """The park must not absorb the pre-existing backpressure retest."""
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         report = {
             "overall_assessment": "FAIL",
@@ -641,7 +643,7 @@ class TestClassifyParkUnhealthy:
 @pytest.mark.django_db
 class TestRouteAfterTestingParks:
     def _state(self, **over):
-        from webapp.agents.constants import MAX_TEST_RETRIES
+        from agents.constants import MAX_TEST_RETRIES
 
         state = {
             "job_id": 1,
@@ -661,7 +663,7 @@ class TestRouteAfterTestingParks:
     def _rat(self, monkeypatch):
         import importlib
 
-        rat = importlib.import_module("webapp.agents.nodes.route_after_testing")
+        rat = importlib.import_module("agents.nodes.route_after_testing")
         # _log_cascade writes a SessionLog FK row — unit tests carry no job 1.
         monkeypatch.setattr(rat, "_log_cascade", lambda *a, **k: None, raising=True)
         return rat
@@ -690,11 +692,11 @@ class TestRunExecutionInfraPaths:
     def _invoke(self, monkeypatch, tmp_path, *, healthy=True, scrape_result=None):
         import importlib
 
-        import webapp.agents.graph as g
+        import agents.graph as g
 
         # nodes/__init__ re-exports the FUNCTION `run_execution` — import the
         # MODULE itself.
-        re_mod = importlib.import_module("webapp.agents.nodes.run_execution")
+        re_mod = importlib.import_module("agents.nodes.run_execution")
 
         # Function-level imports resolve from the SOURCE module at call time.
         _patch_bh(monkeypatch, "wait_for_browser_service", lambda *a, **k: healthy)

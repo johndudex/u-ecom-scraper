@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def _re_mod():
     # module-shadowing idiom — see Global Constraints
-    return importlib.import_module("webapp.agents.nodes.run_execution")
+    return importlib.import_module("agents.nodes.run_execution")
 
 
 def _fn_src(src, name):

@@ -16,7 +16,7 @@ import django  # noqa: E402
 
 django.setup()
 
-from webapp.agents.graph import classify_discovery_failure  # noqa: E402
+from agents.graph import classify_discovery_failure  # noqa: E402
 
 
 def test_signin_redirect_is_auth_wall():

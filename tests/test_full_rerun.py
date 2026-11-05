@@ -93,15 +93,15 @@ class TestForceFullInCheckTracker:
         """The core contract: identical completed twin + force_full → NO skip
         flags, archive + workspace wiped, output history kept."""
         import agents.graph as _graph
-        from webapp.agents.nodes.check_tracker import check_tracker
+        from agents.nodes.check_tracker import check_tracker
 
         # _state() deliberately uses a nonexistent job_id (999) — the [T3.13h]
         # RESUME-INVOCATION row would violate the SessionLog FK at teardown.
-        # Patch BOTH package aliases: this file imports webapp.agents.*, whose
-        # relative ``..graph`` resolves to webapp.agents.graph, not agents.graph.
+        # Patch BOTH package aliases: this file imports agents.*, whose
+        # relative ``..graph`` resolves to agents.graph, not agents.graph.
         monkeypatch.setattr(_graph, "_log_event_row", lambda *a, **k: None)
         try:
-            import webapp.agents.graph as _graph_wa
+            import agents.graph as _graph_wa
 
             monkeypatch.setattr(_graph_wa, "_log_event_row", lambda *a, **k: None)
         except ImportError:
@@ -126,11 +126,11 @@ class TestForceFullInCheckTracker:
         """Without the flag the selective diff is untouched: identical twin →
         everything skipped, archive preserved for re-hydration."""
         import agents.graph as _graph
-        from webapp.agents.nodes.check_tracker import check_tracker
+        from agents.nodes.check_tracker import check_tracker
 
         monkeypatch.setattr(_graph, "_log_event_row", lambda *a, **k: None)
         try:
-            import webapp.agents.graph as _graph_wa
+            import agents.graph as _graph_wa
 
             monkeypatch.setattr(_graph_wa, "_log_event_row", lambda *a, **k: None)
         except ImportError:

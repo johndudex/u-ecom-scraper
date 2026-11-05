@@ -56,7 +56,7 @@ def _state(mode="list_page", nav_listing=NAV_LISTING, url=JOB_URL):
 
 class TestListingCandidates:
     def test_list_page_job_url_first_navigator_second(self):
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         assert _probe_listing_candidates(_state()) == (JOB_URL, NAV_LISTING)
 
@@ -65,14 +65,14 @@ class TestListingCandidates:
         # PRIMARY now (the navigator's promotion — execution has injected it
         # for navigation since the F7 chain shipped); the probe env walk
         # resolves the same URL it always did, through the primary slot.
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         assert _probe_listing_candidates(_state(mode="navigation")) == (
             NAV_LISTING, "",
         )
 
     def test_missing_navigator_listing_is_empty_alt(self):
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         assert _probe_listing_candidates(_state(nav_listing="")) == (JOB_URL, "")
         assert _probe_listing_candidates({}) == ("", "")
@@ -83,28 +83,28 @@ class TestListingCandidates:
 
 class TestRetryWarranted:
     def test_zero_yield_with_distinct_alt_is_a_retry(self):
-        from webapp.agents.graph import _probe_retry_warranted
+        from agents.graph import _probe_retry_warranted
 
         assert _probe_retry_warranted(_state(), {"discovered_urls": 0}) is True
 
     def test_nonzero_yield_never_retries(self):
-        from webapp.agents.graph import _probe_retry_warranted
+        from agents.graph import _probe_retry_warranted
 
         assert _probe_retry_warranted(_state(), {"discovered_urls": 12}) is False
 
     def test_inconclusive_probe_never_retries(self):
-        from webapp.agents.graph import _probe_retry_warranted
+        from agents.graph import _probe_retry_warranted
 
         assert _probe_retry_warranted(_state(), None) is False
 
     def test_no_alt_or_same_alt_never_retries(self):
-        from webapp.agents.graph import _probe_retry_warranted
+        from agents.graph import _probe_retry_warranted
 
         assert _probe_retry_warranted(_state(nav_listing=""), {"discovered_urls": 0}) is False
         assert _probe_retry_warranted(_state(nav_listing=JOB_URL), {"discovered_urls": 0}) is False
 
     def test_cross_domain_alt_never_retries(self):
-        from webapp.agents.graph import _probe_retry_warranted
+        from agents.graph import _probe_retry_warranted
 
         st = _state(nav_listing="https://other-domain.org/c/rugs")
         assert _probe_retry_warranted(st, {"discovered_urls": 0}) is False
@@ -118,13 +118,13 @@ class TestProbeWrapper:
     def tiers_up(self, monkeypatch):
         """[wave-19 T1.2] Every named tier counts as configured, so the
         tier-escalation arm after the candidate chain is deterministic."""
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         monkeypatch.setattr(graph, "_tier_configured", lambda tier: bool(tier))
 
     @pytest.fixture()
     def fake_once(self, monkeypatch):
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         calls = []
 
@@ -138,7 +138,7 @@ class TestProbeWrapper:
         return _once
 
     def _run(self, state):
-        from webapp.agents.graph import _probe_phase1_discovery
+        from agents.graph import _probe_phase1_discovery
 
         return _probe_phase1_discovery("s", state, 1)
 
@@ -197,7 +197,7 @@ class TestProbeWrapper:
     def test_no_tiers_configured_means_candidate_chain_only(self, fake_once, monkeypatch):
         """Ladder exhausted (residential recipe / nothing configured) ⇒ the
         pre-wave-19 bound: the candidate chain is the whole experiment."""
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         monkeypatch.setattr(graph, "_tier_configured", lambda tier: False)
         fake_once.script = [
@@ -227,7 +227,7 @@ class TestEndToEndThroughOnce:
     navigator's listing, and the verdict reads the SECOND attempt's output."""
 
     def _probe(self, monkeypatch, tmp_path, urls_per_attempt):
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         ws = tmp_path / "workspace" / "s"
         ws.mkdir(parents=True, exist_ok=True)

@@ -2138,7 +2138,7 @@ def _run_in_process(
     # avoids a circular dependency (graph imports this node module).
     hb = None
     try:
-        from webapp.agents.graph import _start_heartbeat
+        from ..graph import _start_heartbeat
 
         if job_id:
             hb = _start_heartbeat(job_id, "run_execution", interval=240, prefix="[EXEC-ALIVE]")
@@ -2440,7 +2440,7 @@ def _run_in_process(
     finally:
         if hb is not None:
             try:
-                from webapp.agents.graph import _stop_heartbeat
+                from ..graph import _stop_heartbeat
 
                 _stop_heartbeat(hb)
             except Exception:
@@ -2544,7 +2544,7 @@ def _run_via_browser_service(
     # dependency (graph imports this node module).
     hb = None
     try:
-        from webapp.agents.graph import _start_heartbeat, _stop_heartbeat
+        from ..graph import _start_heartbeat, _stop_heartbeat
 
         _job_id = (state or {}).get("job_id", 0)
         if _job_id:

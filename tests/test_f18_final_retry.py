@@ -19,7 +19,7 @@ _STUBS = {}
 
 
 def _import_graph_fn():
-    """Import webapp.agents.graph.route_from_human_approval with heavy deps stubbed."""
+    """Import agents.graph.route_from_human_approval with heavy deps stubbed."""
     if "route_fn" in _STUBS:
         return _STUBS["route_fn"]
 
@@ -42,9 +42,9 @@ def _import_graph_fn():
             _mk(name)
             _installed.append(name)
 
-    # If webapp.agents.graph is already importable (container env), use it directly.
+    # If agents.graph is already importable (container env), use it directly.
     try:
-        from webapp.agents.graph import route_from_human_approval  # noqa: F401
+        from agents.graph import route_from_human_approval  # noqa: F401
         _STUBS["route_fn"] = route_from_human_approval
         return route_from_human_approval
     except Exception:

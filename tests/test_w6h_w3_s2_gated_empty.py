@@ -51,10 +51,10 @@ django.setup()
 
 import pytest  # noqa: E402
 
-rat = importlib.import_module("webapp.agents.nodes.route_after_testing")  # noqa: E402
-graph = importlib.import_module("webapp.agents.graph")  # noqa: E402
-shell = importlib.import_module("webapp.agents.tools.shell_tools")  # noqa: E402
-state_mod = importlib.import_module("webapp.agents.state")  # noqa: E402
+rat = importlib.import_module("agents.nodes.route_after_testing")  # noqa: E402
+graph = importlib.import_module("agents.graph")  # noqa: E402
+shell = importlib.import_module("agents.tools.shell_tools")  # noqa: E402
+state_mod = importlib.import_module("agents.state")  # noqa: E402
 
 
 # ─── Fixtures: the 695 shape ─────────────────────────────────────────────────

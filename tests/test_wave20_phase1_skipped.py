@@ -37,7 +37,7 @@ django.setup()
 import pytest  # noqa: E402
 
 from agents import graph  # noqa: E402
-from webapp.agents.nodes.route_after_testing import (  # noqa: E402
+from agents.nodes.route_after_testing import (  # noqa: E402
     _COVERAGE_FAIL_STOP_REASONS,
     classify_test_failure,
 )

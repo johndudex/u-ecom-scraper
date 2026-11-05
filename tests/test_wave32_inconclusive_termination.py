@@ -34,7 +34,7 @@ django.setup()
 
 import pytest  # noqa: E402
 
-from webapp.agents import graph  # noqa: E402
+from agents import graph  # noqa: E402
 
 MARKER = "No --query, --category-url, or --listing-url provided"
 

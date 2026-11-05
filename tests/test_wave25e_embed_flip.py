@@ -41,7 +41,7 @@ django.setup()
 import pytest  # noqa: E402
 
 graph = importlib.import_module("agents.graph")  # noqa: E402
-from webapp.agents import subagents as sub  # noqa: E402
+from agents import subagents as sub  # noqa: E402
 
 SLUG = "flip-site-com"
 

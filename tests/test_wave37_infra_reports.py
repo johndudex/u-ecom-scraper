@@ -22,7 +22,7 @@ import django  # noqa: E402
 
 django.setup()
 
-from webapp.agents.tools.browser_http import report_is_infra_blocked  # noqa: E402
+from agents.tools.browser_http import report_is_infra_blocked  # noqa: E402
 
 
 def _report(issues, crash="", stop_reason=None):

@@ -33,7 +33,7 @@ from src.discovery_quality import (
     seed_url_is_listing_shaped,
     seeds_are_listing_shaped,
 )
-from webapp.agents.nodes.run_execution import _url_list_scope_gate
+from agents.nodes.run_execution import _url_list_scope_gate
 
 
 # The #566 payload, verbatim shapes. NOTE: one seed
@@ -286,7 +286,7 @@ class TestScopeGateListingSeeds:
         """The shallow-section gate runs FIRST and anchors on seeds[0] — the
         #566 shape must clear BOTH gates (a scope pass the shallow gate
         vetoes is still a missed pass)."""
-        from webapp.agents.nodes.run_execution import _shallow_section_gate
+        from agents.nodes.run_execution import _shallow_section_gate
 
         out = _write_output(tmp_path, [_row(i) for i in range(913)])
         assert _shallow_section_gate(

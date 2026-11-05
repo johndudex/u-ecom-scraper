@@ -147,11 +147,11 @@ class TestRunExecutionArmsDiscovery:
 
             # MODULE source — the env gate lives in run_execution() but the
             # browser lane + the expansion gate live in sibling functions.
-            # (importlib, NOT `import webapp.agents.nodes.run_execution`: the
+            # (importlib, NOT `import agents.nodes.run_execution`: the
             # nodes package re-exports a FUNCTION named run_execution that
             # shadows the submodule attribute.)
             cls._SRC = inspect.getsource(
-                importlib.import_module("webapp.agents.nodes.run_execution"))
+                importlib.import_module("agents.nodes.run_execution"))
         return cls._SRC
 
     def test_env_gate_has_a_url_list_listing_seed_arm(self):
@@ -177,7 +177,7 @@ class TestRunExecutionArmsDiscovery:
 class TestListingSeedExpansionGate:
     def test_seed_rows_fail_the_gate(self, tmp_path):
         """The 613 junk pass, byte-for-byte: 3 rows that ARE the 3 seeds."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -190,7 +190,7 @@ class TestListingSeedExpansionGate:
         assert "discovery" in verdict.lower()
 
     def test_expanded_rows_pass(self, tmp_path):
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -202,7 +202,7 @@ class TestListingSeedExpansionGate:
     def test_seeds_among_expanded_rows_pass(self, tmp_path):
         """wave-57's normal listing-seed run shape: deeper items PLUS a seed
         row or two — discovery happened, the yield bars own the rest."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -215,7 +215,7 @@ class TestListingSeedExpansionGate:
 
     def test_zero_rows_stays_silent(self, tmp_path):
         """Zero rows is the zero-yield gate's subject, not ours."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -227,7 +227,7 @@ class TestListingSeedExpansionGate:
     def test_rows_without_url_keys_stay_silent(self, tmp_path):
         """F4b spelling: rows shipped but none carry a URL key — the
         comparison is unverifiable, never a false assertion."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -242,7 +242,7 @@ class TestListingSeedExpansionGate:
     def test_canonicalised_seed_row_still_counts_as_a_seed(self, tmp_path):
         """A listing that comes back with a tracking query / trailing slash
         is still the submitted listing (the _submitted_url_key contract)."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -259,7 +259,7 @@ class TestListingSeedExpansionGate:
         canonicalizes the submitted http:// listing to https:// read as a
         STRANGER: the strict scope gate false-vetoed an honest run and this
         gate false-passed a junk one. Host+path identity, both directions."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
             _submitted_url_key,
         )
@@ -286,7 +286,7 @@ class TestListingSeedExpansionGate:
         that fired on it would burn the fix ladder against a site that has
         nothing more to give. A listing that expands yields many; require
         more than one all-seed row before asserting discovery never ran."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -299,7 +299,7 @@ class TestListingSeedExpansionGate:
     def test_item_seeds_rows_equal_seeds_pass(self, tmp_path):
         """The mode's own contract: PDP seeds whose rows are the PDPs is a
         real url_list extraction — never vetoed."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -312,7 +312,7 @@ class TestListingSeedExpansionGate:
         assert _listing_seed_expansion_gate(out, seeds, "url_list") == ""
 
     def test_other_modes_silent(self, tmp_path):
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -328,7 +328,7 @@ class TestListingSeedExpansionGate:
         """Multi-host listing pastes keep the strict scope gate (wave-57);
         the expansion bar does not manufacture a second verdict for a set
         no runtime arm would have driven discovery for anyway."""
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _listing_seed_expansion_gate,
         )
 
@@ -699,7 +699,7 @@ class TestTesterClassifierClose:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         self._seed_output(
             monkeypatch, tmp_path, [_seed_row(u) for u in JJHOUSE_SEEDS]
@@ -716,7 +716,7 @@ class TestTesterClassifierClose:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         self._seed_output(
             monkeypatch, tmp_path, [_item_row(i) for i in range(5)]
@@ -738,7 +738,7 @@ class TestTesterClassifierClose:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         rows = [_seed_row(u) for u in JJHOUSE_SEEDS]
         state = {
@@ -760,7 +760,7 @@ class TestTesterClassifierClose:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         state = {
             "site_slug": "jjhouse",
@@ -779,7 +779,7 @@ class TestTesterClassifierClose:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         self._seed_output(
             monkeypatch, tmp_path, [_seed_row(JJHOUSE_SEEDS[0])]
@@ -794,7 +794,7 @@ class TestTesterClassifierClose:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         state = {
             "site_slug": "jjhouse",
@@ -812,7 +812,7 @@ class TestTesterClassifierClose:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         seeds = [
             "https://www.jjshouse.com/product/jjshouse-cesia-g298054",
@@ -861,7 +861,7 @@ class TestFullFileVeto:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         seen = {}
 
@@ -886,7 +886,7 @@ class TestFullFileVeto:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         monkeypatch.setattr(
             rat,
@@ -903,7 +903,7 @@ class TestFullFileVeto:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         monkeypatch.setattr(
             rat,
@@ -922,7 +922,7 @@ class TestFullFileVeto:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         monkeypatch.setattr(
             rat, "_items_from_output_file", lambda slug, mtime_floor=None: []
@@ -934,7 +934,7 @@ class TestFullFileVeto:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         def boom(slug, mtime_floor=None):
             raise RuntimeError("unreadable artifact")
@@ -951,7 +951,7 @@ class TestFullFileVeto:
         import importlib
 
         rat = importlib.import_module(
-            "webapp.agents.nodes.route_after_testing")
+            "agents.nodes.route_after_testing")
 
         rows = [_seed_row(u) for u in JJHOUSE_SEEDS] + [
             _item_row(i) for i in range(4)
@@ -980,7 +980,7 @@ class TestFullFileVeto:
 
 class TestWave57GateUnchanged:
     def test_566_scope_gate_still_loosens(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _url_list_scope_gate
+        from agents.nodes.run_execution import _url_list_scope_gate
 
         out = _write_output(tmp_path, [_item_row(i) for i in range(913)])
         assert _url_list_scope_gate(out, JJHOUSE_SEEDS, "url_list") == ""

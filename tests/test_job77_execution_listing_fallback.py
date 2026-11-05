@@ -76,7 +76,7 @@ def _zero_result(tmp_path, stop_reason="empty_first_page", discovered=0):
 
 class TestDistinctSameDomainListing:
     def test_same_domain_promotion_is_returned(self):
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         assert _distinct_same_domain_listing(_state(), JOB_URL) == BRAS
 
@@ -84,18 +84,18 @@ class TestDistinctSameDomainListing:
         # [wave-61] 3-deep fallback chain: with the promotion already used,
         # the rescue's last resort is the list_page job URL (still
         # same-domain; the rescue stays bounded at one retry either way).
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         assert _distinct_same_domain_listing(_state(), BRAS) == JOB_URL
 
     def test_cross_domain_promotion_rejected(self):
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         st = _state(nav_listing="https://other-shop.org/bras")
         assert _distinct_same_domain_listing(st, JOB_URL) == ""
 
     def test_missing_navigation_means_no_retry(self):
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         assert _distinct_same_domain_listing(_state(nav_listing=""), JOB_URL) == ""
         assert _distinct_same_domain_listing({}, JOB_URL) == ""
@@ -106,33 +106,33 @@ class TestDistinctSameDomainListing:
 
 class TestExecutionZeroDiscovery:
     def test_zero_discovered_urls_is_clean_zero(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         assert _execution_zero_discovery(_zero_result(tmp_path)) is True
 
     def test_empty_first_page_is_clean_zero(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         assert _execution_zero_discovery(
             _zero_result(tmp_path, stop_reason="empty_first_page")
         ) is True
 
     def test_nonzero_discovery_never_retries(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         assert _execution_zero_discovery(
             _zero_result(tmp_path, discovered=107, stop_reason="short_page")
         ) is False
 
     def test_crashed_run_never_retries(self):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         assert _execution_zero_discovery(
             {"execution_status": "FAILED", "error_message": "boom"}
         ) is False
 
     def test_missing_output_file_never_retries(self):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         assert _execution_zero_discovery(
             {"execution_status": "SUCCESS", "output_file": "/nope/missing.json"}
@@ -144,7 +144,7 @@ class TestExecutionZeroDiscovery:
 
 class TestMaybeRetryExecutionListing:
     def test_zero_primary_retries_once_and_adopts_fallback(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _maybe_retry_execution_listing
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
 
         calls = []
 
@@ -163,7 +163,7 @@ class TestMaybeRetryExecutionListing:
         assert result["listing_fallback"]["fallback_listing"] == BRAS
 
     def test_nonzero_primary_never_retries(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _maybe_retry_execution_listing
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
 
         calls = []
         r = _zero_result(tmp_path, discovered=107, stop_reason="short_page")
@@ -175,7 +175,7 @@ class TestMaybeRetryExecutionListing:
         assert result["product_count"] == 5
 
     def test_failed_primary_never_retries(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _maybe_retry_execution_listing
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
 
         calls = []
         result = _maybe_retry_execution_listing(
@@ -186,7 +186,7 @@ class TestMaybeRetryExecutionListing:
         assert result["execution_status"] == "FAILED"
 
     def test_both_listings_dead_keeps_the_honest_zero(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _maybe_retry_execution_listing
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
 
         calls = []
         primary = _zero_result(tmp_path)
@@ -198,7 +198,7 @@ class TestMaybeRetryExecutionListing:
         assert result is primary
 
     def test_no_distinct_alt_means_single_attempt(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _maybe_retry_execution_listing
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
 
         calls = []
         _maybe_retry_execution_listing(
@@ -210,7 +210,7 @@ class TestMaybeRetryExecutionListing:
 
 class TestArgsWithListingUrl:
     def test_swaps_existing_flag_value(self):
-        from webapp.agents.nodes.run_execution import _args_with_listing_url
+        from agents.nodes.run_execution import _args_with_listing_url
 
         out = _args_with_listing_url(
             ["--listing-url", JOB_URL, "--fresh-discovery"], BRAS
@@ -218,7 +218,7 @@ class TestArgsWithListingUrl:
         assert out == ["--listing-url", BRAS, "--fresh-discovery"]
 
     def test_appends_when_flag_absent(self):
-        from webapp.agents.nodes.run_execution import _args_with_listing_url
+        from agents.nodes.run_execution import _args_with_listing_url
 
         assert _args_with_listing_url(["--fresh-discovery"], BRAS) == [
             "--fresh-discovery", "--listing-url", BRAS,
@@ -270,7 +270,7 @@ def fm(monkeypatch):
 
 class TestPromotionGate:
     def _promote(self, product_count):
-        from webapp.agents.graph import _promote_scraper
+        from agents.graph import _promote_scraper
 
         return _promote_scraper(
             "acme-com", 77, "SUCCESS", None, product_count=product_count

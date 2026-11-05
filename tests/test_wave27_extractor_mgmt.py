@@ -235,7 +235,7 @@ class TestArchive:
     def test_check_tracker_auto_unarchives_on_new_job(self, alice):
         site = _site()
         _client(alice).post(reverse("site_archive", args=[site.id]))
-        from webapp.agents.nodes.check_tracker import _handle_new_site
+        from agents.nodes.check_tracker import _handle_new_site
 
         _handle_new_site(site.url, site.slug)
         site.refresh_from_db()

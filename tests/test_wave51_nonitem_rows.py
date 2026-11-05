@@ -35,13 +35,13 @@ django.setup()
 import pytest  # noqa: E402
 
 from src.discovery_quality import row_url_is_item_shaped  # noqa: E402
-from webapp.agents.nodes.run_execution import _nonitem_row_gate  # noqa: E402
+from agents.nodes.run_execution import _nonitem_row_gate  # noqa: E402
 
 import importlib  # noqa: E402
 
 # The nodes package re-exports a NODE FUNCTION named route_after_testing, so
 # a plain `import ... as` binds the function, not the module.
-_rat_mod = importlib.import_module("webapp.agents.nodes.route_after_testing")
+_rat_mod = importlib.import_module("agents.nodes.route_after_testing")
 
 
 class TestRowUrlIsItemShaped:

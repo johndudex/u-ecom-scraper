@@ -30,7 +30,7 @@ import django  # noqa: E402
 
 django.setup()
 
-from webapp.agents.graph import route_from_human_approval  # noqa: E402
+from agents.graph import route_from_human_approval  # noqa: E402
 
 
 def _state(**extra):

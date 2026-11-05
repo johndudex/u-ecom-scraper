@@ -19,8 +19,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from webapp.agents.nodes.run_execution import normalize_output_prices
-from webapp.agents.nodes.setup_workspace import _filter_seed_urls
+from agents.nodes.run_execution import normalize_output_prices
+from agents.nodes.setup_workspace import _filter_seed_urls
 
 
 def _write(tmp_path, data, name="output_1.json"):

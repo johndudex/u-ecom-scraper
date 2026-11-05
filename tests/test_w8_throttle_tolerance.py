@@ -90,7 +90,7 @@ class TestClassifierThrottledBranch:
         }
 
     def test_throttled_retests_same_draft(self):
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         action, reason = classify_test_failure(self._report(), "http_navigation")
         # [A1] "retest": a throttle never got a fair window — re-test the SAME
@@ -102,7 +102,7 @@ class TestClassifierThrottledBranch:
         """The :139-140 `items == 0 and is_http_like` branch fires before the
         coverage gate — the throttled branch MUST precede it (job-311's
         transient shape, now for backpressure)."""
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         action, _ = classify_test_failure(self._report(), "http_navigation")
         # [A1] the throttled branch precedes the zero-item strategy switch and
@@ -116,7 +116,7 @@ class TestClassifierThrottledBranch:
         but classify's throttle guard still outranks the coverage branch, so
         a throttled run remains UNPROVEN coverage (retest), never a
         strategy verdict or a give-up."""
-        from webapp.agents.nodes.route_after_testing import (
+        from agents.nodes.route_after_testing import (
             _COVERAGE_FAIL_STOP_REASONS,
             _discovery_coverage_failure,
             classify_test_failure,
@@ -133,7 +133,7 @@ class TestClassifierThrottledBranch:
     def test_selector_crash_still_wins(self):
         """Ordering is deliberate: an unambiguous selector bug is actionable
         now; the throttle signal is not a reason to skip fixing the code."""
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         report = self._report()
         report["crash_error"] = "PlaywrightError: failed to find element .buy-now"
@@ -142,7 +142,7 @@ class TestClassifierThrottledBranch:
         assert "selector" in reason.lower()
 
     def test_navigate_error_still_switches_strategy(self):
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         # items > 0 (a partial run) routes through the coverage-FAIL band:
         # discovery GAVE UP mid-run — not a field-quality "refine".

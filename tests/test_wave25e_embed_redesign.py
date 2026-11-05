@@ -44,8 +44,8 @@ from langchain_core.messages import (  # noqa: E402
     SystemMessage,
 )
 
-from webapp.agents import draft_context as dc  # noqa: E402
-from webapp.agents import subagents as sub  # noqa: E402
+from agents import draft_context as dc  # noqa: E402
+from agents import subagents as sub  # noqa: E402
 
 SP = "BASE SYSTEM PROMPT"
 
@@ -150,7 +150,7 @@ class TestE0Measure:
                 "embed_chars": 47_123, "system_prompt_chars": 99_456,
             }
 
-        from webapp.agents import graph as g
+        from agents import graph as g
 
         g._log_writer_embed_row(_Agent(), job.id)
         rows = list(
@@ -171,7 +171,7 @@ class TestE0Measure:
             url="https://shop.example.com/c/w", user=u, created_via="api",
             status="running", input_mode="list_page", page_type="product",
         )
-        from webapp.agents import graph as g
+        from agents import graph as g
 
         g._log_writer_embed_row(object(), job.id)
         assert not SessionLog.objects.filter(job_id=job.id).exists()
@@ -410,7 +410,7 @@ class TestE6Honesty:
         assert "do NOT rewrite" in reply
 
     def test_contract_fix_message_does_not_promise_full_template(self):
-        from webapp.agents.graph import _contract_fix_message
+        from agents.graph import _contract_fix_message
 
         msg = _contract_fix_message(
             "slug", "list_page", "missing --listing-url flag",
@@ -426,7 +426,7 @@ class TestE6Honesty:
     def test_fixer_messages_never_reference_templates_path(self):
         import inspect
 
-        from webapp.agents import graph as g
+        from agents import graph as g
 
         src = inspect.getsource(g._contract_fix_message)
         assert "the full template is in your system prompt" not in src

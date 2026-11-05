@@ -70,7 +70,7 @@ class TestStateDeclarations:
             assert field in src, f"ScrapeState is missing {field}"
 
     def test_keys_survive_typing_check(self):
-        from webapp.agents.state import ScrapeState
+        from agents.state import ScrapeState
 
         annotations = ScrapeState.__annotations__
         for field in (

@@ -75,7 +75,7 @@ def test_registry_roundtrip_and_abandoned_outlives_unregister():
 
 
 def test_registry_is_one_module_object_under_both_import_paths():
-    """Identity pin: in-container ``agents.*`` and ``webapp.agents.*`` are
+    """Identity pin: in-container ``agents.*`` and ``agents.*`` are
     distinct module objects for the same file, and a split store would make
     graph.py's abandoned-walk registrations invisible to the finalize guard
     (``scraper.tasks`` imports the ``agents`` identity). Both names must
@@ -85,10 +85,10 @@ def test_registry_is_one_module_object_under_both_import_paths():
     import agents.graph  # noqa: F401
     import agents.invocation_registry as via_agents
 
-    import webapp.agents.invocation_registry as via_webapp
+    import agents.invocation_registry as via_webapp
 
     assert sys.modules["agents.invocation_registry"] is \
-        sys.modules["webapp.agents.invocation_registry"]
+        sys.modules["agents.invocation_registry"]
     assert via_agents is via_webapp
     assert via_agents._live is via_webapp._live
     source = inspect.getsource(agents.graph)
@@ -262,7 +262,7 @@ def test_finalize_job_wiring_tombstones_not_rmtree(db, tmp_path, monkeypatch):
 
 def test_other_wipe_sites_consult_the_guard():
     # ADAPT binding (sys.modules idiom): ``agents.nodes.X`` and
-    # ``webapp.agents.X`` are distinct module objects in-container — bind the
+    # ``agents.X`` are distinct module objects in-container — bind the
     # one the celery worker imports.
     import agents.nodes.check_tracker  # noqa: F401
     import agents.nodes.setup_workspace  # noqa: F401

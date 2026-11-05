@@ -54,3 +54,22 @@ def _disarm_invocation_cancel():
     _rearm()
     yield
     _rearm()
+
+
+@pytest.fixture(autouse=True)
+def _stub_browser_health_gates(request, monkeypatch):
+    """Mirror of tests/conftest.py's fixture, for this suite.
+
+    [2026-11-05 gate #3] Both /health gates (``browser_service_healthy`` /
+    ``browser_service_strict_ok``) do a live ``httpx.get`` with no cache;
+    under full-suite load the polls ReadTimeout and health-gated consumer
+    paths flip to "browser_service unhealthy". Stub both gates True;
+    ``@pytest.mark.real_health_gates`` opts out, and a test-body re-patch
+    (e.g. strict_ok False for a park test) wins over the stub.
+    """
+    if request.node.get_closest_marker("real_health_gates"):
+        return
+    from agents.tools import browser_http as bh
+
+    monkeypatch.setattr(bh, "browser_service_healthy", lambda: True)
+    monkeypatch.setattr(bh, "browser_service_strict_ok", lambda: True)

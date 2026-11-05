@@ -43,7 +43,7 @@ django.setup()
 
 import pytest  # noqa: E402
 
-from webapp.agents.nodes.route_after_testing import (  # noqa: E402
+from agents.nodes.route_after_testing import (  # noqa: E402
     _discovery_coverage_failure,
     classify_test_failure,
 )

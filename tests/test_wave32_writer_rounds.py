@@ -28,8 +28,8 @@ import django  # noqa: E402
 
 django.setup()
 
-import webapp.agents.graph as g  # noqa: E402
-from webapp.agents.tools.context import (  # noqa: E402
+import agents.graph as g  # noqa: E402
+from agents.tools.context import (  # noqa: E402
     clear_tool_context,
 )
 
@@ -103,7 +103,7 @@ class TestToolDeadlineCap:
         """The cap stamp must not disturb the W24-1 disarm latch: an
         abandoned writer invocation still marks its invocation cancelled."""
 
-        from webapp.agents.tools import context as tctx
+        from agents.tools import context as tctx
 
         fired: list[tuple] = []
         real = tctx.mark_invocation_cancelled

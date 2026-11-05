@@ -84,9 +84,10 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **opts):
+        from agents import graph
+
         from scraper.models import ProbeCache, ScrapeJob, Site
         from src.content_types import get_content_type
-        from webapp.agents import graph
 
         slug = opts["site_slug"]
         node = opts["node"]
@@ -231,7 +232,7 @@ class Command(BaseCommand):
         # 6. Dispatch to the node's _invoke_* function (same code path as production).
         fn = getattr(graph, f"_invoke_{node}", None)
         if fn is None or not callable(fn):
-            raise CommandError(f"No _invoke_{node} in webapp.agents.graph")
+            raise CommandError(f"No _invoke_{node} in agents.graph")
         config = {"recursion_limit": graph.AGENT_RECURSION_MAP.get(node, graph.AGENT_RECURSION_LIMIT)}
 
         self.stdout.write(

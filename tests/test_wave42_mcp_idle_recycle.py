@@ -193,7 +193,7 @@ class TestWalkClaimSender:
     """The sender's runtime behavior (posted shape, never raises)."""
 
     def test_posts_ttl_and_swallows_errors(self, monkeypatch):
-        from webapp.agents import graph
+        from agents import graph
 
         posted = {}
 
@@ -213,7 +213,7 @@ class TestWalkClaimSender:
         assert posted["url"].endswith("/mcp/walk-claim")
 
     def test_sender_never_raises(self, monkeypatch):
-        from webapp.agents import graph
+        from agents import graph
 
         def boom(*a, **kw):
             raise RuntimeError("browser-service down")

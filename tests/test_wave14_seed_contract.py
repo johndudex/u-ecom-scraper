@@ -161,7 +161,7 @@ class TestFilterSeedPayload:
 
 class TestSetupWorkspaceSurface:
     def test_filter_seed_urls_delegates_full_host_rule(self):
-        from webapp.agents.nodes.setup_workspace import _filter_seed_urls
+        from agents.nodes.setup_workspace import _filter_seed_urls
 
         urls = [
             "https://athleta.gap.com/product/p1",

@@ -111,7 +111,7 @@ class TestCheckTrackerResolvedDiff:
     def _changed(self, state, prior):
         from types import SimpleNamespace
 
-        from webapp.agents.nodes.check_tracker import _fields_changed
+        from agents.nodes.check_tracker import _fields_changed
 
         return _fields_changed(state, SimpleNamespace(
             target_fields=prior.get("target_fields", []),
@@ -146,7 +146,7 @@ class TestCheckTrackerResolvedDiff:
 
 class TestConsumerSeams:
     def test_normalize_prune_admits_resolved_and_raw(self):
-        from webapp.agents.nodes.normalize_fields import _prune_to_schema
+        from agents.nodes.normalize_fields import _prune_to_schema
 
         state = {"target_fields": ["product name"],
                  "resolved_fields": ["title"]}

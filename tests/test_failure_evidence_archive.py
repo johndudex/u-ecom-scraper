@@ -50,7 +50,7 @@ def _workspace(tmp_path, report: dict | None):
 def _archive(tmp_path, fm, status="FAILED", slug="acme-com", job_id=71):
     from django.test.utils import override_settings
 
-    from webapp.agents.graph import _archive_failure_evidence
+    from agents.graph import _archive_failure_evidence
 
     with override_settings(PROJECT_ROOT=str(tmp_path)):
         _archive_failure_evidence(slug, job_id, status)

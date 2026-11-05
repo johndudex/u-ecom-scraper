@@ -7,7 +7,7 @@ Evidence base (all read-only, derived from existing rows — no new writes,
 no migration):
 - USED (injected): the writer's prompt carries deterministic distillation
   blocks whose header is baked by
-  ``webapp.agents.subagents._learned_notes_block``:
+  ``agents.subagents._learned_notes_block``:
   "### LEARNED SKILL NOTES (from `<skill>`, newest first ...". Verified on
   real jobs 455/460-463 (wave-43 e2e).
 - USED (loaded): ToolCallLog rows with tool_name='load_skill' and

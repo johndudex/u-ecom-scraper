@@ -57,7 +57,7 @@ django.setup()
 import pytest  # noqa: E402
 
 fv = importlib.import_module("src.field_verification")  # noqa: E402
-graph = importlib.import_module("webapp.agents.graph")  # noqa: E402
+graph = importlib.import_module("agents.graph")  # noqa: E402
 
 # The literal prose selector 690's product_analysis carried (golde.co).
 PROSE_JSONLD_SELECTOR = (

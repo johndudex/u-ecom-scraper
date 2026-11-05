@@ -157,20 +157,20 @@ class _RC1Base:
 
 class TestRC1ReadsYield(_RC1Base):
     def test_junk_yield_arms_the_fallback(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         assert _execution_zero_discovery(
             self._result(tmp_path, dict(JOB85_COVERAGE))
         ) is True
 
     def test_genuine_catalog_end_still_does_not(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         cov = dict(JOB85_COVERAGE, discovered_urls=900, stop_reason="max_pages_hit")
         assert _execution_zero_discovery(self._result(tmp_path, cov)) is False
 
     def test_healthy_yield_still_does_not(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         cov = dict(JOB85_COVERAGE, discovered_urls=107, found=50)
         assert _execution_zero_discovery(self._result(tmp_path, cov)) is False
@@ -185,12 +185,12 @@ class TestCriteriaCandidate(_RC1Base):
                 "search_criteria": criteria, "input_mode": "list_page"}
 
     def test_criteria_used_when_navigator_promoted_nothing(self):
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         assert _distinct_same_domain_listing(self._state(), JOB_URL) == LISTING
 
     def test_navigator_promotion_outranks_criteria(self):
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         other = "https://www.supercheapauto.com.au/brands/other-brand"
         assert _distinct_same_domain_listing(
@@ -198,13 +198,13 @@ class TestCriteriaCandidate(_RC1Base):
         ) == other
 
     def test_criteria_must_be_url_shaped(self):
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         st = self._state(criteria="hardkorr lighting")
         assert _distinct_same_domain_listing(st, JOB_URL) == ""
 
     def test_criteria_cross_domain_rejected(self):
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         st = self._state(criteria="https://other-shop.org/brands/hardkorr")
         assert _distinct_same_domain_listing(st, JOB_URL) == ""
@@ -213,19 +213,19 @@ class TestCriteriaCandidate(_RC1Base):
         # [wave-61] 3-deep fallback chain: with criteria already used as the
         # primary, the job URL is the last-resort rescue candidate (bounded
         # at one retry either way).
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         assert _distinct_same_domain_listing(self._state(), LISTING) == JOB_URL
 
     def test_no_criteria_no_nav_means_no_retry(self):
-        from webapp.agents.nodes.run_execution import _distinct_same_domain_listing
+        from agents.nodes.run_execution import _distinct_same_domain_listing
 
         assert _distinct_same_domain_listing(self._state(criteria=""), JOB_URL) == ""
 
 
 class TestRC1EndToEndJob85(_RC1Base):
     def test_junk_zero_retries_once_on_the_user_listing(self, tmp_path):
-        from webapp.agents.nodes.run_execution import _maybe_retry_execution_listing
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
 
         state = {"url": JOB_URL, "navigation_analysis": {},
                  "search_criteria": LISTING, "input_mode": "list_page"}
@@ -252,13 +252,13 @@ class TestRC1EndToEndJob85(_RC1Base):
 
 class TestProbeGates(_RC1Base):
     def test_probe_yield_dead_junk(self):
-        from webapp.agents.graph import _probe_yield_dead
+        from agents.graph import _probe_yield_dead
 
         assert _probe_yield_dead({"discovered_urls": 1, "stop_reason": "short_page"}) is True
         assert _probe_yield_dead({"discovered_urls": 0, "stop_reason": ""}) is True
 
     def test_probe_yield_alive(self):
-        from webapp.agents.graph import _probe_yield_dead
+        from agents.graph import _probe_yield_dead
 
         assert _probe_yield_dead({"discovered_urls": 50, "stop_reason": "max_pages_hit"}) is False
         assert _probe_yield_dead({"discovered_urls": 0, "stop_reason": "navigate_error"}) is False
@@ -270,7 +270,7 @@ class TestProbeGates(_RC1Base):
         URL-shaped (job-310 shape, see TestJob72CriteriaFirstChain).
         [wave-61] the alternate is the 3-deep fallback chain's first survivor:
         promotion (absent here) → the list_page job URL."""
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         state = {"input_mode": "list_page", "url": JOB_URL,
                  "search_criteria": LISTING}
@@ -279,7 +279,7 @@ class TestProbeGates(_RC1Base):
         assert alt == JOB_URL
 
     def test_retry_warranted_on_junk_yield(self):
-        from webapp.agents.graph import _probe_retry_warranted
+        from agents.graph import _probe_retry_warranted
 
         # Junk on the primary (criteria) listing with a DISTINCT navigator
         # promotion → one retry is warranted.
@@ -298,7 +298,7 @@ class TestProbeGates(_RC1Base):
         retry is bounded, and a dead PDP yield lands in the attempt ledger —
         which then VETOES any demotion onto the PDP (the 653-inverse guard):
         a fallback the probe proved dead is never a demotion target."""
-        from webapp.agents.graph import _probe_listing_candidates, _probe_retry_warranted
+        from agents.graph import _probe_listing_candidates, _probe_retry_warranted
 
         state = {"input_mode": "list_page", "url": JOB_URL,
                  "navigation_analysis": {}, "search_criteria": LISTING}
@@ -309,7 +309,7 @@ class TestProbeGates(_RC1Base):
         assert _probe_retry_warranted(state, junk) is True
 
     def test_retry_not_warranted_on_healthy_yield(self):
-        from webapp.agents.graph import _probe_retry_warranted
+        from agents.graph import _probe_retry_warranted
 
         state = {"input_mode": "list_page", "url": JOB_URL,
                  "navigation_analysis": {"discovery": {"listing_url": LISTING}}}
@@ -349,7 +349,7 @@ class TestMultisourceWiring:
         assert "if not primary_products:" not in src
 
     def test_url_shaped_criteria_predicate(self):
-        from webapp.agents.nodes.run_execution import _url_shaped_criteria
+        from agents.nodes.run_execution import _url_shaped_criteria
 
         assert _url_shaped_criteria({"search_criteria": LISTING}) == LISTING
         assert _url_shaped_criteria({"search_criteria": "hardkorr lights"}) == ""
@@ -386,12 +386,12 @@ class TestJob72CriteriaFirstChain:
     # ── the scope target ──
 
     def test_scope_target_firstn(self):
-        from webapp.agents.nodes.run_execution import _scope_target
+        from agents.nodes.run_execution import _scope_target
 
         assert _scope_target(self._job72_state()) == 10
 
     def test_scope_target_defaults_are_conservative(self):
-        from webapp.agents.nodes.run_execution import _scope_target
+        from agents.nodes.run_execution import _scope_target
 
         assert _scope_target({}) == 1
         assert _scope_target({"scope": "full"}) == 1
@@ -407,13 +407,13 @@ class TestJob72CriteriaFirstChain:
     # ── probe candidates mirror the execution chain ──
 
     def test_probe_primary_is_the_criteria_listing(self):
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         primary, alt = _probe_listing_candidates(self._job72_state())
         assert primary == self.CRITERIA
 
     def test_probe_retry_uses_promotion_when_distinct(self):
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         other = "https://www.rag-bone.com/womens/denim"
         primary, alt = _probe_listing_candidates(
@@ -426,7 +426,7 @@ class TestJob72CriteriaFirstChain:
         # [wave-61] criteria == promotion → both collapse to one candidate;
         # the alternate becomes the 3-deep chain's next survivor (the PDP job
         # URL, last resort — a measured retry, never a re-run of the same URL).
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         primary, alt = _probe_listing_candidates(self._job72_state())
         assert alt == self.PDP, (
@@ -436,7 +436,7 @@ class TestJob72CriteriaFirstChain:
     def test_job310_shape_still_selects_the_job_url(self):
         """Regression lock: pillowtalk's contract — no URL-shaped criteria →
         the job URL remains the list_page listing."""
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         st = {
             "url": LISTING,
@@ -453,7 +453,7 @@ class TestJob72CriteriaFirstChain:
         # carry the criteria listing as PRIMARY at the probe too (execution
         # has injected criteria-first for navigation since job 72; the probe
         # env walk lands on the same URL either way).
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         st = self._job72_state(input_mode="navigation")
         primary, alt = _probe_listing_candidates(st)
@@ -482,7 +482,7 @@ class TestJob72CriteriaFirstChain:
         # _tester_listing_candidate helper (which now also F17-guards the
         # candidate); job 72's contract — a URL-shaped search_criteria is
         # injectable when discovery.listing_url is absent — is unchanged.
-        from webapp.agents.tools import shell_tools
+        from agents.tools import shell_tools
 
         cand, note = shell_tools._tester_listing_candidate({
             "url": "https://s.example.com/products/x",
@@ -511,7 +511,7 @@ class TestJob72CriteriaFirstChain:
 
 
 def _target_of(state):
-    from webapp.agents.nodes.run_execution import _scope_target
+    from agents.nodes.run_execution import _scope_target
 
     return _scope_target(state)
 

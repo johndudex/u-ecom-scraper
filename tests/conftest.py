@@ -54,3 +54,30 @@ def _disarm_invocation_cancel():
     _rearm()
     yield
     _rearm()
+
+
+@pytest.fixture(autouse=True)
+def _stub_browser_health_gates(request, monkeypatch):
+    """No test may hit the live browser_service /health endpoint.
+
+    [2026-11-05 gate #3] Both gates (``browser_service_healthy`` and
+    ``browser_service_strict_ok``) do a live ``httpx.get`` with no cache.
+    In an idle environment a live poll answers 200 fast, which is why
+    unpatched consumer paths passed small batches — but under full-suite
+    load the polls ReadTimeout and every health-gated consumer path flips
+    to "browser_service unhealthy" (21 of gate #3's 27 failures).
+
+    Stub both gates to True for every test. Tests that exercise the gates
+    themselves mark ``@pytest.mark.real_health_gates`` to opt out, and
+    tests that need a gate to read False re-patch it in the test body
+    (later ``monkeypatch.setattr`` on the same target wins).
+
+    Mirrored in webapp/conftest.py — the two suites share one module
+    object (single process-global store), so both need the stub.
+    """
+    if request.node.get_closest_marker("real_health_gates"):
+        return
+    from agents.tools import browser_http as bh
+
+    monkeypatch.setattr(bh, "browser_service_healthy", lambda: True)
+    monkeypatch.setattr(bh, "browser_service_strict_ok", lambda: True)

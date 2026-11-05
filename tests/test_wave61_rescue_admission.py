@@ -96,7 +96,7 @@ class _Harness:
         self.redispatch = redispatch
 
     def run(self, result, state, job_id=1):
-        from webapp.agents.nodes.run_execution import (
+        from agents.nodes.run_execution import (
             _maybe_retry_execution_listing,
         )
 

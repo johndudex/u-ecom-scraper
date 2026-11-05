@@ -66,7 +66,7 @@ def _zero_state(**over):
 
 class TestRouteAfterExecution:
     def _route(self, state):
-        from webapp.agents.graph import _route_after_execution
+        from agents.graph import _route_after_execution
 
         return _route_after_execution(state)
 
@@ -238,7 +238,7 @@ class TestRecycleFeedsTheLadder:
     def test_recorded_strategy_escalates_to_next_rung(self):
         """The recycle records the failed strategy exactly as route_after_testing
         does — _escalate_strategy must then refuse to re-pick it and move up."""
-        from webapp.agents.graph import _escalate_strategy
+        from agents.graph import _escalate_strategy
 
         analysis, goto = _escalate_strategy(
             {"strategy": "http_requests"}, {"http_requests"},
@@ -247,7 +247,7 @@ class TestRecycleFeedsTheLadder:
         assert goto is None  # ladder not exhausted — a real rung remains
 
     def test_playwright_exhaustion_does_not_manufacture_internal_api(self):
-        from webapp.agents.graph import _escalate_strategy
+        from agents.graph import _escalate_strategy
 
         analysis, goto = _escalate_strategy(
             {"strategy": "playwright"}, {"http_requests", "http_navigation", "playwright"},
@@ -262,7 +262,7 @@ class TestRecycleFeedsTheLadder:
         # The dupe guard is structural: the entry _route_after_execution
         # appends uses the same {strategy, reason} shape _decide_strategy
         # dedupes against.
-        from webapp.agents.graph import _route_after_execution
+        from agents.graph import _route_after_execution
 
         upd = _update(_route_after_execution(_zero_state()))
         assert isinstance(upd["strategies_tried"][0], dict)

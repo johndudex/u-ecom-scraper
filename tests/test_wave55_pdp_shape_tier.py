@@ -54,7 +54,7 @@ from src.discovery_quality import row_url_is_item_shaped  # noqa: E402
 # The nodes package re-exports a NODE FUNCTION named route_after_testing, so a
 # plain `from ... import route_after_testing` binds the function, not the
 # module (test_wave51_nonitem_rows.py hits the same seam).
-_rat = importlib.import_module("webapp.agents.nodes.route_after_testing")
+_rat = importlib.import_module("agents.nodes.route_after_testing")
 
 scraper_tasks = pytest.importorskip("scraper.tasks")
 

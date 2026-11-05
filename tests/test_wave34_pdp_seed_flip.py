@@ -378,7 +378,7 @@ class TestMultiLineCriteria:
         assert LISTING_URL in note and "catalog/6-women" not in note
 
     def test_url_shaped_criteria_returns_first_line(self):
-        from webapp.agents.nodes.run_execution import _url_shaped_criteria
+        from agents.nodes.run_execution import _url_shaped_criteria
         assert _url_shaped_criteria({"search_criteria": MULTI}) == LISTING_URL
         assert _url_shaped_criteria({"search_criteria": "levis"}) == ""
 
@@ -390,7 +390,7 @@ class TestMultiLineCriteria:
         # the SAME multiline helper transitively (resolver →
         # _url_shaped_criteria → first_criteria_url, run_execution.py).
         assert src.count("first_criteria_url(") >= 3
-        from webapp.agents.graph import _probe_listing_candidates
+        from agents.graph import _probe_listing_candidates
 
         st = {"input_mode": "list_page", "url": PDP_URL,
               "search_criteria": MULTI, "navigation_analysis": {}}

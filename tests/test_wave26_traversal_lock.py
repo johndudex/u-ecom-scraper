@@ -143,7 +143,7 @@ class TestLogging:
         r.set(_TRAVERSAL_LOCK_KEY, "999", nx=True, ex=60)
         import logging
 
-        with caplog.at_level(logging.WARNING, logger="webapp.agents.graph"):
+        with caplog.at_level(logging.WARNING, logger="agents.graph"):
             with _mcp_browser_lock(job_id=7, wait_timeout=0.2, poll_interval=0.05):
                 pass
         assert any("TRAVERSAL-LOCK" in r2.message for r2 in caplog.records), (

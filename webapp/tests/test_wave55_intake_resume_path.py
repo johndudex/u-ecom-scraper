@@ -57,7 +57,7 @@ SLUG = "books-example-com"
 def _mute_resume_log(monkeypatch):
     """``check_tracker`` logs one [RESUME-INVOCATION] row via graph's helper.
     Patch the module OBJECTS (never the string path — ``agents.*`` and
-    ``webapp.agents.*`` are distinct module objects on this sys.path) so the
+    ``agents.*`` are distinct module objects on this sys.path) so the
     test does not depend on which spelling some earlier file imported."""
     import types
 
@@ -65,7 +65,7 @@ def _mute_resume_log(monkeypatch):
         import agents.graph  # noqa: F401
     except Exception:
         return
-    for name in ("agents.graph", "webapp.agents.graph"):
+    for name in ("agents.graph", "agents.graph"):
         mod = sys.modules.get(name)
         if isinstance(mod, types.ModuleType) and hasattr(mod, "_log_event_row"):
             monkeypatch.setattr(mod, "_log_event_row", lambda *a, **k: None)

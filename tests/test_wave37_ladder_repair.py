@@ -24,7 +24,7 @@ django.setup()
 
 import ast  # noqa: E402
 
-from webapp.agents.draft_safety import (  # noqa: E402
+from agents.draft_safety import (  # noqa: E402
     ladder_preservation_violation,
     repair_ladder_violation,
 )

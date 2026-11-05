@@ -42,10 +42,10 @@ django.setup()
 
 import pytest  # noqa: E402
 
-fc = importlib.import_module("webapp.agents.nodes.field_confirmation")
-rat = importlib.import_module("webapp.agents.nodes.route_after_testing")
+fc = importlib.import_module("agents.nodes.field_confirmation")
+rat = importlib.import_module("agents.nodes.route_after_testing")
 
-from webapp.agents.constants import MAX_TEST_RETRIES  # noqa: E402
+from agents.constants import MAX_TEST_RETRIES  # noqa: E402
 
 
 # ─── Fixtures: the two fleet shapes (690 golde / 680 nordstrom) ┴─────────────

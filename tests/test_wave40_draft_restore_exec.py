@@ -27,7 +27,7 @@ def _re_mod():
     # submodule — attribute access gives a function, not the module. Import it
     # under the ``agents`` identity so the node's function-local
     # ``from ..draft_safety import ...`` resolves to the SAME module object the
-    # tests below patch (``webapp.agents.draft_safety`` is a *second*, distinct
+    # tests below patch (``agents.draft_safety`` is a *second*, distinct
     # module object in sys.modules — patching it would silently land nowhere).
     import agents.nodes.run_execution  # noqa: F401  (registers the submodule)
 

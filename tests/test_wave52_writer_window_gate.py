@@ -31,7 +31,7 @@ from unittest import mock
 
 
 def _gate(canary, sleep=mock.MagicMock(), env=None):
-    import webapp.agents.graph as g
+    import agents.graph as g
 
     keys = (
         "WRITER_WINDOW_GATE", "WRITER_WINDOW_GATE_MAX_CYCLES",
@@ -166,7 +166,7 @@ class TestWriterWindowGate:
         assert sleep.call_args_list == [mock.call(120), mock.call(120)]
 
     def test_payload_is_writer_shaped(self):
-        from webapp.agents.graph import _writer_canary_payload
+        from agents.graph import _writer_canary_payload
 
         payload = _writer_canary_payload()
         assert payload["stream"] is True
@@ -183,7 +183,7 @@ class TestGateIsWired:
         scraper_analyzer bounce re-entry) waits out a live window."""
         import inspect
 
-        import webapp.agents.graph as g
+        import agents.graph as g
 
         src = inspect.getsource(g._invoke_code_writer)
         assert "_writer_window_gate(job_id, agent=agent)" in src
@@ -196,7 +196,7 @@ class TestGateIsWired:
         a deliberate wait must not heartbeat as liveness."""
         import inspect
 
-        import webapp.agents.graph as g
+        import agents.graph as g
 
         src = inspect.getsource(g._invoke_code_writer)
         assert src.index("_writer_window_gate(job_id, agent=agent)") < src.index(
@@ -208,7 +208,7 @@ class TestGateIsWired:
         writer's raw endpoint uses (ZAI_BASE_URL), not a different door."""
         import inspect
 
-        import webapp.agents.graph as g
+        import agents.graph as g
 
         src = inspect.getsource(g._writer_canary_ttfb)
         assert "ZAI_BASE_URL" in src

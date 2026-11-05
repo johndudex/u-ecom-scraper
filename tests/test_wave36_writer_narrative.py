@@ -27,7 +27,7 @@ django.setup()
 
 import pytest  # noqa: E402
 
-from webapp.agents.subagents import (  # noqa: E402
+from agents.subagents import (  # noqa: E402
     _field_guidance_section,
     _mapping_narrative_lines,
     _user_requirements_section,
@@ -101,7 +101,7 @@ class TestWriterNarrative:
 
 class TestDistillationFieldsLine:
     def test_fields_line_uses_union(self):
-        from webapp.agents.subagents import _platform_distillation
+        from agents.subagents import _platform_distillation
 
         state = _state()
         state["site_analysis"] = {}

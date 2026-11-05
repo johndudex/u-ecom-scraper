@@ -37,7 +37,7 @@ django.setup()
 
 import pytest  # noqa: E402
 
-from webapp.agents.graph import (  # noqa: E402
+from agents.graph import (  # noqa: E402
     _SHORTFALL_REMEDIATION_MAX,
     _execution_shortfall_reason,
 )
@@ -111,7 +111,7 @@ class TestShortfallVerdict:
 
     def test_bound_is_one_and_declared(self):
         assert _SHORTFALL_REMEDIATION_MAX == 1
-        from webapp.agents.state import ScrapeState
+        from agents.state import ScrapeState
 
         for key in ("shortfall_remediation_count", "prior_output_file",
                     "prior_product_count"):
@@ -129,28 +129,28 @@ class TestCodeFixableSignature:
         return str(path)
 
     def test_high_failures_with_escalations_is_code_fixable(self, tmp_path):
-        from webapp.agents.graph import _execution_code_fixable
+        from agents.graph import _execution_code_fixable
 
         assert _execution_code_fixable(
             self._out(tmp_path, failed=9, escalations=2), items=3
         )
 
     def test_no_escalations_is_not_code_fixable(self, tmp_path):
-        from webapp.agents.graph import _execution_code_fixable
+        from agents.graph import _execution_code_fixable
 
         assert not _execution_code_fixable(
             self._out(tmp_path, failed=9, escalations=0), items=3
         )
 
     def test_few_failures_is_not_code_fixable(self, tmp_path):
-        from webapp.agents.graph import _execution_code_fixable
+        from agents.graph import _execution_code_fixable
 
         assert not _execution_code_fixable(
             self._out(tmp_path, failed=1, escalations=2), items=3
         )
 
     def test_unreadable_output_is_not_code_fixable(self, tmp_path):
-        from webapp.agents.graph import _execution_code_fixable
+        from agents.graph import _execution_code_fixable
 
         assert not _execution_code_fixable(
             str(tmp_path / "missing.json"), items=3
@@ -162,7 +162,7 @@ class TestRouteIntegration:
     shortfall — with the declared counter bound."""
 
     def _route(self, state, monkeypatch=None):
-        from webapp.agents.graph import _route_after_execution
+        from agents.graph import _route_after_execution
 
         return _route_after_execution(state)
 

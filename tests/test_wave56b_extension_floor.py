@@ -27,7 +27,7 @@ django.setup()
 
 import pytest  # noqa: E402
 
-from webapp.agents.graph import JOB_BUDGET_FINALIZE_MARGIN, _join_with_activity_extension
+from agents.graph import JOB_BUDGET_FINALIZE_MARGIN, _join_with_activity_extension
 
 
 class _FreshActivity:

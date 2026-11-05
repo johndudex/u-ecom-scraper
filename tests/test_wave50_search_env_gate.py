@@ -20,7 +20,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from webapp.agents.nodes.run_execution import _query_shaped  # noqa: E402
+from agents.nodes.run_execution import _query_shaped  # noqa: E402
 
 RE = ROOT / "webapp" / "agents" / "nodes" / "run_execution.py"
 

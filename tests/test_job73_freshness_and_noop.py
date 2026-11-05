@@ -261,13 +261,13 @@ class TestEntryStampSemantics:
 
 class TestNoopGateBudgetAwareness:
     def test_first_noop_on_a_non_final_round_is_allowed(self):
-        from webapp.agents.graph import _noop_should_escalate
+        from agents.graph import _noop_should_escalate
 
         assert _noop_should_escalate(1, 0) is False
         assert _noop_should_escalate(1, 1) is False
 
     def test_second_noop_always_escalates(self):
-        from webapp.agents.graph import _noop_should_escalate
+        from agents.graph import _noop_should_escalate
 
         assert _noop_should_escalate(2, 0) is True
         assert _noop_should_escalate(3, 1) is True
@@ -275,12 +275,12 @@ class TestNoopGateBudgetAwareness:
     def test_first_noop_on_the_final_round_escalates(self):
         """The job-73 shape: retry budget exhausted, writer ships a
         byte-identical draft — the last round must not be spent on it."""
-        from webapp.agents.graph import _noop_should_escalate
+        from agents.graph import _noop_should_escalate
 
         assert _noop_should_escalate(1, 2) is True
 
     def test_no_noop_never_escalates(self):
-        from webapp.agents.graph import _noop_should_escalate
+        from agents.graph import _noop_should_escalate
 
         assert _noop_should_escalate(0, 2) is False
 

@@ -33,10 +33,10 @@ import importlib  # noqa: E402
 
 import pytest  # noqa: E402
 
-import webapp.agents.graph as g  # noqa: E402
-from webapp.agents import draft_safety as ds  # noqa: E402
+import agents.graph as g  # noqa: E402
+from agents import draft_safety as ds  # noqa: E402
 
-sw = importlib.import_module("webapp.agents.nodes.setup_workspace")
+sw = importlib.import_module("agents.nodes.setup_workspace")
 
 GOOD_DRAFT = (
     b"import argparse\n"

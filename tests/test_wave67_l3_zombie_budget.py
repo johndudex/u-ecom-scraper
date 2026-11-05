@@ -166,7 +166,7 @@ class TestAbandonReaper:
             def invoke(self, inp, cfg=None):
                 time.sleep(1.0)
 
-        with caplog.at_level(logging.WARNING, logger="webapp.agents.graph"):
+        with caplog.at_level(logging.WARNING, logger="agents.graph"):
             res = self._invoke(Stuck(), timeout=0.2)
         assert res.get("_error_class") == "WallClockTimeout"
 
@@ -197,7 +197,7 @@ class TestAbandonReaper:
                 done.set()
                 return {"messages": ["late"]}
 
-        with caplog.at_level(logging.WARNING, logger="webapp.agents.graph"):
+        with caplog.at_level(logging.WARNING, logger="agents.graph"):
             res = self._invoke(SlowAgent(), timeout=0.2)
         assert res.get("_error_class") == "WallClockTimeout"
         assert done.wait(timeout=3), "zombie should have finished on its own"

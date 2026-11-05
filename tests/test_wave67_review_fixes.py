@@ -157,17 +157,17 @@ class TestM5DedupeVocabulary:
 
 class TestM1SafeFoundCount:
     def test_int_passthrough(self):
-        from webapp.agents.graph import _safe_found_count
+        from agents.graph import _safe_found_count
 
         assert _safe_found_count(7) == 7
 
     def test_numeric_string(self):
-        from webapp.agents.graph import _safe_found_count
+        from agents.graph import _safe_found_count
 
         assert _safe_found_count("12") == 12
 
     def test_none_and_garbage_are_zero(self):
-        from webapp.agents.graph import _safe_found_count
+        from agents.graph import _safe_found_count
 
         assert _safe_found_count(None) == 0
         assert _safe_found_count("many") == 0
@@ -175,7 +175,7 @@ class TestM1SafeFoundCount:
         assert _safe_found_count({"urls": 3}) == 1
 
     def test_container_falls_back_to_len(self):
-        from webapp.agents.graph import _safe_found_count
+        from agents.graph import _safe_found_count
 
         assert _safe_found_count(["a", "b"]) == 2
 
@@ -185,7 +185,7 @@ class TestM1SafeFoundCount:
 
 class TestM1SalvageSeed:
     def test_substantial_same_template_draft_is_salvage_seed(self, tmp_path):
-        from webapp.agents.scaffold import SALVAGE_SEED_MIN_LINES, is_salvage_seed
+        from agents.scaffold import SALVAGE_SEED_MIN_LINES, is_salvage_seed
 
         draft = tmp_path / "scraper_draft.py"
         draft.write_text("# broken but substantial\n" * (SALVAGE_SEED_MIN_LINES + 5))
@@ -198,7 +198,7 @@ class TestM1SalvageSeed:
         )
 
     def test_template_mismatch_or_missing_or_thin_is_not(self, tmp_path):
-        from webapp.agents.scaffold import is_salvage_seed
+        from agents.scaffold import is_salvage_seed
 
         draft = tmp_path / "scraper_draft.py"
         draft.write_text("# thin\n")
@@ -225,7 +225,7 @@ class TestM1SalvageSeed:
         """Composition pin via the node's own decision function: the salvage
         seed must be left alone (m1's failure mode was the scaffold
         overwriting it), while fresh and EOW arms keep their behavior."""
-        from webapp.agents import graph as g
+        from agents import graph as g
 
         damaged = tmp_path / "scraper_draft.py"
         damaged.write_text("# ~1000 correct lines, one bad regex\n" * 300)
@@ -259,7 +259,7 @@ class TestM4ZombieGraceEnv:
     def test_malformed_value_falls_back_to_60(self):
         import importlib
 
-        from webapp.agents import graph as g
+        from agents import graph as g
 
         with mock.patch.dict(os.environ, {"ZOMBIE_JOIN_GRACE_S": "not-a-number"}):
             try:
@@ -275,7 +275,7 @@ class TestM4ZombieGraceEnv:
 
 class TestM7SiteNameEscape:
     def test_quoted_title_round_trips(self):
-        from webapp.agents.scaffold import build_scaffold
+        from agents.scaffold import build_scaffold
 
         template = 'SITE_NAME = "{SITE_NAME}"\nOUTPUT_KEY = "{OUTPUT_KEY}"\n'
         name = 'John\'s "Home & Garden" Store'
@@ -292,7 +292,7 @@ class TestM7SiteNameEscape:
 
 class TestM2LearnerPaths:
     def test_message_prefers_analysis_dir(self):
-        from webapp.agents.subagents import build_skill_learner_message
+        from agents.subagents import build_skill_learner_message
 
         msg = build_skill_learner_message({"site_slug": "acme", "url": "https://acme.com"})
         text = msg[0].content if hasattr(msg[0], "content") else str(msg[0])

@@ -21,7 +21,7 @@ import django  # noqa: E402
 
 django.setup()
 
-from webapp.agents.graph import _sanitize_pass_verdict  # noqa: E402
+from agents.graph import _sanitize_pass_verdict  # noqa: E402
 
 
 def test_pass_with_zero_items_force_failed():

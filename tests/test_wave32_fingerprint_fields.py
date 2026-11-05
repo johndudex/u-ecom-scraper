@@ -27,7 +27,7 @@ django.setup()
 
 import importlib  # noqa: E402
 
-rat = importlib.import_module("webapp.agents.nodes.route_after_testing")
+rat = importlib.import_module("agents.nodes.route_after_testing")
 wm = importlib.import_module("src.writer_memory")
 
 

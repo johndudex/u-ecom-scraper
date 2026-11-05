@@ -17,7 +17,7 @@ import django  # noqa: E402
 
 django.setup()
 
-from webapp.agents.graph import _strip_off_domain_links  # noqa: E402
+from agents.graph import _strip_off_domain_links  # noqa: E402
 
 
 class _R:

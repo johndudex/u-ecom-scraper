@@ -59,13 +59,13 @@ def _grab(src: str, name: str) -> str:
 
 class TestProbeStopReasonNormalization:
     def test_exhaustion_flavored_reasons_reclassify_to_empty_first_page(self):
-        from webapp.agents.graph import _normalize_probe_stop_reason
+        from agents.graph import _normalize_probe_stop_reason
 
         for sr in ("short_page", "no_next_link", "no_new_items"):
             assert _normalize_probe_stop_reason(sr) == "empty_first_page", sr
 
     def test_hard_and_unknown_reasons_pass_through(self):
-        from webapp.agents.graph import _normalize_probe_stop_reason
+        from agents.graph import _normalize_probe_stop_reason
 
         assert _normalize_probe_stop_reason("navigate_error") == "navigate_error"
         assert _normalize_probe_stop_reason("") == ""
@@ -77,8 +77,8 @@ class TestProbeStopReasonNormalization:
         must FAIL via the coverage gate and classify as a strategy problem —
         the retry must hand code_writer/refit a strategy switch, not a
         field-tweak loop."""
-        from webapp.agents.graph import _normalize_probe_stop_reason
-        from webapp.agents.nodes.route_after_testing import (
+        from agents.graph import _normalize_probe_stop_reason
+        from agents.nodes.route_after_testing import (
             _discovery_coverage_failure,
             classify_test_failure,
         )
@@ -108,7 +108,7 @@ class TestProbeReturnContract:
     def _probe(self, state, slug="s", tmp=None):
         from django.test.utils import override_settings
 
-        from webapp.agents.graph import _probe_phase1_discovery
+        from agents.graph import _probe_phase1_discovery
 
         with override_settings(PROJECT_ROOT=str(tmp or ROOT)):
             return _probe_phase1_discovery(slug, state, 1)
@@ -168,7 +168,7 @@ class TestProbeExecutionConditions:
     def _probe_with(self, monkeypatch, state, tmp_path):
         from django.test.utils import override_settings
 
-        from webapp.agents.graph import _probe_phase1_discovery
+        from agents.graph import _probe_phase1_discovery
 
         ws = tmp_path / "workspace" / "s"
         ws.mkdir(parents=True, exist_ok=True)

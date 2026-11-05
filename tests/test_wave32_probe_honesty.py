@@ -40,7 +40,7 @@ def _run_probe(monkeypatch, tmp_path, rc, stderr, stdout=""):
     """Probe with a draft whose subprocess exits `rc` carrying `stderr`."""
     from django.test.utils import override_settings
 
-    from webapp.agents.graph import _probe_phase1_discovery
+    from agents.graph import _probe_phase1_discovery
 
     ws = tmp_path / "workspace" / "s"
     ws.mkdir(parents=True, exist_ok=True)
@@ -120,7 +120,7 @@ class TestA2ProbeSessionLogRow:
     def _probe_with_job(self, monkeypatch, tmp_path, rc, stderr=""):
         from django.test.utils import override_settings
 
-        from webapp.agents.graph import _probe_phase1_discovery
+        from agents.graph import _probe_phase1_discovery
 
         job = self._job()
         ws = tmp_path / "workspace" / "s"

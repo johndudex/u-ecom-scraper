@@ -70,7 +70,7 @@ class TestSmokeParity:
     def test_url_list_gets_no_smoke_run(self, monkeypatch, tmp_path):
         """The 570 guard at the probe layer: no Phase-1 leg → no subprocess,
         inconclusive verdict. The seed path is the tester sample's job."""
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         _workspace(tmp_path)
 
@@ -87,7 +87,7 @@ class TestSmokeParity:
         assert (crashed, tb, probe_yield) == (False, None, None)
 
     def test_phase1_modes_smoke_with_the_execution_flag_set(self, monkeypatch, tmp_path):
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         ws = _workspace(tmp_path)
         seen = {}
@@ -121,7 +121,7 @@ class TestSmokeParity:
     def test_broken_discovery_callable_fails_the_smoke(self, monkeypatch, tmp_path):
         """The 570 crash shape: Phase-1 TypeError → crashed=True + traceback
         tail, which the tester node turns into a forced FAIL."""
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         _workspace(tmp_path)
 

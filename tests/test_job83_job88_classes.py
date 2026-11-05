@@ -96,7 +96,7 @@ class TestDeriveStrategyProbeFlavor:
     def test_stealth_probe_never_picks_playwright(self):
         """The job-83 shape: playwright blocked at every probed tier, uc_chrome
         proven. Bare playwright must not be derived."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         for method in ("uc_chrome_none", "uc_chrome_residential", "cloak_none"):
             analysis = _derive_strategy(self._state(method=method))
@@ -105,7 +105,7 @@ class TestDeriveStrategyProbeFlavor:
     def test_unproven_browser_still_picks_playwright(self):
         """Regression lock: playwright stays the browser-render default when the
         probe did NOT prove a stealth flavor (no evidence against it)."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         analysis = _derive_strategy(self._state(method="browser_none"))
         assert analysis["strategy"] == "playwright"
@@ -113,7 +113,7 @@ class TestDeriveStrategyProbeFlavor:
     def test_form_post_replay_still_wins(self):
         """Existing contract: POST-form discovery is HTTP-replayable regardless
         of probe flavor (locumtenens class)."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         analysis = _derive_strategy(self._state(form="POST"))
         assert analysis["strategy"] == "http_requests"
@@ -124,7 +124,7 @@ class TestDeriveStrategyProbeFlavor:
 
 class TestEmptyRenderCoverage:
     def test_empty_render_in_the_fail_set(self):
-        from webapp.agents.nodes.route_after_testing import _COVERAGE_FAIL_STOP_REASONS
+        from agents.nodes.route_after_testing import _COVERAGE_FAIL_STOP_REASONS
 
         assert "empty_render" in _COVERAGE_FAIL_STOP_REASONS
 
@@ -132,7 +132,7 @@ class TestEmptyRenderCoverage:
         """The exact job-83 tester report: discovery ran, every browser session
         rendered empty. The gate must return a reason so the anti-bot downgrade
         (which exempts coverage failures) cannot rewrite target:strategy."""
-        from webapp.agents.nodes.route_after_testing import _discovery_coverage_failure
+        from agents.nodes.route_after_testing import _discovery_coverage_failure
 
         report = {
             "discovery_coverage": {
@@ -221,7 +221,7 @@ class TestNavSummaryRow:
 
 class TestTesterVolumeWaiver:
     def _tester_text(self, extra: dict) -> str:
-        from webapp.agents.subagents import build_code_tester_message
+        from agents.subagents import build_code_tester_message
 
         state = {
             "site_slug": "s",
@@ -255,7 +255,7 @@ class TestTesterVolumeWaiver:
 
 class TestRC1NoFreshOutput:
     def test_no_fresh_output_is_zero_discovery(self):
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         assert _execution_zero_discovery(
             {"execution_status": "FAILED", "no_fresh_output": True, "product_count": 0}
@@ -264,7 +264,7 @@ class TestRC1NoFreshOutput:
     def test_missing_file_without_flag_is_not_zero_discovery(self):
         """Regression lock: a plain missing output file (crash/timeout path)
         stays non-diagnostic — the flag is what certifies the CLEAN exit."""
-        from webapp.agents.nodes.run_execution import _execution_zero_discovery
+        from agents.nodes.run_execution import _execution_zero_discovery
 
         assert _execution_zero_discovery(
             {"execution_status": "FAILED", "product_count": 0}
@@ -273,7 +273,7 @@ class TestRC1NoFreshOutput:
     def test_failed_no_output_result_is_rescued(self, tmp_path):
         """The job-88 end-to-end shape: FAILED + no_fresh_output + the real
         listing only in search_criteria → one bounded retry adopts it."""
-        from webapp.agents.nodes.run_execution import _maybe_retry_execution_listing
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
 
         state = {"url": JOB88_PDP, "navigation_analysis": {},
                  "search_criteria": JOB88_LISTING,
@@ -296,7 +296,7 @@ class TestRC1NoFreshOutput:
     def test_failed_without_flag_still_not_rescued(self):
         """A crash/timeout FAILED result remains the strategy ladder's domain —
         the listing fallback must not fire on it."""
-        from webapp.agents.nodes.run_execution import _maybe_retry_execution_listing
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
 
         state = {"url": JOB88_PDP, "navigation_analysis": {},
                  "search_criteria": JOB88_LISTING,
@@ -372,7 +372,7 @@ class TestStealthProbeSuppressesReassessment:
         """The exact 114 shape: cloak_datacenter proven, nav fallback with
         rendering=browser, product_analysis says playwright. The cascade's
         http_navigation must survive."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         a = _derive_strategy(self._state(recommended="playwright"))
         assert a["strategy"] == "http_navigation"
@@ -383,7 +383,7 @@ class TestStealthProbeSuppressesReassessment:
     def test_stealth_probe_ignores_http_requests_recommendation(self):
         """Plain requests is equally probe-disproven — the override can't arm
         it either."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         a = _derive_strategy(self._state(recommended="http_requests"))
         assert a["strategy"] == "http_navigation"
@@ -391,7 +391,7 @@ class TestStealthProbeSuppressesReassessment:
     def test_suppression_consults_content_analysis_key_too(self):
         """Both artifact keys carry the reassessment (gradual migration) — the
         suppression must cover the content_analysis variant too."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         a = _derive_strategy(
             self._state(recommended="playwright", rec_key="content_analysis")
@@ -403,7 +403,7 @@ class TestStealthProbeSuppressesReassessment:
         """POST-form replay is NOT probe-disproven (the probe never tests POST
         replay; locumtenens contract) — and the suppressed override must not
         trample the cascade's pick either."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         a = _derive_strategy(
             self._state(method="uc_chrome_residential", form="POST",
@@ -415,7 +415,7 @@ class TestStealthProbeSuppressesReassessment:
     def test_non_stealth_reassessment_still_outranks(self):
         """Regression lock (job-12 priceline): a non-stealth probe keeps the
         S3 precedence — the measured-page verdict wins over the cascade."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         a = _derive_strategy(self._state(
             method="direct_http", rendering="csr", recommended="playwright",

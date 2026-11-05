@@ -430,7 +430,7 @@ def _brief_state(platform=None):
 
 
 def _brief_text(state):
-    from webapp.agents.subagents import build_code_writer_message
+    from agents.subagents import build_code_writer_message
 
     msgs = build_code_writer_message(state)
     return "\n".join(str(getattr(m, "content", m)) for m in msgs)

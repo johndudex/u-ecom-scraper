@@ -29,9 +29,9 @@ django.setup()
 
 import importlib  # noqa: E402
 
-# NOTE: `from webapp.agents.nodes import route_after_testing` binds the
+# NOTE: `from agents.nodes import route_after_testing` binds the
 # FUNCTION (package re-export) — import the module for the router + helpers.
-rat = importlib.import_module("webapp.agents.nodes.route_after_testing")
+rat = importlib.import_module("agents.nodes.route_after_testing")
 
 
 def _state(fields: dict) -> dict:

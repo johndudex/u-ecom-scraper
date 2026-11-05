@@ -35,7 +35,7 @@ django.setup()
 
 import pytest  # noqa: E402
 
-from webapp.agents.tools.filesystem_tools import get_filesystem_tools  # noqa: E402
+from agents.tools.filesystem_tools import get_filesystem_tools  # noqa: E402
 
 SLUG = "underarmour-com"
 OTHER = "dollartree-com"

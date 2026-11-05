@@ -22,8 +22,8 @@ from django.test import TestCase
 
 django.setup()
 
-from webapp.agents import llm as mod  # noqa: E402
-from webapp.agents import subagents as sub  # noqa: E402
+from agents import llm as mod  # noqa: E402
+from agents import subagents as sub  # noqa: E402
 
 _LLM_SRC = open(mod.__file__, encoding="utf-8").read()
 

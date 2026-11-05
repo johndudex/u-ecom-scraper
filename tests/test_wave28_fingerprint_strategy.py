@@ -45,7 +45,7 @@ class TestDeriveStrategyFingerprintFlavor:
         """The job-524 shape: browser rendering signal + fingerprint-proven
         HTTP. Bare playwright must not be derived — the only measured-working
         transport is TLS-impersonated HTTP."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         for method in (
             "fingerprint_chrome_none",
@@ -61,7 +61,7 @@ class TestDeriveStrategyFingerprintFlavor:
     def test_fingerprint_unknown_rendering_picks_http_requests(self):
         """No navigation ran (rendering unknown): a fingerprint-proven site
         still lands on the HTTP strategy, not the browser-backed default."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         analysis = _derive_strategy(self._state(rendering="unknown"))
         assert analysis["strategy"] == "http_requests"
@@ -70,7 +70,7 @@ class TestDeriveStrategyFingerprintFlavor:
         """T3.4 tier wipe must not strip a fingerprint-proven tier: the ladder
         ran every rung below ``fingerprint_*_residential`` and they all failed,
         so the residential identity is measured evidence, not a guess."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         analysis = _derive_strategy(self._state(method="fingerprint_safari184_residential"))
         assert analysis["strategy"] == "http_requests"
@@ -80,7 +80,7 @@ class TestDeriveStrategyFingerprintFlavor:
         """The access recipe must carry the TLS-impersonation identity and must
         NOT claim the cloak browser (the revolve browser is VerifyHuman-blocked;
         run_execution stages cloak off this field)."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         analysis = _derive_strategy(self._state(method="fingerprint_chrome_none"))
         recipe = analysis["access_recipe"]
@@ -91,7 +91,7 @@ class TestDeriveStrategyFingerprintFlavor:
     def test_plain_http_probe_still_wins(self):
         """Regression lock: a genuinely plain-HTTP site keeps the pre-existing
         derivation (direct_http → http_requests)."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         analysis = _derive_strategy(
             self._state(method="direct_http", rendering="unknown")
@@ -102,7 +102,7 @@ class TestDeriveStrategyFingerprintFlavor:
     def test_fingerprint_suppresses_reassessment_override(self):
         """Job-114 semantics extended: a product-analyzer OPINION ('recommend
         playwright') cannot overturn the probe's fingerprint measurement."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         state = self._state()
         state["product_analysis"] = {
@@ -123,7 +123,7 @@ class TestDeriveStrategyFingerprintFlavor:
         """Precedence lock (wave-17 S4): when the LISTING probe measured that
         only a browser rung reaches the listing, discovery rides the browser —
         the fingerprint PDP recipe does not outrank listing evidence."""
-        from webapp.agents.graph import _derive_strategy
+        from agents.graph import _derive_strategy
 
         state = self._state()
         state["probe_result"]["listing_connectivity"] = {
@@ -140,7 +140,7 @@ class TestAntiBotEnforcementFingerprint:
     MEASURED-working transport with a browser the site may refuse outright."""
 
     def test_enforce_leaves_fingerprint_http_requests(self, tmp_path, monkeypatch):
-        import webapp.agents.graph as graph
+        import agents.graph as graph
 
         monkeypatch.setattr(graph, "_get_project_root", lambda: str(tmp_path))
         analysis = {
@@ -191,7 +191,7 @@ class TestWriterTransportBrief:
         }
 
     def test_brief_present_for_fingerprint_site(self):
-        from webapp.agents.subagents import build_code_writer_message
+        from agents.subagents import build_code_writer_message
 
         msgs = build_code_writer_message(self._state())
         text = "\n".join(str(getattr(m, "content", m)) for m in msgs)
@@ -201,7 +201,7 @@ class TestWriterTransportBrief:
 
     def test_brief_absent_for_plain_http_site(self):
         """No fingerprint evidence → the seed is unchanged (no transport brief)."""
-        from webapp.agents.subagents import build_code_writer_message
+        from agents.subagents import build_code_writer_message
 
         state = self._state()
         state["probe_result"]["connectivity"]["method_that_worked"] = "direct_http"

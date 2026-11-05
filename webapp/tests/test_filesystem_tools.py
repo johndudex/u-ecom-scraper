@@ -16,8 +16,7 @@ Two related tool defects burned 2 of that job's 3 codegen cycles:
 from __future__ import annotations
 
 import pytest
-
-from webapp.agents.tools.filesystem_tools import get_filesystem_tools
+from agents.tools.filesystem_tools import get_filesystem_tools
 
 
 @pytest.fixture()

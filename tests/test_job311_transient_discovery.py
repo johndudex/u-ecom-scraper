@@ -244,7 +244,7 @@ class TestTransientEvidenceAndClassification:
 
         from django.test.utils import override_settings
 
-        from webapp.agents.graph import _attach_transient_render_evidence
+        from agents.graph import _attach_transient_render_evidence
 
         with override_settings(PROJECT_ROOT=str(tmp_path)):
             return _attach_transient_render_evidence({}, "slug")
@@ -273,7 +273,7 @@ class TestTransientEvidenceAndClassification:
         assert "discovery_transient" not in report
 
     def test_classifier_retests_same_draft(self):
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         report = {
             "discovery_transient": {
@@ -287,7 +287,7 @@ class TestTransientEvidenceAndClassification:
         assert "transient" in reason.lower()
 
     def test_no_evidence_keeps_strategy_verdict(self):
-        from webapp.agents.nodes.route_after_testing import classify_test_failure
+        from agents.nodes.route_after_testing import classify_test_failure
 
         action, _ = classify_test_failure({}, "playwright")
         assert action == "strategy"
