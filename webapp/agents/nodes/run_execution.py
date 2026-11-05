@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
+
 from src.field_mapping import union_output_fields
 from src.listing_discovery import CHECKPOINT_FILENAME, CHECKPOINT_REUSE_ENV
 
@@ -821,6 +823,43 @@ def _exec_budget_env(budget_seconds: int | None = None) -> dict[str, str]:
     return {EXEC_TIME_BUDGET_ENV: str(budget), ALIAS_TIME_BUDGET_ENV: str(budget)}
 
 
+def _execution_wall_clocks(
+    task_deadline: float | None, now: float,
+    hard: float, max_total: float,
+) -> tuple[float, float, str | None]:
+    """[2026-11-05 F2] Clamp run_execution's two walls to the task-scoped
+    job budget. Wave-22 A3 stamps ``config["configurable"]["task_deadline"]``
+    per task (tasks.py:1841-1844, re-stamped on resume) — run_execution used
+    to read NONE of it, so legal walls (3600/9600) could outrun the
+    CELERY_TASK_SOFT_TIME_LIMIT soft limit when execution entered late in a
+    job, and the kill landed as SoftTimeLimitExceeded (billiard exception,
+    output lost) instead of a named finalize.
+
+    Pure (clock injected). Returns ``(hard, max_total, breach)``:
+    - no deadline stamped (shell/test invocation) → walls unchanged;
+    - remaining budget below the finalize margin → ``(0.0, 0.0, reason)`` —
+      the caller must SKIP the subprocess entirely (never ``start + 0``);
+    - otherwise both walls clamp to the remaining budget (the progress-line
+      extension ceiling cannot outrun the clamped hard wall).
+    """
+    if not task_deadline:
+        return float(hard), float(max_total), None
+    from ..graph import JOB_BUDGET_FINALIZE_MARGIN, _effective_timeout
+
+    effective, breach = _effective_timeout(
+        float(hard), float(task_deadline), float(now),
+    )
+    if effective <= 0.0:
+        return 0.0, 0.0, breach or "job budget exhausted before execution"
+    # The budget that actually remains (what _effective_timeout clamped
+    # against). The extension ceiling clamps to THIS, not to the hard wall —
+    # progress-line extensions (job-315) legitimately outrun the base wall.
+    remaining = float(task_deadline) - float(now) - JOB_BUDGET_FINALIZE_MARGIN
+    clamped_hard = min(float(hard), effective)
+    clamped_total = min(float(max_total), remaining)
+    return clamped_hard, clamped_total, None
+
+
 def _append_execution_note(job_id, note: str) -> None:
     """[wave-63] Run-scope note delivery to the job record.
 
@@ -1291,10 +1330,40 @@ def _ensure_draft_or_restore(root: str, slug: str, job_id: int, ws: Path) -> dic
     })
 
 
-def run_execution(state: ScrapeState) -> dict:
+def run_execution(state: ScrapeState, config: RunnableConfig | None = None) -> dict:
     from ..graph import _notify_phase
 
     job_id = state.get("job_id", 0)
+    # [2026-11-05 F2] Single choke point: the normal edge AND the four
+    # Command routes (reanalyze_exhausted/pre_execution/field_confirmation/
+    # review) all land here, so the task-scoped budget gate lives at ENTRY.
+    # A 0.0-breach skips the subprocess and returns an honest named FAILED —
+    # the finalize ladder turns that into the job's terminal record.
+    _cfg_deadline = ((config or {}).get("configurable") or {}).get(
+        "task_deadline"
+    )
+    from django.conf import settings as _settings
+
+    _hard, _max_total, _budget_breach = _execution_wall_clocks(
+        _cfg_deadline, time.time(),
+        getattr(_settings, "EXECUTION_TIMEOUT", 3600),
+        getattr(_settings, "EXECUTION_MAX_TIMEOUT", 9600),
+    )
+    if _budget_breach:
+        logger.error(
+            "run_execution: %s — skipping execution, finalizing honestly "
+            "(job %s)", _budget_breach, job_id,
+        )
+        return {
+            "messages": [],
+            "execution_status": "FAILED",
+            "error_message": (
+                f"Job budget exhausted before execution ({_budget_breach})"
+            ),
+        }
+    # The in-process env budget and the bs-lane timeout thread the CLAMPED
+    # walls (never the bare settings values) so no lane can outrun the job.
+    _clamped_item = min(_item_time_budget(), max(int(_hard) - 60, 0))
     _notify_phase(job_id, "execution", "running")
     slug = state["site_slug"]
     root = _get_project_root()
@@ -1726,9 +1795,12 @@ def run_execution(state: ScrapeState) -> dict:
             return _run_via_browser_service(
                 scraper_path, _args_with_listing_url(args, alt_url),
                 site_folder, _bs,
+                timeout_override=_hard,
             )
 
-        result = _run_via_browser_service(scraper_path, args, site_folder, _state_bs)
+        result = _run_via_browser_service(
+            scraper_path, args, site_folder, _state_bs, timeout_override=_hard,
+        )
 
         # MULTI-SOURCE: for navigation jobs, also run the scraper against
         # watch-related category pages. A single search page often returns
@@ -1736,7 +1808,8 @@ def run_execution(state: ScrapeState) -> dict:
         # for each relevant category + merges the output. Generic.
         if input_mode in ("navigation", "list_page", "search_term") and search_criteria:
             result = _run_category_sources(
-                _state_bs, scraper_path, args, site_folder, result, search_criteria
+                _state_bs, scraper_path, args, site_folder, result, search_criteria,
+                item_budget_override=_clamped_item,
             )
 
         # [job-77 RC1] bounded listing fallback on a clean zero (see helper).
@@ -1776,6 +1849,7 @@ def run_execution(state: ScrapeState) -> dict:
             target_fields=union_output_fields(state),
             seed_urls=state.get("input_urls"),
             job_url=str((state or {}).get("url") or ""),
+            item_budget_seconds=_clamped_item,
         ))
 
     result = _run_in_process(
@@ -1786,6 +1860,7 @@ def run_execution(state: ScrapeState) -> dict:
         target_fields=union_output_fields(state),
         seed_urls=state.get("input_urls"),
         job_url=str((state or {}).get("url") or ""),
+        item_budget_seconds=_clamped_item,
     )
     # [wave-40 T1 guards 2+3] clear in place on the leg's RAW result: the
     # listing fallback below either keeps this dict (already normalized) or
@@ -1798,7 +1873,7 @@ def run_execution(state: ScrapeState) -> dict:
     )
 
 
-def _run_category_sources(state, scraper_path, base_args, site_folder, primary_result, search_term):
+def _run_category_sources(state, scraper_path, base_args, site_folder, primary_result, search_term, item_budget_override=None):
     """Run the scraper against category pages related to the search term + merge.
 
     Generic: reads category URLs from navigation_findings.json, filters to those
@@ -1924,10 +1999,15 @@ def _run_category_sources(state, scraper_path, base_args, site_folder, primary_r
                 # [wave-63] Budget SCALED per leg: min(item budget, leg wall
                 # 600s − 60s finalize margin) ⇒ 540 today — the clamped-reserve
                 # template math keeps the leg's discovery window alive (B4).
+                # [F2] item_budget_override = the entry-clamped budget.
+                _leg_budget = (
+                    item_budget_override if item_budget_override is not None
+                    else _item_time_budget()
+                )
                 _res = post_scrape_with_retry(
                     f"{service_url}/scrape",
                     {"scraper_source": _cat_source, "scraper_name": os.path.basename(scraper_path), "args": cat_args, "timeout": 600, "env_overrides": {**stealth_env, **_exec_budget_env(min(
-                        _item_time_budget(), 600 - 60
+                        _leg_budget, 600 - 60
                     ))}},
                     timeout=620,
                 )
@@ -2037,6 +2117,7 @@ def _run_in_process(
     target_fields: list[str] | None = None,
     seed_urls: list | None = None,
     job_url: str = "",
+    item_budget_seconds: int | None = None,
 ) -> dict[str, Any]:
     cmd = ["python3", scraper_path] + args
     start = time.time()
@@ -2082,8 +2163,10 @@ def _run_in_process(
             env={**os.environ, **(env_overrides or {}),
                  # [wave-63] Graceful execution time budget (job 662) — every
                  # in-process scraper subprocess gets it (this lane is the
-                 # DEFAULT for the HTTP family).
-                 **_exec_budget_env(),
+                 # DEFAULT for the HTTP family). [2026-11-05 F2] the budget
+                 # threads the CLAMPED walls (caller hands item_budget_seconds
+                 # down); None keeps the legacy bare item budget.
+                 **_exec_budget_env(item_budget_seconds),
                  # DETERMINISTIC DISCOVERY: set SCRAPER_LISTING_URL for nav/list_page
                  # jobs so the template's main() runs Phase 1 discovery (env-var gate)
                  # regardless of CLI flags (which code_writer may not declare). This
@@ -2365,7 +2448,8 @@ def _run_in_process(
 
 
 def _run_via_browser_service(
-    scraper_path: str, args: list[str], site_folder: str, state: ScrapeState | None = None
+    scraper_path: str, args: list[str], site_folder: str, state: ScrapeState | None = None,
+    timeout_override: float | None = None,
 ) -> dict[str, Any]:
     import httpx
 
@@ -2445,8 +2529,13 @@ def _run_via_browser_service(
 
     # Execution fail-fast bound (same EXECUTION_TIMEOUT backstop as the in-process
     # path — bounds a hung browser_service scrape, applies to all scrapers).
-    from django.conf import settings as _settings
-    timeout = getattr(_settings, "EXECUTION_TIMEOUT", 3600)
+    # [2026-11-05 F2] the caller threads the CLAMPED wall (timeout_override);
+    # None keeps the legacy bare settings value.
+    if timeout_override:
+        timeout = int(timeout_override)
+    else:
+        from django.conf import settings as _settings
+        timeout = getattr(_settings, "EXECUTION_TIMEOUT", 3600)
     # The /scrape call blocks for the whole run (a 60-100 item scrape takes
     # 15-20 min). The celery watchdog (cleanup_stuck_jobs) kills jobs with no
     # SessionLog activity for STUCK_JOB_ACTIVITY_TIMEOUT_MINUTES, so without a
