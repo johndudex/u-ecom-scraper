@@ -2434,7 +2434,7 @@ def _project_jsonld(node, _depth: int = 0) -> str:
     return "\n  ".join(lines)
 
 
-def _fetch_rendered_jsonld(url: str) -> str:
+def _fetch_rendered_jsonld(url: str, persist_path: str | None = None) -> str:
     """Fetch the JS-rendered HTML of a sample page (via browser_service ``/render``,
     which applies the anti-bot cloak) and extract its JSON-LD blocks.
 
@@ -2446,6 +2446,12 @@ def _fetch_rendered_jsonld(url: str) -> str:
     [T1.9] Parseable blocks are rendered through ``_project_jsonld`` so nested
     pricing/offer structure survives; unparseable blocks keep the legacy raw
     (truncated) text.
+
+    [2026-11-05 F1 persist-arm] With ``persist_path``, the RAW parsed blocks
+    (not the projected/truncated prompt text) are written there — provenance
+    first line, 256KB cap, only when ≥1 parseable block exists (an empty fetch
+    never clobbers a previous good file), never fatal. Evidence for the
+    deterministic fallback and for debugging budget-starved analysis rows.
     """
     import json
     import re
@@ -2482,6 +2488,7 @@ def _fetch_rendered_jsonld(url: str) -> str:
         re.DOTALL | re.IGNORECASE,
     )
     out = []
+    raw_parsed = []
     for b in blocks[:6]:
         b = b.strip()
         if not b:
@@ -2491,9 +2498,27 @@ def _fetch_rendered_jsonld(url: str) -> str:
         except Exception:
             parsed = None
         if parsed is not None:
+            raw_parsed.append(parsed)
             out.append(_project_jsonld(parsed)[:1500])
         else:
             out.append(b[:1500])
+    # [2026-11-05 F1 persist-arm] The projected/truncated text above is what
+    # the LLM sees in the prompt; the RAW parsed blocks are what the
+    # deterministic fallback (next window) and row debugging need. Persist
+    # them: provenance first line, 256KB cap, only when ≥1 parseable block
+    # exists (an empty fetch never clobbers a previous good file), never fatal.
+    if persist_path and raw_parsed:
+        try:
+            os.makedirs(os.path.dirname(persist_path), exist_ok=True)
+            parts = ["# source: " + str(url)]
+            parts.extend(json.dumps(p) for p in raw_parsed)
+            content = ("\n---\n".join(parts))[: 256 * 1024 + 4096]
+            with open(persist_path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        except Exception:
+            logger.warning(
+                "rendered_jsonld persist failed (non-fatal)", exc_info=True
+            )
     jsonld = ("\n---\n".join(out))[:4000] if out else ""
 
     # Compact DOM summary for sites with sparse/missing JSON-LD (adameve): title,
@@ -2999,7 +3024,22 @@ def build_product_analyzer_message(state: dict) -> list:
     elif pick_candidates:
         _rj_url = pick_candidates[0]
     if _rj_url and not (api_url and nav_analysis.get("data_source") == "api"):
-        _jl = _fetch_rendered_jsonld(_rj_url)
+        # [F1 persist-arm] persist the raw parsed JSON-LD blocks for the
+        # deterministic fallback / row debugging (opt-in elsewhere; always on
+        # here — the workspace exists by this phase in every real run).
+        _persist_path = None
+        try:
+            from django.conf import settings as _settings
+
+            _root = str(
+                getattr(_settings, "PROJECT_ROOT", os.environ.get("PROJECT_ROOT", "."))
+            )
+            _persist_path = os.path.join(
+                _root, "workspace", str(slug), "rendered_jsonld.txt"
+            )
+        except Exception:
+            _persist_path = None
+        _jl = _fetch_rendered_jsonld(_rj_url, persist_path=_persist_path)
         if _jl:
             rendered_jsonld_section = (
                 f"\n### ★ Rendered page content (JSON-LD + DOM summary — map from THIS, do NOT browse)\n"
