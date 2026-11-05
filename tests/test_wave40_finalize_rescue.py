@@ -147,6 +147,68 @@ def test_never_credits_completed_with_zero():
     assert st == ScrapeJob.STATUS_FAILED      # invariant stands
 
 
+# ── [2026-11-05 F6] a PASS verdict never lands without an execution Step ────
+#
+# Workbook rows L360 marltons / L369 bonprix ("Tested PASS … execution never
+# ran") + the prod eurokos hollow (COMPLETED, 0 rows): the two unguarded
+# COMPLETED arms of the ladder (:2967 error-but-productive, :2970 fallthrough)
+# can bless a job whose execution Step never STARTED. The caller computes
+# `execution_started` from the DB (tasks.py `_execution_started_epoch`) — the
+# guard turns those verdicts into an honest FAILED. Honesty-only fix: it
+# renames, it does not save rows.
+
+
+class TestPassVerdictRequiresExecutionStep:
+    STATE = {"execution_status": "SUCCESS", "product_count": 7}
+
+    def test_fallthrough_without_execution_step_fails(self):
+        st, diag = tasks._final_status_ladder(
+            dict(self.STATE),
+            already_terminal=False, was_cancelled=False,
+            error_message="", output_file="scrapers/x/output_1.json",
+            rescue_count=0, rescue_file="",
+            execution_started=False)
+        assert st == ScrapeJob.STATUS_FAILED
+        assert "execution Step" in diag
+
+    def test_stale_error_note_without_execution_step_fails(self):
+        st, diag = tasks._final_status_ladder(
+            dict(self.STATE),
+            already_terminal=False, was_cancelled=False,
+            error_message="stale interrupt-era note", output_file="scrapers/x/output_1.json",
+            rescue_count=0, rescue_file="",
+            execution_started=False)
+        assert st == ScrapeJob.STATUS_FAILED
+        assert "execution Step" in diag
+
+    def test_productive_execution_with_step_still_completes(self):
+        st, _ = tasks._final_status_ladder(
+            dict(self.STATE),
+            already_terminal=False, was_cancelled=False,
+            error_message="", output_file="scrapers/x/output_1.json",
+            rescue_count=0, rescue_file="",
+            execution_started=True)
+        assert st == ScrapeJob.STATUS_COMPLETED
+
+    def test_stale_error_with_step_still_completes(self):
+        st, _ = tasks._final_status_ladder(
+            dict(self.STATE),
+            already_terminal=False, was_cancelled=False,
+            error_message="stale interrupt-era note", output_file="scrapers/x/output_1.json",
+            rescue_count=0, rescue_file="",
+            execution_started=True)
+        assert st == ScrapeJob.STATUS_COMPLETED
+
+    def test_cancel_outranks_the_guard(self):
+        st, _ = tasks._final_status_ladder(
+            dict(self.STATE),
+            already_terminal=False, was_cancelled=True,
+            error_message="", output_file="scrapers/x/output_1.json",
+            rescue_count=0, rescue_file="",
+            execution_started=False)
+        assert st == ScrapeJob.STATUS_CANCELLED
+
+
 # ── the finalize chokepoint ─────────────────────────────────────────────────
 
 
@@ -317,6 +379,11 @@ def test_rescue_never_clobbers_a_productive_run(monkeypatch, tmp_path):
     job = ScrapeJob.objects.create(
         url="https://z.example/", status=ScrapeJob.STATUS_RUNNING,
         started_at=timezone.now() - timezone.timedelta(hours=1))
+    # [2026-11-05 F6] The guard requires an execution Step for any COMPLETED
+    # verdict — this test pins "rescue never clobbers a PRODUCTIVE RUN", and a
+    # productive run has a Step (wave-55 C4 doctrine). Without it the finalize
+    # now honestly fails the job (the eurokos hollow class).
+    _execution_step(job)
     out_key = "scrapers/z-example/output_2026-09-20_050000_000001_3.json"
     _fm(monkeypatch, [out_key], {out_key: json.dumps(
         {"products": [{"title": f"p{i}", "price": "1",

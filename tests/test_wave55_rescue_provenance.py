@@ -287,6 +287,9 @@ class TestProductCountIsTheFileRowCount:
         _fm(monkeypatch, [key], {key: json.dumps({"products": _rows(3)})})
         monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
         job = _job(timezone.now() - timezone.timedelta(hours=1))
+        # [2026-11-05 F6] a SUCCESS claim pins a productive run — productive
+        # runs have an execution Step (F6 fails the Step-less hollow).
+        _execution_step(job, timezone.now() - timezone.timedelta(minutes=5))
         _freeze_state(monkeypatch, {
             "site_slug": "x-example", "input_mode": "url_list",
             "execution_status": "SUCCESS", "product_count": 7,
@@ -352,6 +355,8 @@ class TestProductCountIsTheFileRowCount:
         """A read failure must never zero a COMPLETED job."""
         monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
         job = _job(timezone.now() - timezone.timedelta(hours=1))
+        # [2026-11-05 F6] SUCCESS claim pins a productive run → Step exists.
+        _execution_step(job, timezone.now() - timezone.timedelta(minutes=5))
         _freeze_state(monkeypatch, {
             "site_slug": "x-example", "input_mode": "url_list",
             "execution_status": "SUCCESS", "product_count": 6,

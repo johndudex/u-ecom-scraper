@@ -2960,6 +2960,17 @@ def _final_status_ladder(
         return ScrapeJob.STATUS_FAILED, "Execution produced 0 items (output file contains no records)"
     if error_message:
         if final_state.get("execution_status") and output_file:
+            # [2026-11-05 F6] A state that CLAIMS a productive execution but
+            # whose execution Step never STARTED (marltons L360 / bonprix L369
+            # "Tested PASS … execution never ran"; prod eurokos hollow) is the
+            # hollow-credit class — never bless it COMPLETED. The caller
+            # computes execution_started from the DB, not the state, so the
+            # claim cannot vouch for itself.
+            if not execution_started:
+                return (
+                    ScrapeJob.STATUS_FAILED,
+                    "PASS verdict without an execution Step",
+                )
             # Productive execution (ran, and its output held real records —
             # the zero-items arm above already failed on empty) + a carried
             # error: the error is interrupt-era residue, not a verdict. The
@@ -2967,6 +2978,11 @@ def _final_status_ladder(
             return ScrapeJob.STATUS_COMPLETED, ""
         # No productive evidence contradicts it — the recorded error stands.
         return ScrapeJob.STATUS_FAILED, ""
+    # [2026-11-05 F6] Same guard on the fallthrough: output held real records
+    # (the arms above would have failed it otherwise) but no execution Step
+    # ever started — the rows are unattributable; say so honestly.
+    if not execution_started:
+        return (ScrapeJob.STATUS_FAILED, "PASS verdict without an execution Step")
     return ScrapeJob.STATUS_COMPLETED, ""
 
 
