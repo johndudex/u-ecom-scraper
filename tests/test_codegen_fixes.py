@@ -56,7 +56,7 @@ class TestOutputFilterPatch:
             "_OUTPUT_KEY_FILTER", ""
         ) or "_OUTPUT_FILTER_KEY" in patched or "output_key" in patched.lower()
 
-    def test_injected_filter_actually_runs_on_a_keyless_draft(self, tmp_path):
+    def test_injected_filter_actually_runs_on_a_keyless_draft(self, tmp_path, monkeypatch):
         """End-to-end: draft WITHOUT OUTPUT_KEY defined → execute the patched
         region → filter must apply (not NameError-silently-skip)."""
         import agents.graph as graph_mod
@@ -72,13 +72,10 @@ class TestOutputFilterPatch:
         graph_mod._patch_scraper_output_filter.__wrapped__ if hasattr(
             graph_mod._patch_scraper_output_filter, "__wrapped__"
         ) else None
-        # call with monkeypatched root
-        orig = graph_mod._get_project_root
-        graph_mod._get_project_root = lambda: str(tmp_path / "ws")
-        try:
-            graph_mod._patch_scraper_output_filter("site2", "product")
-        finally:
-            graph_mod._get_project_root = orig
+        # call with monkeypatched root (monkeypatch restores even on failure —
+        # raw assignment here leaked the closure onto the shared module)
+        monkeypatch.setattr(graph_mod, "_get_project_root", lambda: str(tmp_path / "ws"))
+        graph_mod._patch_scraper_output_filter("site2", "product")
         src = draft_path.read_text()
         # execute the whole draft in a namespace; the filter must drop the title-less row
         ns: dict = {}
@@ -132,24 +129,24 @@ class TestArtifactRepair:
         p.write_text(content)
         return str(p)
 
-    def test_valid_untouched(self, tmp_path):
+    def test_valid_untouched(self, tmp_path, monkeypatch):
         import agents.graph as g
 
         p = self._make(tmp_path, '{"a": 1}')
-        g._get_project_root = lambda: str(tmp_path)
+        monkeypatch.setattr(g, "_get_project_root", lambda: str(tmp_path))
         g._fix_json_artifact("s", "product_analysis.json")
         assert open(p).read() == '{"a": 1}'
 
-    def test_bad_escape_repaired(self, tmp_path):
+    def test_bad_escape_repaired(self, tmp_path, monkeypatch):
         import agents.graph as g
 
         p = self._make(tmp_path, '{"path": "C:\\Users\\x"}')
-        g._get_project_root = lambda: str(tmp_path)
+        monkeypatch.setattr(g, "_get_project_root", lambda: str(tmp_path))
         g._fix_json_artifact("s", "product_analysis.json")
         import json
         json.load(open(p))  # parses now
 
-    def test_js_snippet_corruption_salvaged(self, tmp_path):
+    def test_js_snippet_corruption_salvaged(self, tmp_path, monkeypatch):
         """The EXACT job-10 corruption: unescaped quotes inside a JS string
         value. Salvage must keep the valid leading object."""
         import agents.graph as g
@@ -159,7 +156,7 @@ class TestArtifactRepair:
             ' "js_extraction": "const m = t.match(/\\{\\\\"cx-state\\\\"[\\s\\S]*$/); return p[\'cx-state\'][\'product\''
         )
         p = self._make(tmp_path, corrupt)
-        g._get_project_root = lambda: str(tmp_path)
+        monkeypatch.setattr(g, "_get_project_root", lambda: str(tmp_path))
         g._fix_json_artifact("s", "product_analysis.json")
         import json
 
@@ -167,11 +164,11 @@ class TestArtifactRepair:
         assert isinstance(d, dict) and d.get("site_slug") == "x"
         assert "fields" in d  # the real analysis data survived
 
-    def test_unrepairable_renamed_corrupt(self, tmp_path):
+    def test_unrepairable_renamed_corrupt(self, tmp_path, monkeypatch):
         import agents.graph as g
 
         p = self._make(tmp_path, "<<<not json at all>>>")
-        g._get_project_root = lambda: str(tmp_path)
+        monkeypatch.setattr(g, "_get_project_root", lambda: str(tmp_path))
         g._fix_json_artifact("s", "product_analysis.json")
         assert not os.path.exists(p)
         assert os.path.exists(p + ".corrupt")

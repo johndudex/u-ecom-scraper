@@ -71,10 +71,8 @@ class TestSingleDestination:
             "the cross-domain honest-fail exit must keep its Command"
         )
 
-    def test_graph_still_compiles(self):
-        import os as _os
-
-        _os.environ.setdefault("PROJECT_ROOT", "/app")
+    def test_graph_still_compiles(self, monkeypatch):
+        monkeypatch.setenv("PROJECT_ROOT", "/app")
         from agents.graph import build_scrape_graph
 
         g = build_scrape_graph()
