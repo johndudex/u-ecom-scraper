@@ -1,5 +1,6 @@
 Django>=5.1,<6.0
 celery[redis]>=5.4,<6.0
+kombu>=5.6,<5.7  # kombu 5.7.0's redis transport hard-requires redis-py>=6.1.0 but redis is capped <6.0 below — unpinned, the 2026-11-06 Railway rebuild picked 5.7.0 and every celery process crash-looped (VersionMismatch at boot); 5.6.2 + redis 5.3.1 is the long-proven local combo
 django-celery-beat>=2.7,<3.0
 flower>=2.0,<3.0
 redis>=5.2,<6.0
