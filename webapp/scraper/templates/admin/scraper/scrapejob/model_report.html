@@ -42,7 +42,7 @@
         <th>Job</th><th>Site</th><th>Agent</th><th>N</th>
         <th>Requested</th><th>Effective</th><th>Source</th><th>Ladder</th>
         <th>LLM calls</th><th>tokens_in</th><th>tokens_out</th>
-        <th>tokens_reasoning</th><th>Flags</th>
+        <th>tokens_reasoning</th><th>cache_read</th><th>cache hit</th><th>Flags</th>
       </tr>
     </thead>
     <tbody>
@@ -60,6 +60,8 @@
         <td>{{ g.tokens_in }}</td>
         <td>{{ g.tokens_out }}</td>
         <td>{{ g.tokens_reasoning }}</td>
+        <td>{{ g.tokens_cache_read }}</td>
+        <td>{{ g.cache_hit }}</td>
         <td>
           {% if not g.homogeneous %}<strong style="color:#ba2121;">MIXED</strong>{% endif %}
           {% if g.swapped %}SWAPPED{% endif %}
@@ -67,7 +69,7 @@
         </td>
       </tr>
       {% empty %}
-      <tr><td colspan="13">No [MODEL] rows in the window.</td></tr>
+      <tr><td colspan="15">No [MODEL] rows in the window.</td></tr>
       {% endfor %}
     </tbody>
   </table>

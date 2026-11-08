@@ -395,6 +395,9 @@ _MODEL_ROW_DEFAULTS = {
     "swapped": "0", "agent": "", "ladder": "default",
     "llm_calls": "na", "tokens_in": "na", "tokens_out": "na",
     "tokens_reasoning": "na",
+    # [wave-69 P0] rows predating the cache-telemetry wave read "na" — the
+    # key MUST live here or the parser's `key in out` gate silently drops it.
+    "tokens_cache_read": "na",
 }
 
 
@@ -430,6 +433,27 @@ def _sum_tokens(values):
     if any(v == "na" for v in values):
         return f"{total} (partial)"
     return str(total)
+
+
+def _cache_hit_ratio(cache_values, in_values):
+    """[wave-69 P0] cache_read / tokens_in from parallel token lists ('na'
+    aware). Returns a 0-1 ratio string, or 'na' when either side has no
+    numbers — never a fabricated 0."""
+    def _total(values):
+        nums = []
+        for v in values:
+            if v == "na":
+                continue
+            try:
+                nums.append(int(v))
+            except (TypeError, ValueError):
+                continue
+        return sum(nums) if nums else None
+
+    c, i = _total(cache_values), _total(in_values)
+    if not c or not i:
+        return "na"
+    return f"{c / i:.2f}"
 
 
 def scraper_model_report(request):
@@ -511,11 +535,21 @@ def scraper_model_report(request):
             "greyed": len(rows) < 3,
             "swapped": any(r["swapped"] == "1" for r in rows),
             "not_ok": any(r["ok"] == "0" for r in rows),
+            # [wave-69 P0] group-level hit ratio — cache_read / tokens_in,
+            # 'na' when either side is unknown (never a fabricated 0).
+            "cache_hit": _cache_hit_ratio(
+                [r["tokens_cache_read"] for r in rows],
+                [r["tokens_in"] for r in rows],
+            ),
             "llm_calls": _sum_tokens([r["llm_calls"] for r in rows]),
             "tokens_in": _sum_tokens([r["tokens_in"] for r in rows]),
             "tokens_out": _sum_tokens([r["tokens_out"] for r in rows]),
             "tokens_reasoning": _sum_tokens(
                 [r["tokens_reasoning"] for r in rows]
+            ),
+            # [wave-69 P0] cache-hit tokens + derived hit ratio for the group.
+            "tokens_cache_read": _sum_tokens(
+                [r["tokens_cache_read"] for r in rows]
             ),
         })
 

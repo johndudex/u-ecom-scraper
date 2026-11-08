@@ -133,6 +133,94 @@ _AUTO = object()
 consumer's CALLER thread at entry (raw threads don't inherit contextvars)."""
 
 
+def _cache_telemetry_enabled() -> bool:
+    """[wave-69 P0] LLM_CACHE_TELEMETRY kill-switch (default ON)."""
+    try:
+        return bool(getattr(settings, "LLM_CACHE_TELEMETRY", True))
+    except Exception:
+        return True
+
+
+def _telemetry_scope() -> tuple:
+    """(job_id, agent_name) for ANY agent — deliberately NO writer gate here
+    (contrast ``_writer_stream_job``): the cache-economics baseline needs the
+    line on every agent, not just the writer. Never raises."""
+    try:
+        from .tools.context import get_agent_name, get_state
+
+        return (get_state() or {}).get("job_id"), get_agent_name() or "unknown"
+    except Exception:
+        return None, "unknown"
+
+
+def _usage_from_chunks(chunks) -> dict:
+    """Walk REVERSED chunks for the usage-bearing final chunk (langchain-openai
+    puts usage_metadata on the last chunk when stream_usage=True).
+    ``input_token_details.cache_read`` is LiteLLM's normalization of DeepSeek's
+    ``prompt_cache_hit_tokens``. Fail-open → {}."""
+    try:
+        for ch in reversed(list(chunks)):
+            u = getattr(ch, "usage_metadata", None)
+            if isinstance(u, dict) and u:
+                details = u.get("input_token_details") or {}
+                return {
+                    "in": int(u.get("input_tokens") or 0),
+                    "out": int(u.get("output_tokens") or 0),
+                    "cache_read": int((details or {}).get("cache_read") or 0),
+                    "provider": _provider_tag(ch),
+                }
+    except Exception:
+        pass
+    return {}
+
+
+def _provider_tag(chunk) -> str:
+    """Best-effort serving-provider attribution from the response metadata
+    (OpenRouter/LiteLLM pass a model/provider tag in response_metadata when
+    they pass one at all). 'na' when absent — a provider that stops reporting
+    must be DIAGNOSABLE, not silently indistinguishable from a real miss."""
+    try:
+        rm = getattr(chunk, "response_metadata", None) or {}
+        if isinstance(rm, dict):
+            for key in ("provider", "model_provider", "serving_provider"):
+                v = rm.get(key)
+                if v:
+                    return str(v)[:40]
+            m = rm.get("model")
+            if m:
+                return str(m)[:40]
+    except Exception:
+        pass
+    return "na"
+
+
+def _log_cache_line(model_tag: str, dur_s: float, usage: dict) -> None:
+    """Emit ONE [LLM-CACHE] line per successful call. Called from the
+    streaming/generate overrides AFTER record_success, OUTSIDE the retry
+    lambda — one line = one billed completion."""
+    if not _cache_telemetry_enabled() or not usage:
+        return
+    try:
+        job, agent = _telemetry_scope()
+        _in = usage.get("in") or 0
+        hit = (usage.get("cache_read") or 0) / _in if _in else None
+        logger.info(
+            "[LLM-CACHE] job=%s agent=%s model=%s dur=%.1fs in=%s out=%s "
+            "cache_read=%s hit=%s provider=%s",
+            job if job is not None else "na",
+            agent,
+            model_tag,
+            dur_s,
+            usage.get("in") or "na",
+            usage.get("out") or "na",
+            usage.get("cache_read") or "na",
+            f"{hit:.2f}" if hit is not None else "na",
+            usage.get("provider") or "na",
+        )
+    except Exception:
+        pass  # telemetry never breaks a call
+
+
 def _writer_stream_job():
     """Job id when the calling frame is a code_writer invocation, else None.
     Writer windows are the only scope carrying stream telemetry (W2). Never
@@ -714,6 +802,7 @@ class ClassifiedRetryChatOpenAI(ChatOpenAI):
         # lambda doesn't get the __class__ closure cell (RuntimeError: super(): no
         # arguments). Explicit super() + a local binding is robust.
         _super_generate = super()._generate
+        _t0 = time.monotonic()
         try:
             result = _retry_classified_sync(
                 lambda: _super_generate(messages, stop=stop, run_manager=run_manager, **kwargs),
@@ -726,6 +815,24 @@ class ClassifiedRetryChatOpenAI(ChatOpenAI):
             self._record_breaker(exc)
             raise
         record_success(self._breaker_key())
+        # [wave-69 P0] one [LLM-CACHE] line per billed completion.
+        try:
+            _msg = result.generations[-1].message if result.generations else None
+            _u = getattr(_msg, "usage_metadata", None)
+            if isinstance(_u, dict) and _u:
+                _details = _u.get("input_token_details") or {}
+                _log_cache_line(
+                    self._breaker_key(),
+                    time.monotonic() - _t0,
+                    {
+                        "in": int(_u.get("input_tokens") or 0),
+                        "out": int(_u.get("output_tokens") or 0),
+                        "cache_read": int((_details or {}).get("cache_read") or 0),
+                        "provider": _provider_tag(_msg),
+                    },
+                )
+        except Exception:
+            pass
         return result
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:  # type: ignore[override]
@@ -735,12 +842,31 @@ class ClassifiedRetryChatOpenAI(ChatOpenAI):
         async def _call():
             return await _super_agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
+        _t0 = time.monotonic()
         try:
             result = await _retry_classified_async(_call, cfg, model=self._breaker_key())
         except Exception as exc:
             self._record_breaker(exc)
             raise
         record_success(self._breaker_key())
+        # [wave-69 P0] mirror of the _generate telemetry.
+        try:
+            _msg = result.generations[-1].message if result.generations else None
+            _u = getattr(_msg, "usage_metadata", None)
+            if isinstance(_u, dict) and _u:
+                _details = _u.get("input_token_details") or {}
+                _log_cache_line(
+                    self._breaker_key(),
+                    time.monotonic() - _t0,
+                    {
+                        "in": int(_u.get("input_tokens") or 0),
+                        "out": int(_u.get("output_tokens") or 0),
+                        "cache_read": int((_details or {}).get("cache_read") or 0),
+                        "provider": _provider_tag(_msg),
+                    },
+                )
+        except Exception:
+            pass
         return result
 
     def _stream(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[override]
@@ -753,6 +879,7 @@ class ClassifiedRetryChatOpenAI(ChatOpenAI):
         # iteration, not from the call — then replays the buffered chunks.
         cfg = _effective_retry_cfg(self)
         _super_stream = super()._stream
+        _t0 = time.monotonic()
         try:
             chunks = _retry_classified_sync(
                 lambda: _consume_with_no_chunk_deadline(
@@ -768,12 +895,19 @@ class ClassifiedRetryChatOpenAI(ChatOpenAI):
             self._record_breaker(exc)
             raise
         record_success(self._breaker_key())
+        # [wave-69 P0] one [LLM-CACHE] line per billed completion — AFTER
+        # record_success, OUTSIDE the retry lambda (one line = one billed
+        # completion; failed retry attempts report no usage and stay
+        # invisible here — bounded via spend reconciliation instead).
+        _log_cache_line(self._breaker_key(), time.monotonic() - _t0,
+                        _usage_from_chunks(chunks))
         yield from chunks
 
     async def _astream(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[override]
         # Async counterpart of ``_stream`` (LLM_ASYNC_EXECUTION path).
         cfg = _effective_retry_cfg(self)
         _super_astream = super()._astream
+        _t0 = time.monotonic()
 
         async def _consume():
             # Async twin of the sync no-chunk watchdog: per-chunk wait_for —
@@ -809,6 +943,9 @@ class ClassifiedRetryChatOpenAI(ChatOpenAI):
             self._record_breaker(exc)
             raise
         record_success(self._breaker_key())
+        # [wave-69 P0] async mirror of the _stream telemetry.
+        _log_cache_line(self._breaker_key(), time.monotonic() - _t0,
+                        _usage_from_chunks(chunks))
         for chunk in chunks:
             yield chunk
 

@@ -13275,7 +13275,7 @@ def _persist_agent_logs(
         )
         if _ident.get("requested"):
             _llm_calls = 0
-            _tok_in = _tok_out = _tok_reason = 0
+            _tok_in = _tok_out = _tok_reason = _tok_cache = 0
             for _m in (messages if isinstance(messages, list) else []):
                 if getattr(_m, "type", "") != "ai":
                     continue
@@ -13285,6 +13285,13 @@ def _persist_agent_logs(
                 _tok_out += int(_u.get("output_tokens") or 0)
                 _tok_reason += int(
                     (_u.get("output_token_details") or {}).get("reasoning") or 0
+                )
+                # [wave-69 P0] DeepSeek prefix-cache hit tokens per invoke —
+                # LiteLLM normalizes prompt_cache_hit_tokens into
+                # input_token_details.cache_read; the whitespace parser takes
+                # defaults so legacy rows read "na" (NO migration).
+                _tok_cache += int(
+                    (_u.get("input_token_details") or {}).get("cache_read") or 0
                 )
             _dead = bool(_err or str(result.get("_error_class") or ""))
             # [w6h W3] the CLASS on dead rows (na on ok rows) — 695's W1
@@ -13297,7 +13304,8 @@ def _persist_agent_logs(
                 "effective={effective} ok={ok} swapped={swapped} "
                 "agent={agent} ladder={ladder} llm_calls={llm_calls} "
                 "tokens_in={tokens_in} tokens_out={tokens_out} "
-                "tokens_reasoning={tokens_reasoning} err={err}"
+                "tokens_reasoning={tokens_reasoning} "
+                "tokens_cache_read={tokens_cache_read} err={err}"
             ).format(
                 requested=_ident.get("requested", "unknown"),
                 source=_ident.get("source", "unknown"),
@@ -13315,6 +13323,7 @@ def _persist_agent_logs(
                 tokens_in=_tok_in if not _dead else "na",
                 tokens_out=_tok_out if not _dead else "na",
                 tokens_reasoning=_tok_reason if not _dead else "na",
+                tokens_cache_read=_tok_cache if not _dead else "na",
                 err=_err_class_tok,
             )
             from scraper.models import SessionLog as _SL

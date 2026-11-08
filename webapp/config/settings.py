@@ -395,6 +395,12 @@ LLM_CLASSIFIED_RETRY = config("LLM_CLASSIFIED_RETRY", default=True, cast=bool)
 # usage_metadata. Parachute: a provider that 400s on stream_options kills every
 # streaming call — LLM_STREAM_USAGE=0 escapes without a code change.
 LLM_STREAM_USAGE = config("LLM_STREAM_USAGE", default=True, cast=bool)
+# [wave-69 P0] per-call cache telemetry: the [LLM-CACHE] stdout line (one per
+# SUCCESSFUL LLM call: input/output/cache-read tokens + hit ratio + provider
+# tag). Fail-open end to end — telemetry must never break a call. Known blind
+# spot: failed retry attempts report no usage, so aborted-prefill spend is
+# bounded by the LiteLLM-spend / OpenRouter-activity reconciliation instead.
+LLM_CACHE_TELEMETRY = config("LLM_CACHE_TELEMETRY", default=True, cast=bool)
 LLM_MAX_RETRIES = config("LLM_MAX_RETRIES", default=5, cast=int)  # only used when classified retry OFF
 LLM_RETRY_TRANSIENT_MAX = config("LLM_RETRY_TRANSIENT_MAX", default=2, cast=int)   # timeout/conn/5xx
 # 429 class has its own ladder (job 12: 4× 429 in 8s burned 3 attempts in ~7.5s).
