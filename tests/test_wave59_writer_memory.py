@@ -27,7 +27,6 @@ import django  # noqa: E402
 
 django.setup()
 
-from agents.subagents import _truncate_messages  # noqa: E402
 from django.test import override_settings  # noqa: E402
 from langchain_core.messages import (  # noqa: E402
     AIMessage,
@@ -63,7 +62,13 @@ def _spiral_transcript(n_pairs=20, tool_chars=7900):
 
 
 def _run(messages):
-    out = _truncate_messages({"messages": messages})
+    """[wave-69 P1] a FRESH hook per call — one conversation = one hook
+    instance, and the forward-only cut floor is per-conversation state. The
+    old module-singleton leaked the floor across budget configs (a 60k run
+    pinned the 120k run's kept-count)."""
+    from agents.subagents import _make_pre_model_hook
+
+    out = _make_pre_model_hook(0)({"messages": messages})
     return out.get("llm_input_messages", out.get("messages"))
 
 
@@ -101,21 +106,46 @@ class TestBudgetWalksWholeHistory:
 
 
 class TestHardFloor:
+    """[wave-69 P1 re-pin] The wave-59 newest-6 hard floor is SUPERSEDED: it
+    could ship MORE than the budget every turn (prod totals pinned ~190K vs
+    cap 180K — the F1 non-convergence class that re-broke the provider prefix
+    every turn). The replacement guarantee is the pair-complete cascade: the
+    kept window always carries ≥2 pair-complete messages, hard-capped INTO
+    the budget (convergence)."""
+
     @override_settings(**BUDGET_TIGHT)
-    def test_floor_holds_when_every_message_oversized(self):
+    def test_cascade_keeps_two_pair_complete_when_all_oversized(self):
         """Every message ~24k against a 20k budget: the walk selects nothing,
-        the hard floor still ships the newest 6 (may exceed budget — explicit)."""
+        the cascade still ships 2 pair-complete messages (opener+result ×2),
+        hard-capped under the budget."""
         out = _run(_spiral_transcript(n_pairs=10, tool_chars=24000))
         non_seed = [m for m in out if getattr(m, "type", "") != "human"]
-        assert len(non_seed) >= 6, (
-            f"hard floor must keep ≥6 messages when all are oversized "
-            f"(kept {len(non_seed)})"
+        openers = [m for m in non_seed if getattr(m, "tool_calls", None)]
+        tools = [m for m in non_seed if getattr(m, "tool_call_id", None)]
+        assert len(openers) >= 2 and len(tools) >= 2, (
+            f"cascade must keep ≥2 pair-complete messages when all are "
+            f"oversized (kept {len(non_seed)})"
+        )
+
+    @override_settings(**BUDGET_TIGHT)
+    def test_step2_output_converges_into_budget(self):
+        """[wave-69 P1] the F1 class pinned dead: step-2 NEVER ships more than
+        the budget — the tight-budget shape the old floor overflowed must
+        land at or under 20k."""
+        out = _run(_spiral_transcript(n_pairs=10, tool_chars=24000))
+        total = sum(
+            len(str(m.content)) + len(str(getattr(m, "tool_calls", None) or ""))
+            for m in out
+        )
+        assert total <= 20_000, (
+            f"step-2 shipped {total} chars over the 20000 budget — "
+            "the non-convergence class is back"
         )
 
     @override_settings(**BUDGET_TIGHT)
     def test_floor_never_ships_more_than_old_code(self):
-        """The floor is byte-identical to the old unconditional `other[-6:]`:
-        never more than 6 non-seed messages."""
+        """Still bounded by the old newest-6 slice: never more than 6
+        non-seed messages."""
         out = _run(_spiral_transcript(n_pairs=10, tool_chars=24000))
         non_seed = [m for m in out if getattr(m, "type", "") != "human"]
         assert len(non_seed) <= 6

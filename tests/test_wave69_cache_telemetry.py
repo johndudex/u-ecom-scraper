@@ -104,6 +104,36 @@ class TestUsageFromChunks:
         assert llm_mod._usage_from_chunks([]) == {}
         assert llm_mod._usage_from_chunks([object(), "x", None]) == {}
 
+    def test_generation_chunk_wrapper_usage_found(self):
+        """[wave-69 P0b] The internal ``_stream``/``_astream`` generators yield
+        ``ChatGenerationChunk`` WRAPPERS — usage_metadata rides on
+        ``.message``, not on the chunk itself. The public ``.stream()`` API
+        unwraps to AIMessageChunk (what the older fakes mirrored), which is
+        why this class went undetected: live-probed, the writer's buffered
+        chunks carry usage ONLY at ``.message`` level and ``_provider_tag``
+        must dig there too (else provider=na forever)."""
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+
+        plain = ChatGenerationChunk(message=AIMessageChunk(content="OK"))
+        with_usage = ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="",
+                usage_metadata={
+                    "input_tokens": 10_000,
+                    "output_tokens": 500,
+                    "total_tokens": 10_500,
+                    "input_token_details": {"cache_read": 8_000},
+                },
+                response_metadata={"model_provider": "openai"},
+            )
+        )
+        u = llm_mod._usage_from_chunks([plain, with_usage])
+        assert u["in"] == 10_000
+        assert u["out"] == 500
+        assert u["cache_read"] == 8_000
+        assert u["provider"] == "openai"
+
 
 # ---------------------------------------------------------------------------
 # Altitude 1: the [LLM-CACHE] line

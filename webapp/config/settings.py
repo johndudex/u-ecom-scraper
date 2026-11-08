@@ -431,6 +431,16 @@ LLM_RETRY_CODEWRITER_BACKOFF_CAP = config("LLM_RETRY_CODEWRITER_BACKOFF_CAP", de
 # run-to-run variance). 'deterministic' (default) | 'off' (no-op rollback).
 LLM_TRUNCATION_MODE = config("LLM_TRUNCATION_MODE", default="deterministic")
 LLM_TRUNCATION_MAX_CHARS = config("LLM_TRUNCATION_MAX_CHARS", default=180000, cast=int)
+# [wave-69 P1] writer-lane deepseek prefix cap. DeepSeek caches request
+# prefixes natively; the legacy 180K cap forced step-2 oldest-drop churn on
+# ~half the writer turns (non-convergent when the newest-6 floor exceeded the
+# budget — prod totals pinned ~190K vs cap 180K), re-breaking the prefix at
+# history index 0 every time it fired. 1.2M chars binds ZERO times on
+# observed writer windows (max 1,010,553) — the window grows append-only and
+# every turn after the first is a cache hit. Scoped to (writer lane) AND
+# (effective model id contains "deepseek"); everyone else keeps 180K.
+# Rollback: set the env to 180000.
+LLM_TRUNCATION_MAX_CHARS_DEEPSEEK = config("LLM_TRUNCATION_MAX_CHARS_DEEPSEEK", default=1200000, cast=int)
 LLM_TRUNCATION_PER_MSG_CAP = config("LLM_TRUNCATION_PER_MSG_CAP", default=8000, cast=int)
 # [wave-23 W23-3] Tool RESULT messages get a bigger in-context cap — an 8K
 # view of a 50K read_file page drove the 22-read paging spiral (prod 374:

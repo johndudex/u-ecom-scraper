@@ -157,10 +157,19 @@ def _usage_from_chunks(chunks) -> dict:
     """Walk REVERSED chunks for the usage-bearing final chunk (langchain-openai
     puts usage_metadata on the last chunk when stream_usage=True).
     ``input_token_details.cache_read`` is LiteLLM's normalization of DeepSeek's
-    ``prompt_cache_hit_tokens``. Fail-open → {}."""
+    ``prompt_cache_hit_tokens``. Fail-open → {}.
+
+    [wave-69 P0b] the internal ``_stream``/``_astream`` generators yield
+    ``ChatGenerationChunk`` WRAPPERS — usage rides on ``.message``, while the
+    public ``.stream()`` unwraps to AIMessageChunk. Live-probed: writers'
+    buffered chunks carry usage ONLY at ``.message`` level, so the walk reads
+    BOTH (this is why the writer lane logged zero [LLM-CACHE] lines while
+    every non-streaming agent logged fine)."""
     try:
         for ch in reversed(list(chunks)):
-            u = getattr(ch, "usage_metadata", None)
+            u = getattr(ch, "usage_metadata", None) or getattr(
+                getattr(ch, "message", None), "usage_metadata", None
+            )
             if isinstance(u, dict) and u:
                 details = u.get("input_token_details") or {}
                 return {
@@ -178,9 +187,13 @@ def _provider_tag(chunk) -> str:
     """Best-effort serving-provider attribution from the response metadata
     (OpenRouter/LiteLLM pass a model/provider tag in response_metadata when
     they pass one at all). 'na' when absent — a provider that stops reporting
-    must be DIAGNOSABLE, not silently indistinguishable from a real miss."""
+    must be DIAGNOSABLE, not silently indistinguishable from a real miss.
+    [wave-69 P0b] same wrapper dig as _usage_from_chunks: ChatGenerationChunk
+    carries response_metadata on ``.message``."""
     try:
-        rm = getattr(chunk, "response_metadata", None) or {}
+        rm = getattr(chunk, "response_metadata", None) or getattr(
+            getattr(chunk, "message", None), "response_metadata", None
+        ) or {}
         if isinstance(rm, dict):
             for key in ("provider", "model_provider", "serving_provider"):
                 v = rm.get(key)

@@ -992,68 +992,120 @@ def _tool_msg_cap() -> int:
         return 24_000
 
 
-def _make_pre_model_hook(embed_chars: int = 0):
-    """Pre-model hook factory — deterministic context truncation that the LLM
-    ACTUALLY sees.
+_TOOL_CALL_ARG_STUB_CAP = 400
 
-    Returns ``{"llm_input_messages": kept}`` (NOT ``{"messages": kept}``). Per the
-    langgraph ``pre_model_hook`` contract, returning ``messages`` is merged into
-    state via ``add_messages`` (append/update-by-ID) and never replaces — so the
-    model kept seeing the full ballooned history and this hook was a no-op for
-    shrinking. Returning ``llm_input_messages`` instead is read FIRST by
-    ``_get_model_input_state`` and used directly as the model input, WITHOUT
-    mutating ``state["messages"]`` (so the react loop's accumulation is untouched).
+
+def _stub_tool_args(args, cap: int = _TOOL_CALL_ARG_STUB_CAP) -> tuple:
+    """Elide oversized tool-call args into the self-identifying SYSTEM MARKER.
+
+    [wave-58 2b] the args rode every turn; the draft lives on DISK and the
+    writer re-reads it with read_file. [wave-60 N2] the marker prefix keeps
+    the writer from copying stubs into files as literals. Returns
+    (new_args, changed).
+    """
+    if not isinstance(args, dict):
+        return args, False
+    stubbed = {}
+    changed = False
+    for k, v in args.items():
+        sv = str(v)
+        if len(sv) > cap:
+            stubbed[k] = (
+                "SYSTEM MARKER — never write this text into any file. "
+                f"[elided {len(sv)} chars — the file is on disk; "
+                f"read_file it if you need it]"
+            )
+            changed = True
+        else:
+            stubbed[k] = v
+    return stubbed, changed
+
+
+def _trunc_max_chars_deepseek() -> int:
+    """[wave-69 P1] writer-lane deepseek prefix cap (lazy read). 1.2M binds
+    zero times on observed windows (max writer window 1,010,553 chars); env
+    rollback = set LLM_TRUNCATION_MAX_CHARS_DEEPSEEK to 180000."""
+    try:
+        from django.conf import settings
+
+        return int(getattr(settings, "LLM_TRUNCATION_MAX_CHARS_DEEPSEEK", 1_200_000))
+    except Exception:
+        return 1_200_000
+
+
+def _make_pre_model_hook(
+    embed_chars: int = 0, model_id: str = "", writer_lane: bool = False
+):
+    """Pre-model hook factory — PREFIX-STABLE deterministic context control.
+
+    Returns ``{"llm_input_messages": kept}`` and — when the wave-58 arg stub
+    (or the cascade hard-cap) rewrote a tool-call turn — ALSO
+    ``{"messages": [clones]}``: the stubbed clones persist back into state
+    via ``add_messages`` (live-verified on langgraph 1.2.11: updates-by-ID in
+    place; an ID-LESS clone would APPEND a duplicate — every clone carries
+    the original ``id``, which is both REQUIRED and sufficient). The react
+    loop's accumulation stays append-only. ``llm_input_messages`` is read
+    FIRST by ``_get_model_input_state`` as the model input without touching
+    ``state["messages"]`` beyond the persisted clones.
 
     ``embed_chars`` — [wave-25e E3] the size of the system-prompt embed this
-    agent carries (0 for every agent without one). BOTH budget gates subtract
-    it: step-1's early return compares against ``max_chars - embed_chars``
-    (rev-2 BLOCKER fix: comparing against raw max_chars let 150K of messages
-    + a 47K embed sail through as "fits"), and step-2's drop budget reserves
-    the embed alongside system + seed. ``_make_pre_model_hook(0)`` is the
-    legacy behavior exactly.
+    agent carries. ALL budget gates subtract it. ``_make_pre_model_hook(0)``
+    is the legacy behavior for non-writer agents.
 
-    Behavior:
-    1. **Trim oversized NON-seed messages** to a head+tail preview. Chatter
-       (assistant/etc.) caps at per-msg cap (default 8000); **tool RESULT
-       messages cap at LLM_TRUNCATION_TOOL_MSG_CAP (default 24000)** — they are
-       the model's only view of read_file output, and an 8K in-context view of
-       a 50K page is what drove the 22-read paging spiral [wave-23 W23-3]. The
-       seed (first HumanMessage: task/strategy/field-map) is NEVER trimmed —
-       capping a 25–35k seed to 8k destroys the task spec.
-    2. **If still over budget**, keep system + seed + the most recent N messages,
-       dropping oldest. ``_clen`` counts ``tool_calls`` too, so write_file/edit_file
-       args (the ballooning driver) are measured honestly.
-    3. **Pair-safe drop**: a ``ToolMessage`` whose ``AIMessage`` was dropped is
-       removed, else the provider returns HTTP 400 ("assistant message with
-       tool_calls must be found before a tool message").
+    ``model_id`` / ``writer_lane`` — [wave-69 P1] cap scoping: when
+    ``writer_lane`` AND ``model_id`` contains "deepseek", the budget is
+    ``LLM_TRUNCATION_MAX_CHARS_DEEPSEEK`` (default 1.2M chars) instead of
+    legacy 180K. DeepSeek caches request prefixes natively; under the big cap
+    step-2's oldest-drop ~never fires, the window grows append-only, and
+    every turn after the first is a provider cache hit.
 
-    No network, no LLM, no variance. Kill-switch ``LLM_TRUNCATION_MODE='off'`` →
-    no-op (returns the input verbatim = exact rollback to pre-fix behavior).
+    Prefix-stability contract (what the provider's cache needs):
+    1. **Never rewrite sent bytes more than once.** Step-1's content caps are
+       deterministic per message. Arg stubs PERSIST into state on their
+       first pass (clone with the original id), so later passes see frozen
+       bytes.
+    2. **Step-2 is one contiguous FORWARD-ONLY cut.** A newest-first walk
+       picks the suffix start ``fit``; everything before it drops as ONE
+       block. A closure-level floor index makes the cut MONOTONE — the window
+       only extends forward or cuts deeper, so a drop costs one cache miss
+       then re-stabilizes (never the re-break-at-index-0-every-turn class).
+    3. **Pair-complete cascade (replaces the wave-59 newest-6 floor, which
+       could ship MORE than the budget forever — the RCA non-convergence
+       class).** Boundary orphans (a ToolMessage whose opener was cut) advance
+       the cut; when even the newest 2 pair-complete messages don't fit, the
+       newest complete pairs are kept and their openers are HARD-CAPPED into
+       the budget (args via the SYSTEM MARKER stub, content via head+tail) —
+       the output ALWAYS fits, so the walk converges. Persisted clones
+       restore ids + the FULL field set (usage_metadata, additional_kwargs,
+       response_metadata, name, status) so wave-68 [MODEL] accounting stays
+       intact.
+    4. **Seed never trimmed, never dropped** (task/strategy/field-map).
+
+    Kill-switch ``LLM_TRUNCATION_MODE='off'`` → the input returned verbatim.
+    Cap rollback: env ``LLM_TRUNCATION_MAX_CHARS_DEEPSEEK=180000``.
     """
+
+    # [wave-69 P1] forward-only cut floor for THIS hook instance (= one
+    # agent run): index into `other` of the deepest cut made so far.
+    _cut_state = {"i": 0}
 
     def _hook(input_dict: dict) -> dict:
         mode, max_chars, per_msg_cap = _trunc_settings()
         if mode == "off":
             return input_dict
+        # [wave-69 P1] model-aware cap — deepseek writer lane rides the big
+        # prefix-friendly cap; everyone else keeps legacy.
+        if writer_lane and "deepseek" in str(model_id or "").lower():
+            max_chars = _trunc_max_chars_deepseek()
 
-        _MIN_KEEP_RECENT = 6
         messages = input_dict.get("messages", [])
         if not messages:
             return input_dict
 
-        # [wave-58 2b] Old write_file/edit_file ARGS stop riding every turn.
-        # Steps 1-2 capped tool RESULTS and chatter, but never touched
-        # ``tool_calls`` args — so every retained turn still carried the full
-        # draft text the writer pasted into that turn's write_file call
-        # (batch 613-616 measured 112-435k chars/turn PRE-trim, and the
-        # post-trim model input still reached the ~45k-token prefill scale
-        # the wave-52 canary proved kills provider windows). The draft lives
-        # on DISK; the writer re-reads it with read_file when it needs it.
-        # Args OLDER than the latest tool-call turn are elided (name + id kept
-        # so provider pairing holds); the LATEST tool-call turn keeps its full
-        # args — the writer reads its own latest edit from history.
-        _TOOL_CALL_ARG_STUB_CAP = 400
-
+        # [wave-58 2b] Old write_file/edit_file ARGS stop riding every turn —
+        # elided via the module-level _stub_tool_args (SYSTEM MARKER). The
+        # LATEST tool-call turn keeps its full args — the writer reads its
+        # own latest edit from history.
         _non_system = [
             m for m in messages if not (hasattr(m, "type") and m.type == "system")
         ]
@@ -1067,29 +1119,12 @@ def _make_pre_model_hook(embed_chars: int = 0):
                 _recent_ids = {_tc["id"] for _tc in _tcs}
                 break
 
-        def _stub_args(args) -> tuple:
-            if not isinstance(args, dict):
-                return args, False
-            stubbed = {}
-            changed = False
-            for _k, _v in args.items():
-                _sv = str(_v)
-                if len(_sv) > _TOOL_CALL_ARG_STUB_CAP:
-                    # [wave-60 N2] the 632 class: the writer copied its own
-                    # history's stubs into the draft as literals. The prefix
-                    # makes the stub self-identify as a system annotation —
-                    # and the writer prompt carries the matching rule. Keep
-                    # the `elided N chars` substring (pins + recognition).
-                    stubbed[_k] = (
-                        "SYSTEM MARKER — never write this text into any file. "
-                        f"[elided {len(_sv)} chars — the file is on disk; "
-                        f"read_file it if you need it]"
-                    )
-                    changed = True
-                else:
-                    stubbed[_k] = _v
-            return stubbed, changed
-
+        # [wave-69 P1] persist-with-id: each stubbed turn is rewritten
+        # EXACTLY ONCE — the clone rides back into state via the "messages"
+        # key (add_messages updates-by-ID in place), so the original and the
+        # clone never coexist (the wave-58 id-less clone appended duplicates
+        # under add_messages, shipping both copies every turn = F2).
+        persisted = []
         stubbed_messages = []
         for _m in messages:
             _tcs = getattr(_m, "tool_calls", None)
@@ -1110,25 +1145,34 @@ def _make_pre_model_hook(embed_chars: int = 0):
                     _new_tcs.append(_tc)
                     continue
                 _new_tc = dict(_tc)
-                _new_tc["args"], _tc_changed = _stub_args(_tc.get("args"))
+                _new_tc["args"], _tc_changed = _stub_tool_args(_tc.get("args"))
                 _changed = _changed or _tc_changed
                 _new_tcs.append(_new_tc)
             if not _changed:
                 stubbed_messages.append(_m)
                 continue
             try:
-                _clone = type(_m)(content=_m.content, tool_calls=_new_tcs)
+                # [wave-69 P1] the clone CARRIES THE ORIGINAL id (add_messages
+                # updates-by-ID; id-less ⇒ duplicate) and the FULL field set.
+                _clone = type(_m)(content=_m.content, tool_calls=_new_tcs, id=_m.id)
                 # [wave-58 S6] keep the message's metadata — GLM usage /
                 # reasoning blocks ride in additional_kwargs and the model
-                # block in response_metadata; dropping them degrades the
-                # history accounting wave-25e measures on the next turn.
-                _ak = getattr(_m, "additional_kwargs", None)
-                if isinstance(_ak, dict) and _ak:
-                    _clone.additional_kwargs = dict(_ak)
-                _rm = getattr(_m, "response_metadata", None)
-                if isinstance(_rm, dict) and _rm:
-                    _clone.response_metadata = dict(_rm)
+                # block in response_metadata; [wave-69 P1] usage_metadata too
+                # (a clone that lost it would degrade the wave-68 [MODEL]
+                # token accounting on every later turn).
+                for _attr in ("additional_kwargs", "response_metadata"):
+                    _v = getattr(_m, _attr, None)
+                    if isinstance(_v, dict) and _v:
+                        setattr(_clone, _attr, dict(_v))
+                _um = getattr(_m, "usage_metadata", None)
+                if isinstance(_um, dict) and _um:
+                    _clone.usage_metadata = dict(_um)
+                for _attr in ("name", "status"):
+                    _v = getattr(_m, _attr, None)
+                    if _v is not None:
+                        setattr(_clone, _attr, _v)
                 stubbed_messages.append(_clone)
+                persisted.append(_clone)
             except Exception:
                 stubbed_messages.append(_m)  # never break the history over a stub
 
@@ -1202,18 +1246,21 @@ def _make_pre_model_hook(embed_chars: int = 0):
                     total + embed_chars,
                     max_chars,
                 )
-            return {"llm_input_messages": trimmed}
+            out = {"llm_input_messages": trimmed}
+            if persisted:
+                out["messages"] = persisted
+            return out
 
-        # Step 2: still over budget — keep system + seed + the newest history
-        # the char budget admits.
+        # Step 2: still over budget — keep system + seed + ONE contiguous
+        # suffix of the history. [wave-59 C1] the walk is newest-first under
+        # the char budget; [wave-69 P1] the result is a contiguous
+        # FORWARD-ONLY cut with a pair-complete cascade floor — the old
+        # unconditional newest-6 floor could ship MORE than the budget every
+        # turn (prod totals pinned ~190K vs cap 180K), re-breaking the
+        # provider prefix at history index 0 each time.
         system_msgs = [m for m in trimmed if hasattr(m, "type") and m.type == "system"]
         other = [m for m in trimmed if not (hasattr(m, "type") and m.type == "system")]
-        # [wave-59 C1] Walk the WHOLE trimmed history newest-first under the
-        # char budget. The old `other[-6:]` pre-slice collapsed working memory
-        # to 6 messages REGARDLESS of budget (R2 measured `280 → 7` on a 62k
-        # budget; the writer then re-read its own draft 114× and never edited
-        # it — 88% of its turns were reads). The budget loop below always
-        # existed; it was applied to a pre-amputated window.
+        n = len(other)
         budget = max(
             max_chars
             - embed_chars
@@ -1222,32 +1269,167 @@ def _make_pre_model_hook(embed_chars: int = 0):
             0,
         )  # [wave-25e E3] embed reserved alongside the seed
 
-        selected = []
+        # newest-first fit walk → suffix start (seed rides separately and is
+        # excluded from the suffix accounting)
+        fit = n
         acc = 0
-        for m in reversed(other):
+        for idx in range(n - 1, -1, -1):
+            m = other[idx]
             if seed is not None and m is seed:
-                continue  # seed is prepended separately; don't double-count
+                continue
             ml = _clen(m)
             if acc + ml > budget:
+                fit = idx + 1
                 break
-            selected.append(m)
             acc += ml
-        # [wave-59 C1] HARD floor: when the budget walk selected fewer than
-        # _MIN_KEEP_RECENT messages but more exist, take the newest 6 REGARDLESS
-        # of budget — byte-identical to today's unconditional `other[-6:]`, so
-        # this branch never ships MORE than the old code did; it only prevents
-        # working memory collapsing below the floor when every message is
-        # oversized. Explicitly: the floor may exceed the char budget.
-        # (Built newest-first to match the walk's convention — the .reverse()
-        # below restores chronological order for both paths.)
-        if len(selected) < _MIN_KEEP_RECENT and len(other) > len(selected):
-            selected = [
-                m
-                for m in reversed(other[-_MIN_KEEP_RECENT:])
-                if not (seed is not None and m is seed)
-            ]
-        selected.reverse()  # back to chronological order
-        kept = system_msgs + ([seed] if seed is not None else []) + selected
+        else:
+            fit = 0
+
+        def _opener_ids_at(j: int) -> set:
+            return {
+                tc["id"]
+                for tc in (getattr(other[j], "tool_calls", None) or [])
+                if isinstance(tc, dict) and tc.get("id")
+            }
+
+        # boundary pair-completeness: a ToolMessage at the cut edge whose
+        # opener was cut would 400 the request — advance past it
+        while fit < n:
+            m = other[fit]
+            tcid = getattr(m, "tool_call_id", None)
+            if tcid and not any(tcid in _opener_ids_at(j) for j in range(fit, n)):
+                fit += 1
+                continue
+            break
+
+        # forward-only floor: once a cut has been made it never moves back —
+        # the provider prefix breaks at most once per cut EVENT, and the
+        # window only ever extends forward from the last cut. A floor beyond
+        # this history's end means the instance outlived its conversation
+        # (reused builder) — reset rather than pin an empty window.
+        _prev_floor = _cut_state["i"]
+        if _prev_floor > n:
+            _prev_floor = _cut_state["i"] = 0
+
+        def _pair_complete_in(start: int) -> int:
+            """Openers in other[start:] whose every tool result is also there."""
+            present = {getattr(other[k], "tool_call_id", None) for k in range(start, n)}
+            present.discard(None)
+            cnt = 0
+            for k in range(start, n):
+                tcs = [
+                    tc
+                    for tc in (getattr(other[k], "tool_calls", None) or [])
+                    if isinstance(tc, dict) and tc.get("id")
+                ]
+                if tcs and all(tc["id"] in present for tc in tcs):
+                    cnt += 1
+            return cnt
+
+        # pair-complete cascade floor: the kept window always carries ≥2
+        # pair-complete (opener + its tool results) messages. When the budget
+        # walk left fewer, widen the cut to the NEWEST suffix holding ≥2
+        # complete pairs — never backward past the forward-only floor. (The
+        # floor commits AFTER the cascade: committing it first would lock an
+        # empty window when nothing fits and block the widening forever.)
+        if _pair_complete_in(fit) < 2 and n > 0:
+            span = None
+            for j in range(n - 1, -1, -1):
+                if _pair_complete_in(j) >= 2:
+                    span = j
+                    break
+            if span is not None and span >= _prev_floor and span < fit:
+                fit = span
+        fit = max(fit, _prev_floor)
+        _cut_state["i"] = fit
+
+        def _hard_cap_into(msgs, avail: int) -> list:
+            """Cap a window into ``avail`` chars WITHOUT changing message
+            count: args stub first (SYSTEM MARKER, persisted like any stub),
+            then deterministic content caps with a shrinking per-msg cap.
+            Always converges — a capped message is smaller than its cap."""
+            capped = list(msgs)
+            total_c = sum(_clen(m) for m in capped)
+            if total_c <= avail:
+                return capped
+            # pass 1: elide oversized args on openers (deterministic)
+            out1 = []
+            for m in capped:
+                tcs = [
+                    tc
+                    for tc in (getattr(m, "tool_calls", None) or [])
+                    if isinstance(tc, dict)
+                ]
+                if tcs:
+                    new_tcs, changed = [], False
+                    for tc in getattr(m, "tool_calls", None) or []:
+                        if isinstance(tc, dict):
+                            na, ch = _stub_tool_args(tc.get("args"))
+                            changed = changed or ch
+                            ntc = dict(tc)
+                            ntc["args"] = na
+                            new_tcs.append(ntc)
+                        else:
+                            new_tcs.append(tc)
+                    if changed:
+                        try:
+                            _clone = type(m)(
+                                content=m.content, tool_calls=new_tcs, id=m.id
+                            )
+                            for _attr in ("additional_kwargs", "response_metadata"):
+                                _v = getattr(m, _attr, None)
+                                if isinstance(_v, dict) and _v:
+                                    setattr(_clone, _attr, dict(_v))
+                            _um = getattr(m, "usage_metadata", None)
+                            if isinstance(_um, dict) and _um:
+                                _clone.usage_metadata = dict(_um)
+                            persisted.append(_clone)
+                            out1.append(_clone)
+                            continue
+                        except Exception:
+                            pass
+                out1.append(m)
+            capped = out1
+            total_c = sum(_clen(m) for m in capped)
+            if total_c <= avail:
+                return capped
+            # pass 2: shrink content caps until the window fits (seed exempt)
+            per = max(avail // max(len(capped), 1), 200)
+            while per >= 200:
+                out2 = []
+                for m in capped:
+                    if m is seed:
+                        out2.append(m)
+                        continue
+                    if _clen(m) > per:
+                        content = str(m.content) if hasattr(m, "content") else ""
+                        half = per // 2
+                        new_content = (
+                            content[:half]
+                            + f"\n\n…[deterministic-truncated "
+                            f"{len(content)}→{per} chars]"
+                            + content[-half:]
+                        )
+                        try:
+                            if hasattr(m, "tool_call_id"):
+                                m = type(m)(
+                                    content=new_content, tool_call_id=m.tool_call_id
+                                )
+                            else:
+                                m = type(m)(content=new_content)
+                        except Exception:
+                            pass
+                    out2.append(m)
+                capped = out2
+                if sum(_clen(m) for m in capped) <= avail:
+                    return capped
+                per //= 2
+            return capped  # best effort at the 200-char floor
+
+        window = [m for m in other[fit:] if not (seed is not None and m is seed)]
+        window = _hard_cap_into(window, budget)
+
+        kept = system_msgs + ([seed] if seed is not None else []) + window
 
         # Pair-safe: drop any ToolMessage whose tool_call_id isn't backed by a kept
         # AIMessage (otherwise the provider rejects the history with HTTP 400).
@@ -1277,7 +1459,10 @@ def _make_pre_model_hook(embed_chars: int = 0):
             total + embed_chars,
             seed is not None,
         )
-        return {"llm_input_messages": kept}
+        out = {"llm_input_messages": kept}
+        if persisted:
+            out["messages"] = persisted
+        return out
 
     return _hook
 
@@ -1518,7 +1703,14 @@ def _build_agent(
         # budget (0 for every agent without a template embed).
         # [wave-68 dead-window RCA] the WRITER's hook is composed with the
         # loop-breaker check (raise-front) — no other agent carries it.
-        _base_hook = _make_pre_model_hook(_embed_chars)
+        # [wave-69 P1] cap scoping: the hook needs the effective model id +
+        # writer-lane flag to resolve the deepseek prefix-friendly cap.
+        _ident0 = getattr(llm, "_model_identity", None) or {}
+        _base_hook = _make_pre_model_hook(
+            _embed_chars,
+            model_id=str(_ident0.get("effective") or _model or ""),
+            writer_lane=(prompt_stem == "code-writer"),
+        )
         agent = create_react_agent(
             llm,
             tools=tools,
