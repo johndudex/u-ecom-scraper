@@ -114,6 +114,16 @@ class ScrapeState(TypedDict, total=False):
     # (which carries FINAL_RETRY_SENTINEL semantics and drives escalation) so a
     # same-draft retry neither burns nor advances the strategy-fix budget.
     test_retest_count: int
+    # [wave-70] Repair-policy gate for codefix cycles, derived once per writer
+    # invocation by _derive_repair_policy: "patch" (edit-only contract; bare
+    # draft rewrites rejected until the 2-bounce harness fallback) or "legacy"
+    # (byte-identical wave-24 behavior — the default, so non-fix windows arm
+    # nothing). Read by build_code_writer_message's tail branch (the builder
+    # runs BEFORE the ContextVar stamps, so it consumes this state-merge, not
+    # the ContextVar) and stamped into _writer_repair_policy for the guard.
+    # Declared here because undeclared pass-through keys are stripped by
+    # langgraph (wave-59 C4 / wave-56b precedent).
+    writer_repair_policy: str
     # [w6h W3 S2] Machine-readable evidence that a writer-side salvage
     # (converge finisher / escalation / strike-2 draft-finisher) extracted
     # REAL rows from its own sample run: the row count of the newest output

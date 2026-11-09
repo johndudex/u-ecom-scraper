@@ -312,9 +312,15 @@ class TestW3SourcePins:
     def test_node_scaffold_write_precedes_message_build(self):
         src = _read(os.path.join(ROOT, "webapp", "agents", "graph.py"))
         i_scaffold = src.index("from .scaffold import build_scaffold")
+        # [wave-70] the merge grew "writer_repair_policy" (tail branch input);
+        # the pin's intent is ORDER: scaffold assembly still precedes the brief.
         i_msg = src.index(
             'messages = build_code_writer_message(\n'
-            '            {**state, "scaffold_active": _scaffold_active}\n'
+            '            {\n'
+            '                **state,\n'
+            '                "scaffold_active": _scaffold_active,\n'
+            '                "writer_repair_policy": _w24_repair_policy,\n'
+            '            }\n'
             '        )'
         )
         assert i_scaffold < i_msg, (

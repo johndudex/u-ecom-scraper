@@ -55,6 +55,8 @@ already read; do not make cosmetic edits after a passing self-test; do not
 2. `write_file workspace/{slug}/scraper_draft.py` — adapt the template's extraction
    functions per the Field Map (in the message). Keep the template's structure, waits,
    pagination, discovery, and output code intact. Only substitute the extraction logic.
+   On patch-policy repair cycles this step is replaced by an `edit_file` targeted
+   fix (see Retry / Fix Mode).
 3. `run_scraper --sample`. If output is empty or a traceback, `edit_file` a targeted
    fix and re-run. Max 2 `run_scraper` calls on `scraper_draft*` (+ 2 on
    probe/scratch targets).
@@ -366,6 +368,11 @@ failure class. Three hard rules:
 If the message contains a **Retry / Fix** section (from a prior test failure),
 focus ONLY on the failed fields. `read_file workspace/{slug}/test_report.json` to
 see what failed, then `edit_file` a targeted fix. Do NOT rewrite working fields.
+On patch-policy repair cycles (the closing directive says REPAIR MODE) the
+draft's failing region is pre-seeded above: `read_file(line=…)` ONLY that
+window, `edit_file` it, `check_syntax`, then FINAL ANSWER — do NOT re-read the
+whole draft and do NOT `write_file` it (the harness rejects draft rewrites
+until it authorizes a fallback itself; a ~15-tool-call budget is the norm).
 
 ## Code Style
 

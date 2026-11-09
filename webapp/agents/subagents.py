@@ -2222,6 +2222,15 @@ _writer_codefix_cycle: ContextVar[bool] = ContextVar(
     "wave24_writer_codefix_cycle", default=False
 )
 
+# [wave-70] Repair-policy signal stamped by the writer node NEXT TO the W24
+# tokens: "patch" = edit-only contract (bare draft rewrites rejected until
+# the deterministic fallback authorizes), "legacy" = byte-identical wave-24
+# behavior (default — non-fix windows arm nothing, first drafts keep zero
+# guard). Derived once per cycle in graph._derive_repair_policy.
+_writer_repair_policy: ContextVar[str] = ContextVar(
+    "wave70_writer_repair_policy", default="legacy"
+)
+
 _REWRITE_NUDGE_TEXT = (
     "\n\n[HARNESS GUARD — write blocked, NOT executed] This is a FIX cycle: "
     "scraper_draft.py already exists and the tester verdict asks for targeted "
@@ -2232,25 +2241,56 @@ _REWRITE_NUDGE_TEXT = (
     "fix it. This block happens ONCE — your next write_file will go through."
 )
 
+# [wave-70] Patch-cycle nudge: deliberately different promises. The reason
+# escape is NOT honored here and the next write is NOT admitted (2-bounce
+# fallback first) — reusing the legacy text would promise exactly what patch
+# policy then breaks (critique B1: the nudge itself would manufacture the
+# thrash). Points at edit_file + the fallback, never an absolute block
+# (critique B4: a mid-window authorization must not contradict the text).
+_PATCH_NUDGE_TEXT = (
+    "\n\n[HARNESS GUARD — write blocked, NOT executed] This is a PATCH repair "
+    "cycle: scraper_draft.py already exists and the diagnosed failing region "
+    "is pre-seeded above. Apply the fix with edit_file on that region and keep "
+    "everything outside the defect (imports, helpers, working methods). "
+    "write_file on the draft is rejected on this cycle — if a rewrite is "
+    "genuinely unavoidable, keep persisting and the harness will authorize it "
+    "after repeated attempts; edits remain available the whole time."
+)
+
 
 def _apply_codefix_write_guard(tools: list) -> list:
     """Intercept bare full rewrites of scraper_draft.py on code-fix cycles.
 
-    Wrap ONLY ``write_file``: a bare draft-path write is bounced ONCE with the
-    nudge text (the underlying function never runs — nothing hits disk); the
-    write is allowed when it carries a non-empty ``full_rewrite_reason`` (the
-    schema param added in filesystem_tools.py so the arg survives pydantic) or
-    on the second bare attempt (a stubborn writer must never end a window with
-    zero writes because of this guard). Like the W23-2 nudge state, the latch
-    is per agent instance, so one nudge spans the main + syntax + CLI fix
-    windows of a cycle. edit_file and non-draft paths pass through untouched;
-    off a code-fix cycle the tools are returned as-is.
+    Wrap ONLY ``write_file``. Two policies, stamped per cycle by the writer
+    node:
+
+    - LEGACY (default, and every non-patch shape): wave-24 semantics
+      byte-for-byte — a bare draft write is bounced ONCE with the nudge
+      text (nothing hits disk); a write carrying a non-empty
+      ``full_rewrite_reason`` is allowed and logged; the second bare attempt
+      is admitted (a stubborn writer must never end a window with zero
+      writes because of this guard).
+    - PATCH (wave-70, ``_writer_repair_policy``): the draft rewrites above
+      are ALL rejected — every bare write AND every reason-carrying write
+      (the reason escape is how prod 1645's sanctioned 6.2M-token
+      regenerations happened) — until 2 rejections accumulate per cycle,
+      then the deterministic fallback authorizes rewrites for the rest of
+      the cycle and logs it. Worst case vs today = one extra bounce; the
+      admitted write has the reason kwarg popped so the wrapper chain never
+      double-passes it.
+
+    Like the W23-2 nudge state, the latch is per agent instance, so one
+    nudge/fallback spans the main + syntax + CLI fix windows of a cycle.
+    edit_file and non-draft paths pass through untouched; off a code-fix
+    cycle the tools are returned as-is.
     """
     import functools
 
     if not _writer_codefix_cycle.get():
         return tools
+    policy = _writer_repair_policy.get()
     latch = {"nudged": False}
+    patch_state = {"bounces": 0, "authorized": policy != "patch"}
 
     def _wrap(func):
         @functools.wraps(func)
@@ -2258,6 +2298,25 @@ def _apply_codefix_write_guard(tools: list) -> list:
             path = _tool_path_arg(args, kwargs)
             if not _is_draft_path(path):
                 return func(*args, **kwargs)
+            if policy == "patch":
+                if not patch_state["authorized"]:
+                    if patch_state["bounces"] < 2:
+                        patch_state["bounces"] += 1
+                        logger.warning(
+                            "patch write guard: bounced draft rewrite #%d "
+                            "(edit_file expected; harness fallback after 2)",
+                            patch_state["bounces"],
+                        )
+                        return _PATCH_NUDGE_TEXT
+                    patch_state["authorized"] = True
+                    logger.warning(
+                        "[REPAIR] fallback=rewrite-authorized — patch cycle "
+                        "saw 2 rejected draft rewrites; subsequent write_file "
+                        "calls are admitted (explicit, counted escape)"
+                    )
+                kwargs.pop("full_rewrite_reason", None)
+                return func(*args, **kwargs)
+            # LEGACY path — wave-24 semantics byte-for-byte below this line.
             if str(kwargs.get("full_rewrite_reason") or "").strip():
                 logger.warning(
                     "code_writer full rewrite ALLOWED (full_rewrite_reason=%s)",
@@ -6082,6 +6141,25 @@ def build_code_writer_message(state: dict) -> list:
             "on the draft — do NOT write_file the whole file, and the marker lines "
             "MUST survive in the final draft."
             f"{' Also call write_file to save input URLs to workspace/' + slug + '/input_urls.json' if not site_input_urls and not navigation_section else ''}.**\n\n"
+        )
+    elif state.get("writer_repair_policy") == "patch":
+        # [wave-70 D3] Repair cycles with a patch policy get an edit-only
+        # closing directive. This kills the wave-70 root-cause contradiction:
+        # scaffold is provably OFF on every codefix cycle, so repairs rendered
+        # the write-mode tail (which orders a full write_file) while the
+        # Retry/Fix section said targeted edit — the writer was ORDERED to
+        # regenerate (prod 1645: 77→95→133-call repair windows). Deliberately
+        # NOT an absolute block: the mid-window harness fallback may authorize
+        # rewrites, and the text must not contradict that (critique B4).
+        _writer_tail_directive = (
+            f"**REPAIR MODE: workspace/{slug}/scraper_draft.py already exists "
+            "and the tester verdict asks for targeted fixes. Apply the fix "
+            "with `edit_file` only — write_file on the draft is rejected on "
+            "this cycle unless the harness authorizes a rewrite after "
+            "repeated attempts. The failing region is pre-seeded above; "
+            "re-read ONLY that region (`read_file` with line numbers), keep "
+            "everything outside the defect working, run check_syntax, then "
+            "FINAL ANSWER. Do NOT re-read the whole draft.**"
         )
     else:
         _writer_tail_directive = (

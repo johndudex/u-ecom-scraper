@@ -36,6 +36,7 @@ Usage::
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import logging
@@ -8370,6 +8371,111 @@ def _writer_axis_pivot(state: ScrapeState, update: dict) -> dict | None:
     return _out
 
 
+def _derive_repair_policy(
+    *, w24_fix: bool, eow_active: bool, remediation: object
+) -> str:
+    """[wave-70 D1] Deterministic repair-policy gate, derived ONCE per writer
+    invocation, BEFORE the message build (the tail builder consumes it via the
+    state-merge — it runs before the ContextVar stamps exist).
+
+    "patch" only on the full shape: fix cycle + edit-over-write base (same
+    template, parseable draft on disk) + tester remediation targeting
+    mapping/scraper. EVERYTHING else — first drafts, template changes,
+    unparseable drafts, strategy targets, missing remediation — is "legacy",
+    which means byte-identical wave-24 behavior (non-fix windows arm nothing;
+    first-draft windows keep zero guard). WRITER_REPAIR_POLICY=off (case-
+    insensitive) forces legacy everywhere: the rollback is an env flip, no
+    redeploy. Note the strategy branch is defensive only — strategy-target
+    cycles pivot before the writer via refine-fix.
+    """
+    if os.environ.get("WRITER_REPAIR_POLICY", "").strip().lower() == "off":
+        return "legacy"
+    if not (w24_fix and eow_active):
+        return "legacy"
+    target = ""
+    if isinstance(remediation, dict):
+        target = str(remediation.get("target") or "").strip().lower()
+    return "patch" if target in ("mapping", "scraper") else "legacy"
+
+
+def _repair_usage_sums(messages) -> tuple[int, int]:
+    """[wave-70 D5] (tokens_in, tokens_out) summed across the invocation's
+    message transcript. [MODEL] rows are per-window summaries emitted by the
+    LLM layer; per-window CALL/usage aggregation for the [REPAIR] row is new
+    plumbing — usage_metadata lives on AIMessages (wave-69 P0b fixed the
+    streaming capture that feeds it)."""
+    tok_in = tok_out = 0
+    for message in messages or []:
+        usage = getattr(message, "usage_metadata", None)
+        if not isinstance(usage, dict):
+            continue
+        tok_in += int(usage.get("input_tokens") or 0)
+        tok_out += int(usage.get("output_tokens") or 0)
+    return tok_in, tok_out
+
+
+def _emit_repair_telemetry(
+    state: ScrapeState,
+    policy: str,
+    pre_bytes: bytes | None,
+    messages,
+) -> None:
+    """[wave-70 D5] One [REPAIR] SessionLog row per fix-cycle writer window:
+    cycle, policy, LLM call count, token sums, draft diff size, prior verdict.
+    The 1645 RCA was only possible because wave-69's [MODEL] rows landed in
+    SessionLog; repair-window economics deserve the same first-class row.
+    Telemetry must NEVER break the node — every failure is swallowed."""
+    try:
+        job_id = (state or {}).get("job_id")
+        if not job_id:
+            return
+        slug = (state or {}).get("site_slug") or ""
+        draft_path = os.path.join(
+            _get_project_root(), "workspace", slug, "scraper_draft.py"
+        )
+        try:
+            with open(draft_path, "rb") as fh:
+                post_bytes = fh.read()
+        except OSError:
+            post_bytes = b""
+        pre_text = (pre_bytes or b"").decode("utf-8", "replace")
+        post_text = post_bytes.decode("utf-8", "replace")
+        added = removed = 0
+        if pre_text != post_text:
+            diff = difflib.unified_diff(
+                pre_text.splitlines(), post_text.splitlines(), lineterm=""
+            )
+            for line in diff:
+                if line.startswith("+") and not line.startswith("+++"):
+                    added += 1
+                elif line.startswith("-") and not line.startswith("---"):
+                    removed += 1
+        tok_in, tok_out = _repair_usage_sums(messages)
+        calls = sum(
+            1 for m in messages or [] if getattr(m, "type", "") == "ai"
+        )
+        tr = state.get("test_report") or {}
+        verdict_in = tr.get("confidence") if isinstance(tr, dict) else None
+        _log_event_row(
+            job_id,
+            "code-writer",
+            "[REPAIR] cycle={cycle} policy={policy} calls={calls} "
+            "in={tok_in} out={tok_out} diff_lines=+{added}/-{removed} "
+            "verdict_in={verdict_in}".format(
+                cycle=state.get("test_retry_count", 0),
+                policy=policy,
+                calls=calls,
+                tok_in=tok_in,
+                tok_out=tok_out,
+                added=added,
+                removed=removed,
+                verdict_in=verdict_in,
+            ),
+        )
+    except Exception:
+        pass
+
+
 def _writer_hit_step_budget(result) -> bool:
     """[wave-25 W25-c] True when the writer invocation ended on langgraph's
     remaining_steps exhaustion — the prebuilt loop replies "Sorry, need more
@@ -9246,16 +9352,12 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
             )
             _scaffold_active = False
 
-        messages = build_code_writer_message(
-            {**state, "scaffold_active": _scaffold_active}
-        )
-        _log_agent_context(state, "code-writer", messages)
-
         # Read the selected template file + inject into the system prompt (so the
         # template code is NEVER summarized by SummarizationMiddleware — the system
         # prompt is always present in full, only the conversation history is
         # summarized). This also saves a read_file round-trip (the LLM already has
-        # the template; no need to read_file it).
+        # the template; no need to read_file it). [wave-70] Moved ABOVE the
+        # message build: the repair-policy derivation needs it.
         _template_file = _select_template_file(state)
         _template_code = ""
         try:
@@ -9274,6 +9376,7 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # scratch (job 46 class: ~25 min of from-scratch loops when the draft
         # was one targeted edit from passing). A template CHANGE (strategy
         # switch) skips this — regeneration is then genuinely required.
+        # [wave-70] Moved ABOVE the message build (same reason).
         _eow_active = False
         try:
             from .draft_safety import draft_parses
@@ -9297,12 +9400,8 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
 
         # [wave-24 W24-5] A writer invocation whose test_report carries a
         # remediation is a CODE-FIX cycle: the draft exists and the ask is an
-        # edit. Stamp the fix-cycle signal BEFORE agent construction so the
-        # draft-first nudge stands down (it is a first-draft forcing
-        # function; 394 cycle-2 saw 32 bogus fires), and lift it when the
-        # invocation windows complete.
-        from .subagents import _writer_codefix_cycle, _writer_fix_cycle
-
+        # edit. Computed early so the wave-70 policy gate (below) derives from
+        # the SAME signal the stamps use — no duplicate logic to drift.
         _w24_tr = state.get("test_report")
         _w24_fix = isinstance(_w24_tr, dict) and bool(
             str(_w24_tr.get("feedback_for_writer") or "").strip()
@@ -9311,6 +9410,39 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                 and _w24_tr.get("remediation")
             )
         )
+        # [wave-70 D1] Repair-policy gate, derived BEFORE build_code_writer_message:
+        # the tail builder consumes it via the state-merge (it runs before the
+        # ContextVar stamps exist). "patch" only on EOW fix cycles whose tester
+        # remediation targets mapping/scraper; everything else stays legacy =
+        # byte-identical wave-24 behavior. WRITER_REPAIR_POLICY=off forces legacy.
+        _w24_repair_policy = _derive_repair_policy(
+            w24_fix=_w24_fix,
+            eow_active=_eow_active,
+            remediation=(
+                _w24_tr.get("remediation") if isinstance(_w24_tr, dict) else None
+            ),
+        )
+
+        messages = build_code_writer_message(
+            {
+                **state,
+                "scaffold_active": _scaffold_active,
+                "writer_repair_policy": _w24_repair_policy,
+            }
+        )
+        _log_agent_context(state, "code-writer", messages)
+
+        # [wave-24 W24-5] Stamp the fix-cycle signal BEFORE agent construction
+        # so the draft-first nudge stands down (it is a first-draft forcing
+        # function; 394 cycle-2 saw 32 bogus fires), and lift it when the
+        # invocation windows complete. (_w24_tr/_w24_fix computed above the
+        # message build — wave-70 moved them so the policy gate shares them.)
+        from .subagents import (
+            _writer_codefix_cycle,
+            _writer_fix_cycle,
+            _writer_repair_policy,
+        )
+
         # [wave-24 W24-4] Narrower than _w24_fix: only a fix cycle whose base
         # is the EXISTING draft (same template + parseable draft on disk) may
         # intercept bare full rewrites — on a template change regeneration is
@@ -9318,6 +9450,17 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         _w24_codefix = _w24_fix and _eow_active
         _w24_nudge_token = _writer_fix_cycle.set(_w24_fix)
         _w24_codefix_token = _writer_codefix_cycle.set(_w24_codefix)
+        _w24_policy_token = _writer_repair_policy.set(_w24_repair_policy)
+        # [wave-70 D5] Pre-window draft bytes for the [REPAIR] diff.
+        _repair_pre_bytes = None
+        try:
+            with open(
+                os.path.join(_get_project_root(), "workspace", slug, "scraper_draft.py"),
+                "rb",
+            ) as _rpb:
+                _repair_pre_bytes = _rpb.read()
+        except OSError:
+            _repair_pre_bytes = None
         # [wave-25e E5] On an EOW fix cycle the failure-targeted draft region
         # rides the SEED (truncation-exempt task spec) — the writer opens on
         # the exact failing functions instead of re-reading blind.
@@ -9353,6 +9496,7 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         except BaseException:
             _writer_fix_cycle.reset(_w24_nudge_token)
             _writer_codefix_cycle.reset(_w24_codefix_token)
+            _writer_repair_policy.reset(_w24_policy_token)
             raise
 
         # [wave-52 candidate 8] Invocation-time window gate: canary the
@@ -9388,8 +9532,16 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
             _stop_heartbeat(hb)
             _writer_fix_cycle.reset(_w24_nudge_token)
             _writer_codefix_cycle.reset(_w24_codefix_token)
+            _writer_repair_policy.reset(_w24_policy_token)
         _persist_agent_logs(state, result, "code-writer", config)
         _log_writer_embed_row(agent, job_id)
+        # [wave-70 D5] One [REPAIR] SessionLog row per fix-cycle window —
+        # repair-window economics (calls × diff size) as first-class telemetry.
+        if _w24_fix:
+            _emit_repair_telemetry(
+                state, _w24_repair_policy, _repair_pre_bytes,
+                (result or {}).get("messages") or [],
+            )
 
         # [wave-25 W25-c] Step-budget death accounting. langgraph's prebuilt
         # loop ends the agent NORMALLY when remaining_steps hits 0, replying

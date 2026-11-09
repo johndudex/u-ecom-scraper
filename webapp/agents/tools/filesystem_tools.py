@@ -922,10 +922,12 @@ def get_filesystem_tools(
             path: Absolute or relative path within the project.
             content: Text content to write.
             full_rewrite_reason: Only for scraper_draft.py rewrites during a
-                fix cycle, when targeted edits genuinely cannot fix the issue:
-                a short explanation of WHY a from-scratch rewrite is required.
-                The harness's codefix write guard reads this to allow the write
-                through; this function itself ignores it.
+                LEGACY fix cycle, when targeted edits genuinely cannot fix the
+                issue: a short explanation of WHY a from-scratch rewrite is
+                required. On PATCH repair cycles the harness rejects draft
+                rewrites regardless of this reason (apply fixes with edit_file;
+                the harness authorizes rewrites itself after repeated
+                attempts). This function itself ignores it.
 
         Returns:
             Success message with the resolved path, or an error message.
