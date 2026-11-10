@@ -890,7 +890,13 @@ def job_update(request, job_id):
 
     if "target_fields" in request.POST:
         tf = (request.POST.get("target_fields") or "").strip()
-        job.target_fields = [f.strip() for f in tf.split(",") if f.strip()] if tf else []
+        # [wave-72] an EMPTY posted value keeps the prior contract (mirrors
+        # job_restart's fallback): a cfg-panel save that never rendered chips
+        # (deep-link hydrate failure) must not wipe the job's asked fields.
+        job.target_fields = (
+            [f.strip() for f in tf.split(",") if f.strip()] if tf
+            else list(job.target_fields or [])
+        )
         update_fields.append("target_fields")
         # [wave-36 F3] A chip edit invalidates the resolved contract — the
         # content hash can never match again, but clearing keeps the row
@@ -1377,6 +1383,36 @@ def _seeds_class(urls: list) -> str:
         return ""
 
 
+def _display_target_fields(job) -> list:
+    """The fields the UI presents as THIS job's contract.
+
+    ``target_fields`` is empty on legacy jobs (pre-intake-ui) and on jobs
+    whose contract the intake resolver wrote into ``field_mapping`` — on a
+    deep-link (?job=N) those rendered NO chips at all (the user-reported
+    "?job=N does not show the asked fields" bug). Fallback chain, first
+    non-empty wins: raw chips → ``field_mapping["resolved_fields"]`` → the
+    content-type registry core for the job's page type. Retroactive — no
+    migration, no stored copy.
+    """
+    fields = [str(f) for f in (job.target_fields or []) if str(f).strip()]
+    if fields:
+        return fields
+    try:
+        resolved = (job.field_mapping or {}).get("resolved_fields") or []
+        fields = [str(f) for f in resolved if str(f).strip()]
+    except Exception:
+        fields = []
+    if fields:
+        return fields
+    try:
+        from src.content_types import get_content_type
+
+        ct = get_content_type((getattr(job, "page_type", "") or "product").lower())
+        return [str(f) for f in (ct.core_field_names if ct else ())]
+    except Exception:
+        return []
+
+
 @login_required
 def job_api(request, job_id):
     job = _get_job(request, job_id)
@@ -1397,7 +1433,10 @@ def job_api(request, job_id):
             "owner_username": (job.user.username if (request.user.is_superuser and job.user_id) else None),
             "owner_email": (job.user.email if (request.user.is_superuser and job.user_id) else None),
             # Intake config (drives the Current Configuration panel on deep-link)
-            "target_fields": list(job.target_fields or []),
+            "target_fields": _display_target_fields(job),
+            # [wave-72] core fields the pipeline declared unavailable — the
+            # intake deep-link badges these chips "n/a".
+            "fields_unavailable": list(getattr(job, "fields_unavailable", None) or []),
             "input_mode": job.input_mode,
             "search_criteria": job.search_criteria,
             "search_url": job.search_url,
@@ -3931,6 +3970,9 @@ def intake_jobs(request):
             "created_at": j.created_at.isoformat() if j.created_at else None,
             "is_saved": j.is_saved,
             "target_fields": j.target_fields or [],
+            # [wave-72] declared-unavailable core fields — the library's
+            # Fields cell badges them n/a.
+            "fields_unavailable": j.fields_unavailable or [],
             # [wave-27 W27-4] per-field instructions — the dashboard cfg-panel
             # restores these into the chips' ✎ map on populate.
             "field_notes": j.field_notes or {},

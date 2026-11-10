@@ -260,6 +260,9 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
 .runs-table td{font-size:12.5px; font-family:var(--sans);}
 .runs-table .rmono{font-family:var(--mono); font-size:12px;}
 .run-status-ok{font-family:var(--mono); font-size:11px; color:var(--ok);}
+/* [wave-72] declared-unavailable badge — chip + library Fields cell. */
+.na-badge{display:inline-block;margin-left:5px;padding:0 6px;border:1px solid #b45309;border-radius:999px;color:#b45309;font-family:var(--mono);font-size:10px;line-height:15px;vertical-align:middle;cursor:help}
+.chip .na-badge{margin-left:6px}
 .run-status-fail{font-family:var(--mono); font-size:11px; color:var(--warn);}
 .mini-btn{font-family:var(--sans); font-size:12px; padding:5px 9px; border:1px solid var(--border-strong); background:var(--surface); border-radius:6px; cursor:pointer; color:var(--ink); display:inline-flex; gap:5px; align-items:center;}
 .mini-btn:hover{background:var(--surface-2);}
@@ -883,7 +886,7 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
         </select>
       </div>
       <div class="tablewrap">
-        <table class="runs-table"><thead><tr><th>Job</th><th>Name</th><th>Site</th><th>Owner</th><th>When</th><th>Status</th><th>Records</th><th>Duration</th><th>Action</th></tr></thead><tbody id="jobs-lib-body"></tbody></table>
+        <table class="runs-table"><thead><tr><th>Job</th><th>Name</th><th>Site</th><th>Owner</th><th>When</th><th>Status</th><th>Fields</th><th>Records</th><th>Duration</th><th>Action</th></tr></thead><tbody id="jobs-lib-body"></tbody></table>
       </div>
     </div>
     <div class="tab-panel hidden" id="libtab-saved" style="padding:18px 0 0;">
@@ -935,6 +938,9 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
 
   /* ---------- field chips (shared across #chips + #cfg-chips via chipContainers) ---------- */
   var fieldsArr = [];
+  // [wave-72] core fields the pipeline declared unavailable (from job_api's
+  // fields_unavailable) — deep-link chips render an n/a badge for these.
+  var unavailableFields = [];
   // [wave-27 W27-4] per-field instructions — keyed by field NAME (order-proof).
   var fieldNotes = {};
   function icoNote(){return '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';}
@@ -946,7 +952,11 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
         var c = document.createElement('span');
         c.className = 'chip';
         c.dataset.name = name;
+        // [wave-72] badge chips for fields the pipeline declared unavailable.
+        var _na = unavailableFields.map(function(f){ return String(f).toLowerCase(); })
+                                   .indexOf(String(name).toLowerCase()) !== -1;
         c.innerHTML = '<span>'+name+'</span>'
+          + (_na ? '<span class="na-badge" title="The site does not publish this field — probed sample items found no source, so extraction skips it.">n/a</span>' : '')
           + '<button aria-label="move '+name+' up" data-field-move="up" title="Move up">&#9650;</button>'
           + '<button aria-label="move '+name+' down" data-field-move="down" title="Move down">&#9660;</button>'
           + '<button aria-label="note '+name+'" data-field-note="'+idx+'" title="Field instructions" style="'+(fieldNotes[name] ? 'color:var(--accent,#4f7cff)' : '')+'">'+icoNote()+'</button>'
@@ -1931,9 +1941,23 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
       // Populate the Current Configuration panel once (fields + nav method) —
       // essential on a deep-link (?job=N) where there was no form interaction.
       if(!intakeState.cfgPopulated){
+        // [wave-72] capture the declared-unavailable set BEFORE rendering chips.
+        if(j.fields_unavailable && j.fields_unavailable.length){
+          unavailableFields = j.fields_unavailable;
+        }
         if(j.target_fields && j.target_fields.length){
           clearChips();
           j.target_fields.forEach(function(f){ addChip(f); });
+        } else {
+          // [wave-72] no contract recorded (legacy job) — say so, never silence.
+          clearChips();
+          var cc = chipContainers.filter(function(el){ return el; })[0];
+          if(cc){
+            var note = document.createElement('div');
+            note.style.cssText = 'opacity:.6;font-size:12px;font-family:var(--mono)';
+            note.textContent = 'No fields recorded for this job';
+            cc.appendChild(note);
+          }
         }
         // [wave-27 W27-4] restore this job's per-field instructions into the ✎ map.
         fieldNotes = {};
@@ -2612,7 +2636,7 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     var body = X('#jobs-lib-body');
     if(!body) return;
     if(!ALL_JOBS.length){
-      body.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--faint);padding:14px;font-family:var(--sans)">No jobs yet.</td></tr>';
+      body.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--faint);padding:14px;font-family:var(--sans)">No jobs yet.</td></tr>';
       return;
     }
     body.innerHTML = ALL_JOBS.map(function(j){
@@ -2624,11 +2648,22 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
       var name = j.title || ('Job #'+j.id);
       var owner = j.owner_username ? escHtml(j.owner_username) : '<span class="text-muted">—</span>';
       var rerunOf = j.rerun_of ? '<span class="text-muted" title="Re-run of job #'+j.rerun_of+'" style="font-size:11px">↻ #'+j.rerun_of+'</span>' : '';
+      // [wave-72] Fields cell: the job's contract + n/a badge for declared
+      // fields (title attr carries the full list).
+      var _flds = (j.target_fields||[]);
+      var _fldsStr = _flds.length
+        ? escHtml(_flds.slice(0,3).join(', ')) + (_flds.length>3 ? ' +'+(_flds.length-3) : '')
+        : '<span class="text-muted">—</span>';
+      var _na = (j.fields_unavailable||[]);
+      var _naBadge = _na.length
+        ? ' <span class="na-badge" title="Site does not publish: '+escHtml(_na.join(', '))+'">'+_na.length+' n/a</span>'
+        : '';
       return '<tr><td class="rmono">#'+j.id+'</td>'
         + '<td><span class="rename-wrap"><span class="rename-text">'+escHtml(name)+'</span>'
         +   '<button class="rename-btn" type="button" data-id="'+j.id+'" title="Rename" aria-label="Rename job">'+icoEditSm()+'</button></span> ' + rerunOf + '</td>'
         + '<td class="rmono">'+escHtml(siteOf(j))+'</td><td class="rmono">'+owner+'</td><td>'+escHtml(when)+'</td>'
         + '<td><span class="'+statusClass+'">'+escHtml(status)+'</span></td>'
+        + '<td class="rmono" style="max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+_fldsStr+_naBadge+'</td>'
         + '<td class="rmono">'+recs+'</td><td class="rmono">'+dur+'</td>'
         + '<td><button class="mini-btn" type="button" data-open-job="'+j.id+'">Open</button></td></tr>';
     }).join('');
