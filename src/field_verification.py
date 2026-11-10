@@ -330,6 +330,19 @@ def verify_field_mappings(
     for name, info in fields.items():
         if not isinstance(info, dict):
             continue
+        # [wave-72 P0-1a] A documented-unavailable entry has NO extraction
+        # anchor by contract — there is nothing to resolve against the
+        # render. Stamping it would brand analyzer evidence with a fake
+        # live verdict ("skipped" + "full" provenance) that the router's
+        # evidence contract rejects — that poison is what kept the
+        # exemption inert on 1669. Stamp NOTHING: absence of `tested` is
+        # the no-verdict shape.
+        if not (
+            info.get("selector") or info.get("api_path")
+            or info.get("api_fallback_path") or info.get("jsonld_key")
+            or info.get("attribute")
+        ):
+            continue
         try:
             verdict, sample = _resolve_via_render(info, html, jsonld_blocks, jsonld_types)
         except Exception:

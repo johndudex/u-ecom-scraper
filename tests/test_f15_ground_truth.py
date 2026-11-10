@@ -193,7 +193,7 @@ class TestOverrideGateSite:
             r"if \(\s*"
             r"not _cov_reason\s*"
             # [wave-71 W1(i)] the veto reads the GATE — a documented-unavailable
-            # core field (D1 exemption, SCRAPER_FIELD_UNAVAIL_EXEMPT) must not
+            # core field (D1 exemption, always-on since wave-72) must not
             # block the ground-truth override for the 1637 class.
             r"and not missing_core_gate\s*"
             r"and not _contract_bad\s*"

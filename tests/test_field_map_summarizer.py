@@ -627,6 +627,58 @@ class TestRunScraperCapBuckets:
         assert by_name["read_file"].func() == "RAN"
 
 
+class TestDocumentedUnavailableMarker:
+    """[wave-72] A documented-unavailable entry renders the unattemptable
+    marker — precedence over the honesty/guess branch is the contract (the
+    writer must not chase a field no writer cycle can create; 1669's 4th
+    window)."""
+
+    def _pa(self, **entry_over):
+        entry = {
+            "method": "not_available",
+            "selector": None,
+            "attribute": None,
+            "notes": (
+                "Probed 3 sample PDPs: pd-1, pd-2, pd-3 — no price node in "
+                "DOM, no JSON-LD offers; catalog publishes no prices."
+            ),
+        }
+        entry.update(entry_over)
+        return {"fields": {"price": entry}}
+
+    def _state(self, pa):
+        return {
+            "site_slug": "couture-com",
+            "page_type": "product",
+            "content_analysis": pa,
+        }
+
+    def test_marker_renders_with_state(self):
+        pa = self._pa()
+        out = _summarize_product_analysis(pa, state=self._state(pa))
+        assert "DOCUMENTED UNAVAILABLE" in out
+        assert "do NOT attempt it" in out
+
+    def test_marker_branch_suppresses_honesty_guess_marker(self):
+        pa = self._pa()
+        out = _summarize_product_analysis(pa, state=self._state(pa))
+        i = out.index("DOCUMENTED UNAVAILABLE")
+        assert "UNVERIFIED — analyzer guess" not in out, (
+            "the honesty/guess branch must not run for a documented-"
+            "unavailable field — the marker branch wins"
+        )
+        assert i >= 0
+
+    def test_no_marker_without_state(self):
+        out = _summarize_product_analysis(self._pa())
+        assert "DOCUMENTED UNAVAILABLE" not in out
+
+    def test_no_marker_for_anchored_entry(self):
+        pa = self._pa(selector=".price")
+        out = _summarize_product_analysis(pa, state=self._state(pa))
+        assert "DOCUMENTED UNAVAILABLE" not in out
+
+
 if __name__ == "__main__":
     import pytest
 

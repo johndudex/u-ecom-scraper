@@ -117,44 +117,83 @@ def _remap_proven_dead(state: dict, fields: list) -> bool:
     return checked > 0
 
 
-def _field_unavail_exempt_enabled() -> bool:
-    """[wave-71 W1i] Kill-switch for the documented-unavailable exemption.
+_PROBE_VERB_RE = re.compile(
+    r"\b(checked|probed|sampled|verified|examined)\b", re.IGNORECASE,
+)
+_PROBE_COUNT_RE = re.compile(
+    r"\b(\d+|three|four|five|six|seven|eight|nine|ten)\b", re.IGNORECASE,
+)
+_PROBE_IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{3,}")
+# A segment qualifies as an identifier-list member only when it is a bare
+# token (letters/digits/space/underscore/dot/hyphen/dash) — prose segments
+# ("Checked 3 PDPs: sy8407") carry ':' or quotes and are excluded, so the
+# verb words themselves never inflate the distinct-identifier count.
+_PROBE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_ .\-—–]{0,40}$")
 
-    Default-OFF allow-set (the ``SCRAPER_FAST_FAIL`` idiom): unset ⇒ the
-    router is byte-identical; the exemption is a prod rollout decision.
+
+def _proven_probe_notes(notes: str) -> bool:
+    """[wave-72] Deterministic floor for NOT-available evidence.
+
+    Always-on has no kill switch left, so lazy prose ("no price on this
+    site") must NOT exempt. BOTH required (P0-2):
+    (i) probe quantifier — some sentence contains a probe verb AND a count
+    ("Checked 6 distinct PDPs", "probed 3 codes"), matching the analyzer
+    contract's own vocabulary (.opencode/agents/product-analyzer.md:120-137);
+    (ii) >=3 DISTINCT identifier tokens, counted only from comma/semicolon
+    segments that are bare identifier lists — the real vocabulary is style
+    codes/SKUs, NOT URLs (truesociety 1669: 'sy8407, ml2010, winona, ...').
     """
-    import os
-
-    return str(os.environ.get("SCRAPER_FIELD_UNAVAIL_EXEMPT", "0")).strip().lower() in (
-        "1", "true", "yes", "on",
+    text = str(notes or "")
+    if not text.strip():
+        return False
+    quantified = any(
+        _PROBE_VERB_RE.search(sentence) and _PROBE_COUNT_RE.search(sentence)
+        for sentence in re.split(r"[.\n!?]", text)
     )
+    if not quantified:
+        return False
+    idents = set()
+    for segment in re.split(r"[,;]", text):
+        seg = segment.strip()
+        if not _PROBE_SEGMENT_RE.match(seg):
+            continue
+        m = _PROBE_IDENT_RE.search(seg)
+        if m:
+            idents.add(m.group(0).lower())
+    return len(idents) >= 3
 
 
 def _field_documented_unavailable(state: dict, field: str) -> bool:
-    """[wave-71 W1i] The analyzer's PROVEN not-available evidence contract.
+    """[wave-71 W1i, wave-72 always-on] The analyzer's PROVEN not-available
+    evidence contract.
 
-    Prod 1637 (truesociety): the product-analyzer PROVED the site publishes
-    no price — 3 sampled PDPs named in ``notes``, NO anchor — yet the router
-    chased the null column through the full cascade to a 0-row cleanup
-    (185 writer calls, ~9.6M input tokens). A field the analyzer declined to
-    map because the site does not publish it is not a mapping bug; burning
-    writer cycles on it cannot create the content.
+    Prod 1637/1669 (truesociety): the product-analyzer PROVED the site
+    publishes no price — sampled PDPs named in ``notes``, NO anchor — yet
+    the router chased the null column through the full cascade to a 0-row
+    cleanup (185 writer calls, ~9.6M input tokens). A field the analyzer
+    declined to map because the site does not publish it is not a mapping
+    bug; burning writer cycles on it cannot create the content.
+
+    Always-on since wave-72 (SCRAPER_FIELD_UNAVAIL_EXEMPT removed): the
+    load-bearing gate is the evidence floor itself (``_proven_probe_notes``).
 
     Evidence contract (.opencode/agents/product-analyzer.md:120-137):
     - NO extraction anchor (selector/api_path/api_fallback_path/jsonld_key/
       attribute all empty — the :1548-1552 idiom): a MAPPED field can always
       be re-anchored, so it never exempts;
     - no ``resolved_value`` (a concrete value contradicts "unavailable");
-    - ``notes`` non-empty (the ≥3 probed samples live there);
-    - ``tested`` carries NO live-render verdict ("verified"/"empty"/"skipped"
-      — field_verification overwrites ``tested`` when the render ran; the
-      render outranks analyzer prose) and is not boolean False (the
-      analyzer's own UNPROVEN marker: "do NOT write 'not available'").
-
-    Requires SCRAPER_FIELD_UNAVAIL_EXEMPT (default-OFF).
+    - probe-floor evidence: the field's ``notes`` OR the analysis-level
+      ``not_available_fields[field].evidence`` passes ``_proven_probe_notes``;
+    - ``tested`` carries NO live-render verdict: "verified"/"empty"
+      disqualify (the render outranks analyzer prose). "skipped" on an
+      anchor-free entry is NO verdict — pre-wave-72 field_verification
+      stamped it unconditionally, so treating it as live would keep the
+      exemption permanently inert on poisoned artifacts (the real 1669
+      artifact carries tested="skipped"). Healing, not weakening: anchored
+      fields can still be re-stamped by a later render. Boolean False is
+      the analyzer's own UNPROVEN marker; boolean True would claim a live
+      verification the render never wrote.
     """
-    if not _field_unavail_exempt_enabled():
-        return False
     analysis = state.get("content_analysis") or state.get("product_analysis") or {}
     entries = analysis.get("fields") if isinstance(analysis, dict) else None
     if not isinstance(entries, dict):
@@ -171,25 +210,33 @@ def _field_documented_unavailable(state: dict, field: str) -> bool:
         return False
     if info.get("resolved_value"):
         return False
-    if not str(info.get("notes") or "").strip():
-        return False
     tested = info.get("tested")
     if isinstance(tested, str):
-        return tested.strip().lower() not in ("verified", "empty", "skipped")
-    # Boolean False is the unproven marker; boolean True would claim a live
-    # verification the render never wrote. None/absent carries no verdict.
-    return tested is not False and tested is not True
+        if tested.strip().lower() in ("verified", "empty"):
+            return False
+        # "skipped" on an anchor-free entry: no verdict (artifact healing).
+    elif tested is False or tested is True:
+        return False
+    if _proven_probe_notes(str(info.get("notes") or "")):
+        return True
+    nav = analysis.get("not_available_fields")
+    if isinstance(nav, dict):
+        ev = nav.get(field)
+        if isinstance(ev, dict):
+            return _proven_probe_notes(str(ev.get("evidence") or ""))
+    return False
 
 
 def _effective_missing_core(state: dict, missing_core):
-    """[wave-71 W1i] The veto-driving value: None when EVERY dead core column
-    is documented-unavailable, else the raw ``missing_core``.
+    """[wave-71 W1i, wave-72 always-on] The veto-driving value: None when
+    EVERY dead core column is documented-unavailable, else the raw
+    ``missing_core``.
 
     Fail-closed on the first non-exempt dead column — whichever registry
     order surfaces it (the R1 kill: documenting only the FIRST dead column
-    must not exempt a second, undocumented one). Requires the exemption env.
+    must not exempt a second, undocumented one).
     """
-    if not missing_core or not _field_unavail_exempt_enabled():
+    if not missing_core:
         return missing_core
     page_type = (state.get("page_type") or "product").lower()
     try:
@@ -2188,7 +2235,7 @@ def _terminal_after_grace_check(state: ScrapeState, dest: str) -> str:
     # [wave-71 W1i] A remediation targeting a documented-unavailable field is
     # not "never-attempted" — it is UNATTEMPTABLE: a writer cycle cannot
     # create content the site does not publish (1637 seq 531's 4th window
-    # chased exactly this). Requires SCRAPER_FIELD_UNAVAIL_EXEMPT.
+    # chased exactly this). Always-on since wave-72.
     _rem = (state.get("test_report") or {}).get("remediation") or {}
     if isinstance(_rem, dict):
         _rem_fields = [f for f in ([_rem.get("field")] + list(_rem.get("fields") or [])) if f]
@@ -2278,7 +2325,8 @@ def _fast_fail_escalation_enabled() -> bool:
 def _terminal_pass_rescue_enabled() -> bool:
     """[wave-71 W1iv] SCRAPER_TERMINAL_PASS_RESCUE env; anything but
     {1,true,yes,on} → False → byte-identical router (default-OFF allow-set,
-    sibling of _field_unavail_exempt_enabled)."""
+    sibling of the wave-71 documented-unavailable contract — which went
+    always-on in wave-72 and lost its own switch)."""
     import os
 
     return str(os.environ.get("SCRAPER_TERMINAL_PASS_RESCUE", "0")).strip().lower() in (
@@ -2530,10 +2578,10 @@ def route_after_testing(state: ScrapeState) -> str:
     # so the code-writer remaps it to a populated source.
     # [wave-71 W1i] EXCEPT when the analyzer documented the field as
     # unavailable: ``missing_core_gate`` is None for the 1637 class (every
-    # dead column anchor-free + samples-in-notes, SCRAPER_FIELD_UNAVAIL_EXEMPT
-    # on) and equals ``missing_core`` otherwise — every veto below reads the
-    # gate; the redirect kwargs keep the raw value so terminal logs stay
-    # truthful.
+    # dead column anchor-free + probe-floor evidence — always-on since
+    # wave-72) and equals ``missing_core`` otherwise — every veto below
+    # reads the gate; the redirect kwargs keep the raw value so terminal
+    # logs stay truthful.
     missing_core = _core_field_zero_coverage(report, state)
     missing_core_gate = _effective_missing_core(state, missing_core)
     if missing_core_gate != missing_core:

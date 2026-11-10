@@ -218,14 +218,13 @@ class TestHardVetoes:
             json.dumps({"metadata": {}, "products": rows}), encoding="utf-8"
         )
         monkeypatch.setenv(ENV, "1")
-        monkeypatch.delenv("SCRAPER_FIELD_UNAVAIL_EXEMPT", raising=False)
         with mock_project_root(tmp_path):
             assert rat.route_after_testing(_state()) == "cleanup"
 
     @pytest.mark.django_db
     def test_composes_with_d1_exemption(self, tmp_path, monkeypatch):
         """D1×D4: the same state WITH the documented-unavailable evidence
-        and D1's env on → the rescue fires."""
+        (D1 always-on since wave-72) → the rescue fires."""
         rows = [
             {"title": f"Look {i}", "price": None, "availability": "in stock",
              "currency": "USD",
@@ -239,11 +238,10 @@ class TestHardVetoes:
             json.dumps({"metadata": {}, "products": rows}), encoding="utf-8"
         )
         monkeypatch.setenv(ENV, "1")
-        monkeypatch.setenv("SCRAPER_FIELD_UNAVAIL_EXEMPT", "1")
         st = _state()
         st["content_analysis"] = {"fields": {"price": {
-            "notes": "Probed p1, p2, p3: no price node, no JSON-LD offers, "
-            "no API field — catalog publishes no prices.",
+            "notes": "Probed 3 PDPs: pd-1, pd-2, pd-3 — no price node, no "
+            "JSON-LD offers, no API field; catalog publishes no prices.",
         }}}
         with mock_project_root(tmp_path):
             assert rat.route_after_testing(st) == "field_confirmation"

@@ -201,27 +201,24 @@ class TestStateDeclarations:
 
 
 class TestGraceFieldUnavailExempt:
-    """[wave-71 W1i] A remediation targeting a DOCUMENTED-unavailable field
-    is unattemptable — a writer cycle cannot create content the site does
-    not publish (1637 seq 531's 4th window chased exactly this). With
-    SCRAPER_FIELD_UNAVAIL_EXEMPT on, the grace must NOT re-arm for that
-    field; every other shape keeps today's grace contract."""
-
-    ENV = "SCRAPER_FIELD_UNAVAIL_EXEMPT"
+    """[wave-71 W1i, wave-72 always-on] A remediation targeting a
+    DOCUMENTED-unavailable field is unattemptable — a writer cycle cannot
+    create content the site does not publish (1637 seq 531's 4th window
+    chased exactly this). ALWAYS-ON since wave-72 (SCRAPER_FIELD_UNAVAIL_
+    EXEMPT removed): the grace must NOT re-arm for that field; every other
+    shape keeps today's grace contract."""
 
     def _documented_state(self, **over):
-        # Evidence contract: PROVEN unavailable = probe notes, NO anchor, NO
-        # live-test verdict (`tested: false` is the UNPROVEN marker — it
-        # never fires the exemption, fail-closed).
+        # Evidence contract: PROVEN unavailable = probe notes (samples as a
+        # bare comma list), NO anchor, NO live-test verdict (`tested: false`
+        # is the UNPROVEN marker — it never fires the exemption).
         return _state(content_analysis={"fields": {"price": {
-            "notes": "Probed 3 samples: no price node, no JSON-LD offers, "
-                     "no API field — catalog publishes no prices.",
+            "notes": "Probed 3 samples: cout-1, cout-2, cout-3 — no price "
+                     "node, no JSON-LD offers, no API field; catalog "
+                     "publishes no prices.",
         }}}, **over)
 
-    def test_unattemptable_field_does_not_rearm_grace(
-        self, ws, monkeypatch
-    ):
-        monkeypatch.setenv(self.ENV, "1")
+    def test_unattemptable_field_does_not_rearm_grace(self, ws):
         st = self._documented_state()
         st["test_report"] = _report(
             remediation={"target": "scraper", "field": "price",
@@ -229,10 +226,9 @@ class TestGraceFieldUnavailExempt:
         )
         assert rat._terminal_after_grace_check(st, "cleanup") == "cleanup"
 
-    def test_undocumented_field_still_earns_grace(self, ws, monkeypatch):
-        """Exemption on, but the remediation's field is NOT documented
-        unavailable (no content_analysis entry) — today's grace contract."""
-        monkeypatch.setenv(self.ENV, "1")
+    def test_undocumented_field_still_earns_grace(self, ws):
+        """The remediation's field is NOT documented unavailable (no
+        content_analysis entry) — today's grace contract."""
         st = _state()
         st["test_report"] = _report(
             remediation={"target": "scraper", "field": "price",
@@ -240,16 +236,16 @@ class TestGraceFieldUnavailExempt:
         )
         assert rat._terminal_after_grace_check(st, "cleanup") == "code_writer"
 
-    def test_env_unset_keeps_grace_byte_identical(self, ws, monkeypatch):
-        """Documented wall WITHOUT the opt-in — grace still arms (the
-        exemption is opt-in; without it nothing changes)."""
-        monkeypatch.delenv(self.ENV, raising=False)
+    def test_unset_still_blocks_rearm_always_on(self, ws, monkeypatch):
+        """[wave-72] The env var is gone: unset behaves identically — the
+        documented wall never re-arms the grace."""
+        monkeypatch.delenv("SCRAPER_FIELD_UNAVAIL_EXEMPT", raising=False)
         st = self._documented_state()
         st["test_report"] = _report(
             remediation={"target": "scraper", "field": "price",
                          "fix": "extract the price"},
         )
-        assert rat._terminal_after_grace_check(st, "cleanup") == "code_writer"
+        assert rat._terminal_after_grace_check(st, "cleanup") == "cleanup"
 
     @pytest.mark.django_db
     def test_cascade_row_recorded(self, monkeypatch):
@@ -261,7 +257,6 @@ class TestGraceFieldUnavailExempt:
         ScrapeJob.objects.create(
             url="https://couture.example/", site_folder="grace-exempt-pin"
         )
-        monkeypatch.setenv(self.ENV, "1")
         st = self._documented_state(job_id=ScrapeJob.objects.latest("id").id)
         st["test_report"] = _report(
             remediation={"target": "scraper", "field": "price",

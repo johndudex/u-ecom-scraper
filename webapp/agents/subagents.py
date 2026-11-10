@@ -455,6 +455,7 @@ def _summarize_product_analysis(
     pa: dict,
     allowed: set[str] | None = None,
     scraper_analysis: dict | None = None,
+    state: dict | None = None,
 ) -> str:
     """Complete-but-lean summary of product_analysis for code_writer.
 
@@ -563,6 +564,28 @@ def _summarize_product_analysis(
             line += f" fallback=`{fb}`"
         if js:
             line += f" js=`{js}`"
+        # [wave-72] A documented-unavailable entry is UNATTEMPTABLE: the
+        # analyzer probed sample items and found NO source for the field on
+        # the site. Say so FIRST — the marker must outrank the honesty/
+        # guess branch below, or the writer keeps chasing a field no writer
+        # cycle can create (1669's 4th window).
+        try:
+            from agents.nodes.route_after_testing import (
+                _field_documented_unavailable as _doc_unavail,
+            )
+
+            _unavail = bool(state) and _doc_unavail(state or {}, name)
+        except Exception:
+            _unavail = False
+        if _unavail:
+            line += (
+                " DOCUMENTED UNAVAILABLE — the analyzer probed multiple sample "
+                "items and found NO source for this field on the site; do NOT "
+                "attempt it and do NOT spend repair cycles on it; extract the "
+                "remaining fields normally"
+            )
+            lines.append(line)
+            continue
         # API-fed fields carry their read recipe in `notes` (which path wins,
         # when the fallback applies, what to strip). Without it the rendered
         # api_path is an unlabelled key into an undocumented response.
@@ -6256,7 +6279,7 @@ def build_code_writer_message(state: dict) -> list:
     if _writer_memory_block:
         content = content + "\n" + _writer_memory_block + "\n"
     pa_summary = _summarize_product_analysis(
-        _pa_raw, allowed=_cw_allowed, scraper_analysis=scraper_analysis
+        _pa_raw, allowed=_cw_allowed, scraper_analysis=scraper_analysis, state=state
     )
     if pa_summary:
         pa_summary += (

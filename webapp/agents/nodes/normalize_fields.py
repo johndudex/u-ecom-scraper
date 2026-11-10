@@ -100,7 +100,15 @@ def _merge_fields(existing: dict, mapped: dict, direct: dict) -> dict:
 
     if existing:
         for name, info in existing.items():
-            if isinstance(info, dict) and (info.get("method") or info.get("selector")):
+            # [wave-72] Retain also anchor-free entries carrying non-empty
+            # notes — the documented-unavailable shape (an analyzer that
+            # omits `method` must not lose its probe evidence here; the
+            # router's evidence contract reads these notes).
+            if isinstance(info, dict) and (
+                info.get("method")
+                or info.get("selector")
+                or str(info.get("notes") or "").strip()
+            ):
                 merged[name] = info
 
     if mapped:
