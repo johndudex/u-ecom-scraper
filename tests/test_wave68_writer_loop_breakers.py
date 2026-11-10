@@ -262,6 +262,11 @@ class TestWriterHookWiring:
             "last_rejected_edit_hash": "",
             "pre_write_calls": 0,
             "pre_write_nudged": False,
+            # [wave-71 W2] first-draft template-read guard keys — a bare
+            # create_code_writer() call is embed_kind None → draft → ungated.
+            "template_read_gate": False,
+            "template_read_calls": 0,
+            "template_read_nudged": False,
         }
 
     def test_guarded_hook_raises_breaker_class(self):

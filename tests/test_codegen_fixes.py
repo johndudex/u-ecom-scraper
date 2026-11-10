@@ -287,7 +287,11 @@ class TestCountRegressionBand:
         assert _narrowed is True
 
     def test_band_triggered_on_big_regression(self, db, monkeypatch):
-        """Full-scope test extracting 7 vs prior 3,616 → bounce to writer."""
+        """Full-scope test extracting 7 vs prior 3,616 → bounce to writer.
+        [wave-71 W1(ii)] the mode is `navigation` — D2 exempts query-narrowed
+        `search_term` runs from the band (714: 20-vs-9,845 is a subset, not
+        a discovery regression); the band stays armed for full-catalog
+        enumeration, which this pin guards."""
         import secrets as _sec
 
         import importlib
@@ -303,11 +307,11 @@ class TestCountRegressionBand:
         u = User.objects.create_user("_cr2_" + _sec.token_hex(3), password="x")
         ScrapeJob.objects.create(
             url="https://pr2.example/x", user=u, status="completed", product_count=3616,
-            site_folder="scrapers/pr2-example", input_mode="search_term", page_type="product",
+            site_folder="scrapers/pr2-example", input_mode="navigation", page_type="product",
         )
         out = rat.route_after_testing({
             "site_slug": "pr2-example",
-            "input_mode": "search_term",
+            "input_mode": "navigation",
             "scope": "",
             "job_id": 999998,
             "test_report": {"overall_assessment": "PASS", "confidence_score": 0.95,

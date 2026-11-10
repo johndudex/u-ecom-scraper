@@ -200,5 +200,79 @@ class TestStateDeclarations:
             assert field in src, f"ScrapeState is missing {field}"
 
 
+class TestGraceFieldUnavailExempt:
+    """[wave-71 W1i] A remediation targeting a DOCUMENTED-unavailable field
+    is unattemptable — a writer cycle cannot create content the site does
+    not publish (1637 seq 531's 4th window chased exactly this). With
+    SCRAPER_FIELD_UNAVAIL_EXEMPT on, the grace must NOT re-arm for that
+    field; every other shape keeps today's grace contract."""
+
+    ENV = "SCRAPER_FIELD_UNAVAIL_EXEMPT"
+
+    def _documented_state(self, **over):
+        # Evidence contract: PROVEN unavailable = probe notes, NO anchor, NO
+        # live-test verdict (`tested: false` is the UNPROVEN marker — it
+        # never fires the exemption, fail-closed).
+        return _state(content_analysis={"fields": {"price": {
+            "notes": "Probed 3 samples: no price node, no JSON-LD offers, "
+                     "no API field — catalog publishes no prices.",
+        }}}, **over)
+
+    def test_unattemptable_field_does_not_rearm_grace(
+        self, ws, monkeypatch
+    ):
+        monkeypatch.setenv(self.ENV, "1")
+        st = self._documented_state()
+        st["test_report"] = _report(
+            remediation={"target": "scraper", "field": "price",
+                         "fix": "extract the price"},
+        )
+        assert rat._terminal_after_grace_check(st, "cleanup") == "cleanup"
+
+    def test_undocumented_field_still_earns_grace(self, ws, monkeypatch):
+        """Exemption on, but the remediation's field is NOT documented
+        unavailable (no content_analysis entry) — today's grace contract."""
+        monkeypatch.setenv(self.ENV, "1")
+        st = _state()
+        st["test_report"] = _report(
+            remediation={"target": "scraper", "field": "price",
+                         "fix": "extract the price"},
+        )
+        assert rat._terminal_after_grace_check(st, "cleanup") == "code_writer"
+
+    def test_env_unset_keeps_grace_byte_identical(self, ws, monkeypatch):
+        """Documented wall WITHOUT the opt-in — grace still arms (the
+        exemption is opt-in; without it nothing changes)."""
+        monkeypatch.delenv(self.ENV, raising=False)
+        st = self._documented_state()
+        st["test_report"] = _report(
+            remediation={"target": "scraper", "field": "price",
+                         "fix": "extract the price"},
+        )
+        assert rat._terminal_after_grace_check(st, "cleanup") == "code_writer"
+
+    @pytest.mark.django_db
+    def test_cascade_row_recorded(self, monkeypatch):
+        """The not-re-armed decision must land in the cascade trail
+        (SessionLog — _log_cascade early-returns without a job_id; the row
+        carries a ScrapeJob FK)."""
+        from scraper.models import ScrapeJob, SessionLog
+
+        ScrapeJob.objects.create(
+            url="https://couture.example/", site_folder="grace-exempt-pin"
+        )
+        monkeypatch.setenv(self.ENV, "1")
+        st = self._documented_state(job_id=ScrapeJob.objects.latest("id").id)
+        st["test_report"] = _report(
+            remediation={"target": "scraper", "field": "price",
+                         "fix": "extract the price"},
+        )
+        rat._terminal_after_grace_check(st, "cleanup")
+        assert SessionLog.objects.filter(
+            job_id=st["job_id"],
+            content__contains="grace-field-unavail-exempt",
+        ).exists()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

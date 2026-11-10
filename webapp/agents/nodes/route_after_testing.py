@@ -67,6 +67,26 @@ _ABSENT_DRAFT_RE = re.compile(
     r"|scraper_draft\.py.{0,60}was never (?:generated|written)",
     re.IGNORECASE,
 )
+# [wave-71 W1iii] Browser LAUNCH/death failures are ENVIRONMENT, not code
+# (1637 seq 195/197/201: pthread_create ENOMEM at browserType.launch — and
+# seq 205's router text said "environment, not code" while still consuming
+# fix budget). Deliberately NOT in browser_http._INFRA_MARKERS: that tuple
+# feeds the park route + the tester's infra-issue census, and park is the
+# wrong medicine for a launch problem (a bounded retest is the right one).
+# Launch-anchored timeout forms are matched explicitly so a plain navigation
+# "Timeout 30000ms exceeded" keeps the strategy-timeout classification.
+_LAUNCH_FAILURE_RE = re.compile(
+    r"failed to launch"
+    r"|pthread_create"
+    r"|resource temporarily unavailable"
+    r"|target (?:page, context or browser )?(?:has been )?(?:crashed|closed)"
+    r"|browser (?:has been )?closed"
+    r"|executable doesn'?t exist"
+    r"|exceeded.*during (?:the )?browser(?:Type)?\.?launch"
+    r"|during browserType\.launch"
+    r"|launch .*exceeded.*timeout",
+    re.IGNORECASE,
+)
 
 
 def _remap_proven_dead(state: dict, fields: list) -> bool:
@@ -95,6 +115,108 @@ def _remap_proven_dead(state: dict, fields: list) -> bool:
         ):
             return False
     return checked > 0
+
+
+def _field_unavail_exempt_enabled() -> bool:
+    """[wave-71 W1i] Kill-switch for the documented-unavailable exemption.
+
+    Default-OFF allow-set (the ``SCRAPER_FAST_FAIL`` idiom): unset ⇒ the
+    router is byte-identical; the exemption is a prod rollout decision.
+    """
+    import os
+
+    return str(os.environ.get("SCRAPER_FIELD_UNAVAIL_EXEMPT", "0")).strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _field_documented_unavailable(state: dict, field: str) -> bool:
+    """[wave-71 W1i] The analyzer's PROVEN not-available evidence contract.
+
+    Prod 1637 (truesociety): the product-analyzer PROVED the site publishes
+    no price — 3 sampled PDPs named in ``notes``, NO anchor — yet the router
+    chased the null column through the full cascade to a 0-row cleanup
+    (185 writer calls, ~9.6M input tokens). A field the analyzer declined to
+    map because the site does not publish it is not a mapping bug; burning
+    writer cycles on it cannot create the content.
+
+    Evidence contract (.opencode/agents/product-analyzer.md:120-137):
+    - NO extraction anchor (selector/api_path/api_fallback_path/jsonld_key/
+      attribute all empty — the :1548-1552 idiom): a MAPPED field can always
+      be re-anchored, so it never exempts;
+    - no ``resolved_value`` (a concrete value contradicts "unavailable");
+    - ``notes`` non-empty (the ≥3 probed samples live there);
+    - ``tested`` carries NO live-render verdict ("verified"/"empty"/"skipped"
+      — field_verification overwrites ``tested`` when the render ran; the
+      render outranks analyzer prose) and is not boolean False (the
+      analyzer's own UNPROVEN marker: "do NOT write 'not available'").
+
+    Requires SCRAPER_FIELD_UNAVAIL_EXEMPT (default-OFF).
+    """
+    if not _field_unavail_exempt_enabled():
+        return False
+    analysis = state.get("content_analysis") or state.get("product_analysis") or {}
+    entries = analysis.get("fields") if isinstance(analysis, dict) else None
+    if not isinstance(entries, dict):
+        return False
+    info = entries.get(field)
+    if not isinstance(info, dict):
+        return False
+    anchor = (
+        info.get("selector") or info.get("api_path")
+        or info.get("api_fallback_path") or info.get("jsonld_key")
+        or info.get("attribute") or ""
+    )
+    if str(anchor).strip():
+        return False
+    if info.get("resolved_value"):
+        return False
+    if not str(info.get("notes") or "").strip():
+        return False
+    tested = info.get("tested")
+    if isinstance(tested, str):
+        return tested.strip().lower() not in ("verified", "empty", "skipped")
+    # Boolean False is the unproven marker; boolean True would claim a live
+    # verification the render never wrote. None/absent carries no verdict.
+    return tested is not False and tested is not True
+
+
+def _effective_missing_core(state: dict, missing_core):
+    """[wave-71 W1i] The veto-driving value: None when EVERY dead core column
+    is documented-unavailable, else the raw ``missing_core``.
+
+    Fail-closed on the first non-exempt dead column — whichever registry
+    order surfaces it (the R1 kill: documenting only the FIRST dead column
+    must not exempt a second, undocumented one). Requires the exemption env.
+    """
+    if not missing_core or not _field_unavail_exempt_enabled():
+        return missing_core
+    page_type = (state.get("page_type") or "product").lower()
+    try:
+        from src.field_mapping import core_judged_set, union_output_fields
+
+        cfg = state.get("content_type_config") or {}
+        core_order = core_judged_set(
+            union_output_fields(state),
+            page_type,
+            cfg.get("core_field_names") if isinstance(cfg, dict) else None,
+        )
+    except Exception:
+        return missing_core
+    if not core_order:
+        return missing_core
+    readable, dead = _artifact_core_coverage(state, core_order)
+    if not readable or not dead:
+        return missing_core
+    if all(_field_documented_unavailable(state, str(f)) for f in dead):
+        logger.warning(
+            "route_after_testing: core field(s) %s documented unavailable in "
+            "content_analysis (no anchor, samples in notes) — exempting from "
+            "severity force and rescue vetoes",
+            ", ".join(str(f) for f in dead),
+        )
+        return None
+    return missing_core
 
 
 def _extracted_item_count(report: dict) -> int:
@@ -290,6 +412,17 @@ def classify_test_failure(
     is_throttled = (
         isinstance(_cov_dc, dict) and _cov_dc.get("stop_reason") == "navigate_throttled"
     )
+
+    # [wave-71 W1iii] Browser LAUNCH/death = environment, not code. FIRST —
+    # before the selector arm: a dead browser proves nothing about any
+    # selector. The Error-shaped spill text on a launch failure matches
+    # _TRACEBACK_RE, so without this arm the classifier said "scraper" and
+    # burned fix budget on code that was fine (1637 seq 205).
+    if _LAUNCH_FAILURE_RE.search(crash):
+        return (
+            "retest",
+            f"browser launch/death — environment, not code ({crash[:80]})",
+        )
 
     # Code bug: a wrong CSS selector — the strategy is fine, the selector is
     # wrong. This MUST be checked before the access/strategy branches below,
@@ -1110,16 +1243,18 @@ def null_core_columns(
 
 def _artifact_core_coverage(
     state: ScrapeState, core_order: list[str]
-) -> tuple[bool, str | None]:
+) -> tuple[bool, list[str]]:
     """[wave-55 M1] Null-aware core-field coverage, read FROM THE OUTPUT ROWS.
 
-    Returns ``(rows_readable, dead_field)``. ``rows_readable`` is True when at
+    Returns ``(rows_readable, dead_fields)``. ``rows_readable`` is True when at
     least one live (non-dead) row was recovered from the newest output
-    artifact; ``dead_field`` is then the first core field — in the content
-    type's declared order — that is empty on EVERY one of those rows (None
-    when they all carry data). ``rows_readable`` False means the artifact said
-    nothing (no rows, unreadable, or every row a dead URL) and the caller may
-    fall back to the tester's own claims.
+    artifact; ``dead_fields`` is then every core field — in the content
+    type's declared order — that is empty on EVERY one of those rows (empty
+    list when they all carry data). [wave-71 W1i] the FULL list now: the
+    documented-unavailable exemption must judge every dead column, not just
+    the first. ``rows_readable`` False means the artifact said nothing (no
+    rows, unreadable, or every row a dead URL) and the caller may fall back
+    to the tester's own claims.
 
     The column predicate is the shared ``null_core_columns`` — the finalize
     and partner-sample stamps read the same helper, so they can never name a
@@ -1127,18 +1262,18 @@ def _artifact_core_coverage(
     """
     slug = (state.get("site_slug") or "").strip()
     if not slug:
-        return False, None
+        return False, []
     rows = _items_from_output_file(
         slug, mtime_floor=_job_started_floor(state), skip_discovery=True
     )
     live = [r for r in rows if isinstance(r, dict) and not _is_dead_product(r)]
     if not live:
-        return False, None
+        return False, []
     dead = null_core_columns(
         rows, (state.get("page_type") or "product").lower(),
         core_field_names=core_order,
     )
-    return True, (dead[0] if dead else None)
+    return True, list(dead)
 
 
 def _core_field_zero_coverage(report: dict, state: ScrapeState) -> str | None:
@@ -1186,9 +1321,9 @@ def _core_field_zero_coverage(report: dict, state: ScrapeState) -> str | None:
     if not core_order:
         return None
 
-    readable, dead_field = _artifact_core_coverage(state, core_order)
+    readable, dead_fields = _artifact_core_coverage(state, core_order)
     if readable:
-        return dead_field
+        return dead_fields[0] if dead_fields else None
 
     # FALLBACK — display-grade input only: no artifact rows were readable, so
     # the tester's per-field claims are all that is left. code_tester records
@@ -2050,6 +2185,25 @@ def _terminal_after_grace_check(state: ScrapeState, dest: str) -> str:
         return dest
     if fp in (state.get("remediation_fps_seen") or []):
         return dest
+    # [wave-71 W1i] A remediation targeting a documented-unavailable field is
+    # not "never-attempted" — it is UNATTEMPTABLE: a writer cycle cannot
+    # create content the site does not publish (1637 seq 531's 4th window
+    # chased exactly this). Requires SCRAPER_FIELD_UNAVAIL_EXEMPT.
+    _rem = (state.get("test_report") or {}).get("remediation") or {}
+    if isinstance(_rem, dict):
+        _rem_fields = [f for f in ([_rem.get("field")] + list(_rem.get("fields") or [])) if f]
+        if any(_field_documented_unavailable(state, str(f)) for f in _rem_fields):
+            logger.warning(
+                "route_after_testing: remediation targets a documented-"
+                "unavailable field (%s) — grace not re-armed",
+                ", ".join(str(f) for f in _rem_fields),
+            )
+            _log_cascade(
+                state, "grace-field-unavail-exempt",
+                "remediation targets a field documented unavailable in "
+                "content_analysis → one grace cycle cannot fix it",
+            )
+            return dest
     logger.warning(
         "route_after_testing: exhausted ladder but report carries a "
         "never-attempted remediation (fp %s…) → ONE grace code_writer cycle",
@@ -2117,6 +2271,17 @@ def _fast_fail_escalation_enabled() -> bool:
     import os
 
     return str(os.environ.get("SCRAPER_FAST_FAIL", "0")).strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _terminal_pass_rescue_enabled() -> bool:
+    """[wave-71 W1iv] SCRAPER_TERMINAL_PASS_RESCUE env; anything but
+    {1,true,yes,on} → False → byte-identical router (default-OFF allow-set,
+    sibling of _field_unavail_exempt_enabled)."""
+    import os
+
+    return str(os.environ.get("SCRAPER_TERMINAL_PASS_RESCUE", "0")).strip().lower() in (
         "1", "true", "yes", "on",
     )
 
@@ -2194,6 +2359,9 @@ def route_after_testing(state: ScrapeState) -> str:
     # branch needs no report (that is its point), and a report-less run whose
     # output is readable is exactly the shape the rescue arm trusts.
     _nr_missing_core = _core_field_zero_coverage(report or {}, state)
+    # [wave-71 W1i] Effective veto value for the no-report rescue arms —
+    # documented-unavailable columns must not veto rescues either.
+    _nr_missing_core_gate = _effective_missing_core(state, _nr_missing_core)
     if not report:
         # [job-81 N-C] Two consecutive code_tester wall-clock deaths and no
         # verdict for the current attempt: the draft is UNJUDGED, not failed
@@ -2223,13 +2391,13 @@ def route_after_testing(state: ScrapeState) -> str:
             _rescue_min = 1 if (state.get("input_mode") or "") in ("url_list", "list_page") else 3
             # [wave-55 GAP-1a] Real rows whose core column is empty on every
             # one are the 1219 ship, not a rescue.
-            if _nr_missing_core and _scraper_has_real_items(
+            if _nr_missing_core_gate and _scraper_has_real_items(
                 state, min_count=_rescue_min
             ):
                 logger.warning(
                     "route_after_testing: no-report FINAL rescue vetoed — core "
                     "field '%s' is empty on every output row → fix ladder",
-                    _nr_missing_core,
+                    _nr_missing_core_gate,
                 )
                 _log_cascade(
                     state, "cascade-no-report-rescue-null-core",
@@ -2260,13 +2428,13 @@ def route_after_testing(state: ScrapeState) -> str:
         # [wave-55 GAP-1a] Same veto as the FINAL arm above — this is literally
         # a "retries exhausted" rescue, so a null core column must not walk out
         # of it.
-        if _nr_missing_core and _scraper_has_real_items(
+        if _nr_missing_core_gate and _scraper_has_real_items(
             state, min_count=_rescue_min
         ):
             logger.warning(
                 "route_after_testing: no-report exhausted rescue vetoed — core "
                 "field '%s' is empty on every output row → fix ladder",
-                _nr_missing_core,
+                _nr_missing_core_gate,
             )
             _log_cascade(
                 state, "cascade-no-report-rescue-null-core",
@@ -2360,8 +2528,21 @@ def route_after_testing(state: ScrapeState) -> str:
 
     # A core field left at ~0% coverage is a field-mapping bug — force a retry
     # so the code-writer remaps it to a populated source.
+    # [wave-71 W1i] EXCEPT when the analyzer documented the field as
+    # unavailable: ``missing_core_gate`` is None for the 1637 class (every
+    # dead column anchor-free + samples-in-notes, SCRAPER_FIELD_UNAVAIL_EXEMPT
+    # on) and equals ``missing_core`` otherwise — every veto below reads the
+    # gate; the redirect kwargs keep the raw value so terminal logs stay
+    # truthful.
     missing_core = _core_field_zero_coverage(report, state)
-    if missing_core and not high_severity:
+    missing_core_gate = _effective_missing_core(state, missing_core)
+    if missing_core_gate != missing_core:
+        _log_cascade(
+            state, "field-unavail-exempt",
+            f"core '{missing_core}' documented unavailable in content_analysis "
+            "→ no severity force, no rescue veto",
+        )
+    if missing_core_gate and not high_severity:
         high_severity = True
         logger.warning(
             "route_after_testing: core field '%s' at ~0%% coverage — treating as "
@@ -2424,7 +2605,8 @@ def route_after_testing(state: ScrapeState) -> str:
         _narrowed = (
             _scope_cr in ("firstn", "filter")
             or bool((state.get("scope_value") or "").strip())
-            or (state.get("input_mode") or "").strip() in ("url_list", "list_page")
+            or (state.get("input_mode") or "").strip()
+            in ("url_list", "list_page", "search_term")
         )
         if _slug_cr and not _narrowed:
             from scraper.models import ScrapeJob as _SJ
@@ -2649,7 +2831,7 @@ def route_after_testing(state: ScrapeState) -> str:
         _override_min = 1 if (state.get("input_mode") or "").strip() in ("url_list", "list_page") else 3
         if (
             not _cov_reason
-            and not missing_core
+            and not missing_core_gate
             and not _contract_bad
             and not _count_regression
             and not _volume_reason
@@ -2706,7 +2888,7 @@ def route_after_testing(state: ScrapeState) -> str:
         _rescue_min_aw = (
             1 if (state.get("input_mode") or "") in ("url_list", "list_page") else 3
         )
-        if not _contract_bad and not missing_core and _scraper_has_real_items(
+        if not _contract_bad and not missing_core_gate and _scraper_has_real_items(
             state, min_count=_rescue_min_aw
         ):
             logger.info(
@@ -2714,7 +2896,7 @@ def route_after_testing(state: ScrapeState) -> str:
                 "→ field_confirmation (ground truth beats the wall)"
             )
             return "field_confirmation"
-        if not _contract_bad and missing_core and _scraper_has_real_items(
+        if not _contract_bad and missing_core_gate and _scraper_has_real_items(
             state, min_count=_rescue_min_aw
         ):
             logger.warning(
@@ -2862,7 +3044,7 @@ def route_after_testing(state: ScrapeState) -> str:
             # [wave-55 GAP-1a round-7] Class closure: the same single-guard
             # hole the intake rescue arm had, on the last rescue arm in the
             # ladder.
-            if _scraper_has_real_items(state, min_count=_rescue_min) and not missing_core:
+            if _scraper_has_real_items(state, min_count=_rescue_min) and not missing_core_gate:
                 logger.info(
                     "route_after_testing: FINAL attempt FAILED but output has real "
                     "items → field_confirmation (rescue, skip_approvals → run_execution)"
@@ -3026,11 +3208,50 @@ def route_after_testing(state: ScrapeState) -> str:
         _log_cascade(state, "park-browser-service", _reason)
         return "park_browser_unavailable"
 
+    # [wave-71 W1iv] TERMINAL CERTIFIED-PASS RESCUE: when the budget is gone,
+    # a PASS the tester itself certified (ready_for_execution=true, confidence
+    # >= the PASS-arm bar) must not die in the cleanup arm — the in-budget
+    # PASS arm (:2543) would have shipped this verdict; only the budget is
+    # different. The rescue reads the verdict, not the disk: 712's cycle-4
+    # yield (4 priced rows) lived in tester prose, invisible to the
+    # disk-reading rescues. Hard vetoes are exactly the mechanical lies a
+    # certified PASS cannot carry; everything else already had its fix
+    # attempts. (Exhaustion is the only way this point is reached: the
+    # access-wall, contract, FINAL, absent-draft and park arms all return
+    # earlier — so no is_final_attempt clause.)
+    if (
+        _terminal_pass_rescue_enabled()
+        and retry_count >= MAX_TEST_RETRIES
+        and assessment == "PASS"
+        and (report or {}).get("ready_for_execution") is True
+        and confidence >= MIN_CONFIDENCE_PASS
+        and not _contract_bad
+        and not missing_core_gate
+        and not _det_blockers
+    ):
+        _resc = (
+            "field_confirmation"
+            if state.get("skip_approvals", False)
+            else "human_approval"
+        )
+        logger.warning(
+            "route_after_testing: exhausted budget but tester CERTIFIED "
+            "PASS (%.2f, ready=true) → %s (terminal rescue)", confidence, _resc,
+        )
+        _log_cascade(
+            state, "terminal-pass-rescue",
+            f"exhausted + certified PASS {confidence:.2f}/ready=true → "
+            f"{_resc} (not cleanup)",
+        )
+        return _terminal_after_retest_check(
+            state, _terminal_after_grace_check(state, _resc)
+        )
+
     # Cap on the strategy/scraper cascade: the early-return branches below
     # previously bypassed MAX_TEST_RETRIES (only the LLM fallback enforced it).
     if retry_count >= MAX_TEST_RETRIES:
         if confidence >= MIN_CONFIDENCE_PARTIAL and _scraper_produced_valid_output(state):
-            if missing_core:
+            if missing_core_gate:
                 # [wave-55 GAP-1] The null column the arms below veto on
                 # (_exhausted_cleanup_redirect) is a veto here too: a "partial
                 # valid output" whose core column is empty on every row is the
@@ -3070,7 +3291,7 @@ def route_after_testing(state: ScrapeState) -> str:
             # just vetoed came back through this door and shipped to COMPLETED
             # (the intake/1227 blast radius).
             _rescue_items = _scraper_has_real_items(state, min_count=_rescue_min)
-            if missing_core and _rescue_items:
+            if missing_core_gate and _rescue_items:
                 logger.warning(
                     "route_after_testing: exhausted intake rescue vetoed — core "
                     "field '%s' is empty on every output row → fix ladder",

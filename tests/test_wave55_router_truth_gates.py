@@ -637,7 +637,16 @@ class TestNullCoreColumnsHelper:
                     "src_url",
                 ])
         assert readable is True
-        assert dead == rat.null_core_columns(rows, "product")[0] == "availability"
+        # [wave-71 W1(i)] `_artifact_core_coverage` now returns the FULL dead
+        # list — D1's fail-closed check needs every dead column documented,
+        # not just the first — in the helper's order.
+        dead_list = rat.null_core_columns(rows, "product")
+        assert dead == dead_list, (
+            "the full dead list in the helper's order (D1's ALL-columns input)"
+        )
+        assert dead_list[0] == "availability", (
+            "WHICH column died first still comes from the helper's order"
+        )
 
 
 # ── GAP-1b: the exhausted-partial arm must not ship a null column ───────────
@@ -1154,3 +1163,92 @@ class TestDeadStoreFinalizeStamp:
         assert (job.error_message or "").startswith(
             "[DEAD-SITE dead_store_sunset]"), job.error_message
         assert "cease trading" in job.error_message
+
+
+class TestFieldUnavailExemptDoesNotFire:
+    """[wave-71 W1(i)] The M1 truth gate stays the artifact's verdict, but a
+    core field DOCUMENTED unavailable in content_analysis (probed ≥3
+    samples, no anchor, tested:false) is an honest site wall, not a scraper
+    defect — with SCRAPER_FIELD_UNAVAIL_EXEMPT on, the gate must not fire
+    (the 1637 class); with it off, today's M1 semantics are byte-identical.
+    Fail-closed holds: a dead list with ANY undocumented column still fires,
+    exempt or not."""
+
+    ENV = "SCRAPER_FIELD_UNAVAIL_EXEMPT"
+    SLUG = "couture-com"
+
+    def _state(self, content_analysis=None):
+        return {
+            "site_slug": self.SLUG,
+            "page_type": "product",
+            "content_type_config": {"content_type": "product",
+                                    "output_key": "products"},
+            "test_report": {},
+            "input_mode": "list_page",
+            "content_analysis": content_analysis,
+        }
+
+    def _documented(self):
+        # Evidence contract (product-analyzer.md): PROVEN unavailable = probe
+        # notes with NO anchor and NO live-test verdict. `tested: false` is
+        # the UNPROVEN marker and never fires the exemption (fail-closed).
+        return {"fields": {"price": {
+            "notes": "Probed 3 sample pages: no price node, no JSON-LD "
+                     "offers, no API field — the collection publishes no "
+                     "prices (book-an-appointment couture).",
+        }}}
+
+    def test_exempt_documented_column_does_not_fire(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(self.ENV, "1")
+        # Price is the ONLY dead column (fail-closed needs ALL dead columns
+        # documented; _null_price_rows also nulls availability/currency).
+        rows = [
+            {"title": f"Look {i}", "price": None, "availability": "in stock",
+             "currency": "USD", "url": f"https://couture.example/L-{i}",
+             "src_url": "https://couture.example/collections/book"}
+            for i in range(1, 4)
+        ]
+        _stage_output(tmp_path, self.SLUG, rows)
+        with mock_project_root(tmp_path):
+            raw = rat._core_field_zero_coverage({}, self._state(self._documented()))
+            assert raw == "price"
+            assert rat._effective_missing_core(
+                self._state(self._documented()), raw) is None
+
+    def test_env_unset_keeps_m1_byte_identical(self, tmp_path, monkeypatch):
+        monkeypatch.delenv(self.ENV, raising=False)
+        _stage_output(tmp_path, self.SLUG, _null_price_rows(3))
+        with mock_project_root(tmp_path):
+            raw = rat._core_field_zero_coverage({}, self._state(self._documented()))
+            assert rat._effective_missing_core(
+                self._state(self._documented()), raw) == "price", (
+                "without the opt-in, a documented wall still gates (M1 wins)"
+            )
+
+    def test_fail_closed_one_undocumented_dead_column(self, tmp_path, monkeypatch):
+        """R1: price documented, url null on every row and NOT documented —
+        the gate must fire on the undocumented column."""
+        monkeypatch.setenv(self.ENV, "1")
+        _stage_output(tmp_path, self.SLUG, [
+            {"title": f"L{i}", "price": None, "availability": None,
+             "currency": "", "url": "", "src_url": "https://x.example/c"}
+            for i in range(1, 4)
+        ])
+        with mock_project_root(tmp_path):
+            raw = rat._core_field_zero_coverage({}, self._state(self._documented()))
+            assert raw is not None
+            assert rat._effective_missing_core(
+                self._state(self._documented()), raw) == raw
+
+    def test_anchored_entry_is_not_exempt(self, tmp_path, monkeypatch):
+        """A documented-but-anchored entry (a selector exists) is a broken
+        scraper, not a wall — the exemption must not apply."""
+        monkeypatch.setenv(self.ENV, "1")
+        _stage_output(tmp_path, self.SLUG, _null_price_rows(3))
+        ca = {"fields": {"price": {
+            "notes": "Selector found but empty on all probes.",
+            "selector": ".price",
+        }}}
+        with mock_project_root(tmp_path):
+            raw = rat._core_field_zero_coverage({}, self._state(ca))
+            assert rat._effective_missing_core(self._state(ca), raw) == raw

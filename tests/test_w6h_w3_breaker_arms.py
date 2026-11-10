@@ -559,12 +559,14 @@ class TestBreakerTelemetry:
         assert "WRITER_LOOP_BREAKER_CLASSES" in src, (
             "the emitter must key on the exported class registry"
         )
-        # the registry covers all four breaker classes
+        # the registry covers all five breaker classes (wave-71 W2 added
+        # WriterTemplateReread — first-draft template-reread guard)
         assert set(fs.WRITER_LOOP_BREAKER_CLASSES) == {
             "WriterMarkerTrap",
             "WriterNoProgress",
             "WriterEditFixation",
             "WriterPreWriteChurn",
+            "WriterTemplateReread",
         }
 
 

@@ -382,6 +382,25 @@ def probe_single_rung(
         }
 
 
+def _ladder_restart_enabled() -> bool:
+    """[wave-71 W3] Cached-rung ladder restart — DEFAULT-ON.
+
+    The idiom asymmetry with the route_after_testing leniency gates (which
+    are default-OFF allow-sets) is deliberate: this recovers measurements
+    the ProbeCache SUPPRESSED (a failed cached rung used to leave the
+    skipped cheap prefix unmeasured → ALL-FAIL for a site a 2-second HTTP
+    GET would pass), it does not relax any gate.
+    """
+    import os
+
+    return str(os.environ.get("SCRAPER_PROBE_LADDER_RESTART", "1")).strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def run_probe_with_captcha_check(
     url: str, render_js: bool = True, job_id: int = 0, max_steps: int | None = None
 ) -> dict:
@@ -714,40 +733,80 @@ def run_probe_with_captcha_check(
     phase2_type = None  # Type to search for in phase 2
 
     attempts = 0  # actual probe attempts (excludes cache-skip iterations)
-    for i, (step_name, proxy_tier) in enumerate(ESCALATION_STEPS):
-        if i < skip_to:
-            continue
 
-        # In phase 2, skip methods of same type as method_1
-        if not phase1 and _classify_method(step_name) == phase2_type:
-            continue
+    def _walk(start: int, stop: int) -> None:
+        """Walk ESCALATION_STEPS[start:stop] with today's rung semantics
+        (phase-2 type filter, shared max_steps budget, 404/429 stops)."""
+        nonlocal phase1, phase2_type, attempts
+        for i in range(start, stop):
+            step_name, proxy_tier = ESCALATION_STEPS[i]
 
-        # max_steps caps the number of attempts — used by the intake check-site
-        # view to bound latency (the full ESCALATION_STEPS ladder is for the real job's
-        # check_accessibility node, which runs in Celery and can be slow).
-        if max_steps is not None and attempts >= max_steps:
-            logger.info(
-                "probe_page[accessibility]: reached max_steps=%d, stopping escalation for %s",
-                max_steps, url[:80],
+            # In phase 2, skip methods of same type as method_1
+            if not phase1 and _classify_method(step_name) == phase2_type:
+                continue
+
+            # max_steps caps the number of attempts — used by the intake check-site
+            # view to bound latency (the full ESCALATION_STEPS ladder is for the real job's
+            # check_accessibility node, which runs in Celery and can be slow).
+            if max_steps is not None and attempts >= max_steps:
+                logger.info(
+                    "probe_page[accessibility]: reached max_steps=%d, stopping escalation for %s",
+                    max_steps, url[:80],
+                )
+                return
+            attempts += 1
+
+            result = _try_single_step(step_name, proxy_tier)
+            if result is not None:
+                if phase1:
+                    phase1 = False
+                    phase2_type = "browser" if http_method else "http"
+                    if http_method and browser_method:
+                        return  # Got both from cache skip or Akamai bypass
+                else:
+                    return  # Found second method
+            elif not_found_status:
+                # [wave-21 T5] terminal 404/410 — stop walking the ladder.
+                return
+            if throttle_wait is not None:
+                # [wave-33 C1a] parked after a 429 — no rung escalation.
+                return
+
+    if skip_to > 0:
+        # Pass 0: today's skip-start — the cached rung is the first attempt.
+        _walk(skip_to, skip_to + 1)
+        # [wave-71 W3] Cached-rung ladder restart: when the cached (usually
+        # expensive) rung FAILED, the cache-skipped cheap prefix was never
+        # measured — a storm-killed browser rung reported ALL-FAIL for a site
+        # a 2-second HTTP GET would pass (Nov-9 prod: residential tier dead,
+        # http=0). Measure rungs 0..skip_to-1 (the cached rung is NOT
+        # re-tried — it just failed; the attempts budget is shared), then
+        # resume today's walk past the cached rung. The negative tails keep
+        # their medicine: a 404 in the restart terminates, a 429 parks, and
+        # the honest all-fail tail is unchanged.
+        if (
+            method_1 is None
+            and not_found_status == 0
+            and throttle_wait is None
+            and _ladder_restart_enabled()
+        ):
+            _cached_rung = ESCALATION_STEPS[skip_to][0]
+            logger.warning(
+                "probe_page[accessibility]: cached rung %s failed for %s — "
+                "restarting the cache-skipped cheap prefix (rungs 0..%d)",
+                _cached_rung, url[:80], skip_to - 1,
             )
-            break
-        attempts += 1
-
-        result = _try_single_step(step_name, proxy_tier)
-        if result is not None:
-            if phase1:
-                phase1 = False
-                phase2_type = "browser" if http_method else "http"
-                if http_method and browser_method:
-                    break  # Got both from cache skip or Akamai bypass
-            else:
-                break  # Found second method
-        elif not_found_status:
-            # [wave-21 T5] terminal 404/410 — stop walking the ladder.
-            break
-        if throttle_wait is not None:
-            # [wave-33 C1a] parked after a 429 — no rung escalation.
-            break
+            _log_probe_step(
+                f"Cache-skip restart: cached rung {_cached_rung} failed — "
+                f"walking rungs 0..{skip_to - 1}"
+            )
+            _walk(0, skip_to)
+        if method_1 is None and not_found_status == 0 and throttle_wait is None:
+            # Cached rung failed (restart ran or was disabled) — resume past
+            # it exactly as today's contiguous walk would have.
+            _walk(skip_to + 1, len(ESCALATION_STEPS))
+    else:
+        _walk(0, len(ESCALATION_STEPS))
 
     # ── All done ──────────────────────────────────────────────────────
     if method_1:

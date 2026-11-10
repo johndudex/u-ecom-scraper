@@ -192,7 +192,10 @@ class TestOverrideGateSite:
         assert re.search(
             r"if \(\s*"
             r"not _cov_reason\s*"
-            r"and not missing_core\s*"
+            # [wave-71 W1(i)] the veto reads the GATE — a documented-unavailable
+            # core field (D1 exemption, SCRAPER_FIELD_UNAVAIL_EXEMPT) must not
+            # block the ground-truth override for the 1637 class.
+            r"and not missing_core_gate\s*"
             r"and not _contract_bad\s*"
             r"and not _count_regression\s*"
             r"and not _volume_reason\s*"

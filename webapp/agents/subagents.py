@@ -922,10 +922,15 @@ def create_code_writer(
     # [wave-68 dead-window RCA] same hygiene for the loop breakers: a
     # terminal marker/no-progress streak left by one seam (or a concurrent
     # job) must never arm the breaker on the next seam's first turns.
+    # [wave-71 W2] the template-read guard arms ⟺ FIRST-DRAFT window
+    # (embed_kind "file"; graph.py: embed_kind="draft" if _eow_active else
+    # "file") — fix-cycle windows read templates legally and stay disarmed.
     try:
         from .tools.filesystem_tools import reset_writer_loop_breakers
 
-        reset_writer_loop_breakers()
+        reset_writer_loop_breakers(
+            template_read_gate=(embed_kind or "draft") == "file"
+        )
     except Exception:
         pass
     return _build_agent(

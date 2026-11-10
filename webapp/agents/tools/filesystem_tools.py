@@ -170,6 +170,14 @@ _WRITER_LOOP_BREAKERS = {
     # arming gate above never armed because the whole window was pre-write).
     "pre_write_calls": 0,
     "pre_write_nudged": False,
+    # [wave-71 W2] first-draft template-read guard: armed ⟺ first-draft
+    # window (embed_kind "file" — the template is already in-prompt bounded),
+    # counting reads of templates/*.py (1594/1587/1580: 20+ whole-file
+    # re-reads, no draft, INVOKE-TIMEOUT 2585s — WriterNoProgress 40/80 is
+    # calibrated for ~2.5s turns and cannot fire in the 90-120s/turn regime).
+    "template_read_gate": False,
+    "template_read_calls": 0,
+    "template_read_nudged": False,
 }
 
 
@@ -193,6 +201,13 @@ class WriterPreWriteChurn(RuntimeError):
     strategy-swapped scaffold did not carry, authoring nothing)."""
 
 
+class WriterTemplateReread(RuntimeError):
+    """[wave-71 W2] Sustained whole-file/spam reads of templates/*.py in a
+    FIRST-DRAFT window exhausted the template-read breaker (1594/1587/1580:
+    the template was already embedded in-prompt; every untargeted re-read
+    burned a 40K-char payload at 90-120s/turn until INVOKE-TIMEOUT)."""
+
+
 # [w6h W3] Single source of truth for the breaker family — the [LOOP-BREAKER]
 # SessionLog emitter in graph._invoke_code_writer keys on this (telemetry
 # only; routing is owned by the existing draft-exists arm).
@@ -201,6 +216,7 @@ WRITER_LOOP_BREAKER_CLASSES = (
     "WriterNoProgress",
     "WriterEditFixation",
     "WriterPreWriteChurn",
+    "WriterTemplateReread",
 )
 
 
@@ -244,9 +260,28 @@ def _pre_write_max() -> int:
     return _breaker_env_int("WRITER_PREWRITE_MAX", _no_progress_max())
 
 
-def reset_writer_loop_breakers() -> None:
+def _template_read_nudge() -> int:
+    # [wave-71 W2] One-time "[SYSTEM] Progress note" after this many
+    # template reads in a first-draft window.
+    return _breaker_env_int("WRITER_TEMPLATE_READ_NUDGE", 4)
+
+
+def _template_read_cap() -> int:
+    # [wave-71 W2] Breaker cap; 0 disables the whole gate (intercept,
+    # counting, breaker) — byte-identical read_file.
+    return _breaker_env_int("WRITER_TEMPLATE_READ_CAP", 8)
+
+
+def reset_writer_loop_breakers(template_read_gate: bool = False) -> None:
     """Writer-window start hygiene (``create_code_writer``, beside the
-    gate-0 streak reset) — one seam covers all three invocation seams."""
+    gate-0 streak reset) — one seam covers all three invocation seams.
+
+    [wave-71 W2] ``template_read_gate`` arms the first-draft guard: the
+    caller (create_code_writer) derives it from ``embed_kind`` —
+    "file" ⟺ first-draft (graph.py: ``embed_kind="draft" if _eow_active
+    else "file"``); fix-cycle windows read templates legally (the file is
+    NOT in their prompt) and stay disarmed.
+    """
     _WRITER_LOOP_BREAKERS.update(
         marker_streak=0,
         no_progress_calls=0,
@@ -256,6 +291,9 @@ def reset_writer_loop_breakers() -> None:
         last_rejected_edit_hash="",
         pre_write_calls=0,
         pre_write_nudged=False,
+        template_read_gate=bool(template_read_gate),
+        template_read_calls=0,
+        template_read_nudged=False,
     )
 
 
@@ -300,6 +338,18 @@ def check_writer_loop_breakers() -> None:
             f"{b['pre_write_calls']} successful read/search calls with zero "
             "writes this window — loop-breaker terminated the window; "
             "draft-protection hands any on-disk draft to the tester"
+        )
+    if (
+        b.get("template_read_gate")
+        and _template_read_cap() > 0
+        and b["template_read_calls"] >= _template_read_cap()
+    ):
+        raise WriterTemplateReread(
+            f"{b['template_read_calls']} reads of templates/*.py this "
+            "first-draft window — the template is already in-prompt "
+            "(bounded); re-reading it whole cannot progress the draft. "
+            "Loop-breaker terminated the window; draft-protection hands "
+            "any on-disk draft to the tester"
         )
 
 
@@ -421,6 +471,32 @@ def _note_readonly_progress(result: str) -> str:
                 "(WriterPreWriteChurn)."
             )
     return result
+
+
+def _note_template_read() -> str:
+    """[wave-71 W2] First-draft template-read counter + one-time nudge.
+
+    Called from read_file's template intercept ONLY (a gated window's reads
+    of templates/*.py — whole-file AND targeted span reads count; the cap
+    guards span-read spam too). The nudge rides the untargeted pointer text
+    (whole-file reads never return content in a gated window, so the
+    pointer is the only "same read path" there is to append to).
+    """
+    b = _WRITER_LOOP_BREAKERS
+    b["template_read_calls"] += 1
+    suffix = ""
+    if (
+        not b["template_read_nudged"]
+        and b["template_read_calls"] >= _template_read_nudge()
+    ):
+        b["template_read_nudged"] = True
+        suffix = (
+            f"\n\n[SYSTEM] Progress note: {b['template_read_calls']} template "
+            "reads this window. If you already know the span you need, "
+            "WRITE THE DRAFT (write_file) — sustained template re-reading "
+            "ends this window (WriterTemplateReread)."
+        )
+    return suffix
 
 
 # [wave-60 N1] Sidecar constants. The floor mirrors the repair arm's
@@ -817,6 +893,40 @@ def get_filesystem_tools(
             safe = _enforce_root(path, root)
         except ValueError as e:
             return str(e)
+
+        # [wave-71 W2] First-draft template-read guard — AFTER _enforce_root,
+        # BEFORE the open (a whole-file payload must never be built). A gated
+        # window (embed_kind "file": the template is ALREADY in-prompt
+        # bounded) reading templates/*.py: an untargeted read returns a
+        # pointer (never content — the 1594/1587/1580 class burned 20+
+        # 40K-char head+tail payloads without writing a draft); a targeted
+        # span read keeps its content but still counts.
+        if (
+            _WRITER_LOOP_BREAKERS.get("template_read_gate")
+            and _template_read_cap() > 0
+            and safe.endswith(".py")
+        ):
+            try:
+                _rel = os.path.relpath(safe, root)
+            except ValueError:
+                _rel = safe
+            if (
+                _rel.split(os.sep)[0] == "templates"
+                and os.path.isfile(safe)
+            ):
+                if not line and not offset:
+                    return (
+                        "TEMPLATE READ REDIRECTED — untargeted whole-file "
+                        "reads of this template return only head+tail and "
+                        "burn a turn each. Work from the scaffold in your "
+                        "context; to inspect an exact span, use "
+                        "search_content to locate it, then read_file(path, "
+                        "line=<line number>) for a targeted window. If you "
+                        "have what you need, WRITE THE DRAFT (write_file)."
+                        + _note_template_read()
+                    )
+                _note_template_read()
+
         try:
             with open(safe, encoding="utf-8") as f:
                 content = f.read()
