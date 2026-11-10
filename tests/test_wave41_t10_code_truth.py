@@ -154,6 +154,8 @@ class TestCancelFullPayload:
         "output_available",
         "scraper_available",
         "item_count",
+        # [wave-72] declared-unavailable core fields ride the status payload.
+        "fields_unavailable",
         "output_filename",
         "callback",
         "failure",

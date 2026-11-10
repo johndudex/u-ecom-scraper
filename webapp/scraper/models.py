@@ -227,6 +227,11 @@ class ScrapeJob(models.Model):
     # product_analyzer / code_writer as advisory hints. All default empty so
     # legacy jobs and the home view are unaffected. [intake-ui]
     target_fields = models.JSONField(default=list, blank=True)
+    # [wave-72] Core fields the pipeline empirically proved unavailable
+    # (dead on every live row after a remap attempt, or analyzer-documented
+    # with probe evidence). Job still COMPLETEDs — the flag tells the UI/
+    # partner API those columns are null BY SITE, not by bug.
+    fields_unavailable = models.JSONField(default=list, blank=True)
     scope = models.CharField(max_length=20, blank=True, default="")
     scope_value = models.CharField(max_length=200, blank=True, default="")
     notes = models.TextField(blank=True, default="")

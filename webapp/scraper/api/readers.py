@@ -211,6 +211,11 @@ def _job_status_payload(job) -> dict:
         "output_available": bool(job.output_file),
         "scraper_available": bool(job.scraper_file),
         "item_count": job.product_count if state != "inprogress" else None,
+        # [wave-72] core fields declared unavailable (null BY SITE, not by
+        # bug) — the UI badge + partner payload read this.
+        "fields_unavailable": list(
+            getattr(job, "fields_unavailable", None) or []
+        ),
         "output_filename": job.output_file or None,
         "callback": _callback_summary(job),
         "failure": failure,

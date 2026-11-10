@@ -9200,6 +9200,24 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                 if _b3_fp not in _b3_seen:
                     _b3_seen.append(_b3_fp)
                 update["remediation_fps_seen"] = _b3_seen
+                # [wave-72 Path B, P1-3] fingerprints cannot map back to
+                # field names — ALSO ledger the remediation's target FIELDS
+                # (the tester's declaration trigger reads this as the
+                # one-honest-remap-shot evidence).
+                _b3_rem = (state.get("test_report") or {}).get("remediation")
+                if isinstance(_b3_rem, dict):
+                    _b3_fields = []
+                    if str(_b3_rem.get("field") or "").strip():
+                        _b3_fields.append(str(_b3_rem["field"]).strip())
+                    for _f in (_b3_rem.get("fields") or []):
+                        if str(_f).strip() and str(_f).strip() not in _b3_fields:
+                            _b3_fields.append(str(_f).strip())
+                    if _b3_fields:
+                        _b3_fseen = list(state.get("remediation_fields_seen") or [])
+                        for _f in _b3_fields:
+                            if _f not in _b3_fseen:
+                                _b3_fseen.append(_f)
+                        update["remediation_fields_seen"] = _b3_fseen
                 _b3_count = state.get("test_retry_count", 0)
                 _b3_exhausted = (
                     _b3_count != FINAL_RETRY_SENTINEL
@@ -12757,6 +12775,20 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # stamp+override when THIS invocation ran armed (one-shot). Lives
         # here because routers return plain strings and cannot write state.
         _s2_tester_exit(update, state, report)
+        # [wave-72 Path B] Empirical declaration of unextractable core
+        # fields — reads the VERDICT THIS INVOCATION produced (post the
+        # force-FAIL arms above), writes update["fields_unavailable"],
+        # cascade-logs, and ORM-stamps the job row. Routers return bare
+        # strings, so this must live in the node (F8).
+        try:
+            from .nodes.route_after_testing import _declare_unavailable_fields
+
+            _declare_unavailable_fields(state, update)
+        except Exception as _decl_exc:
+            logger.warning(
+                "_invoke_code_tester: field-unavailable declaration "
+                "errored (job %s): %s", job_id, _decl_exc,
+            )
         return update
     except Exception:
         _notify_phase(job_id, "code_tester", "failed")

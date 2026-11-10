@@ -58,6 +58,15 @@ def _job_contract_fields(job) -> list[str]:
     return list(resolved) if resolved else list(job.target_fields or [])
 
 
+def _declared_fields(job) -> set[str]:
+    """[wave-72] The job's declared-unavailable columns (empty on legacy rows)."""
+    return {
+        str(f).strip().lower()
+        for f in (getattr(job, "fields_unavailable", None) or [])
+        if str(f).strip()
+    }
+
+
 def _null_core_fields(job, records: list) -> list[str]:
     """[wave-55 GAP-4] Core columns empty on EVERY record (the 1219 shape).
 
@@ -70,6 +79,10 @@ def _null_core_fields(job, records: list) -> list[str]:
     and suppressed an honest sample. ``[]`` when the helpers cannot be
     imported (the sample then keeps today's behavior rather than blinding the
     partner lane).
+    [wave-72] Columns the job DECLARED unavailable are exempt — the job
+    completes with the flag set, so a declared-null column is not a refusal
+    (the all-declared safeguard in ``_all_core_declared`` still holds the
+    line).
     """
     try:
         from agents.nodes.route_after_testing import null_core_columns
@@ -78,10 +91,32 @@ def _null_core_fields(job, records: list) -> list[str]:
     except Exception:
         return []
     page_type = getattr(job, "page_type", "") or "product"
-    return null_core_columns(
+    dead = null_core_columns(
         records, page_type,
         core_field_names=core_judged_set(_job_contract_fields(job), page_type),
     )
+    declared = _declared_fields(job)
+    return [f for f in dead if str(f).strip().lower() not in declared]
+
+
+def _all_core_declared(job, records: list) -> bool:
+    """[wave-72 P2] True when every JUDGED core column (the job's contract
+    ∩ registry core) is declared unavailable — an all-declared sample is
+    not a sample: the records carry no extractable core at all."""
+    try:
+        from src.field_mapping import core_judged_set
+    except Exception:
+        return False
+    page_type = getattr(job, "page_type", "") or "product"
+    core = [
+        str(f).strip().lower()
+        for f in core_judged_set(_job_contract_fields(job), page_type)
+        if str(f).strip()
+    ]
+    if not core:
+        return False
+    declared = _declared_fields(job)
+    return all(f in declared for f in core)
 
 
 def persist_partner_sample(job, slug: str, report: dict) -> bool:
@@ -123,6 +158,15 @@ def persist_partner_sample(job, slug: str, report: dict) -> bool:
                 "partner sample: skipped, core field %s null on %d/%d rows "
                 "(job %s)", _field, len(records), len(records), job.id,
             )
+        return False
+    # [wave-72 P2] the all-declared safeguard: a job whose ENTIRE judged core
+    # contract is declared unavailable proves nothing — refuse the sample
+    # even though the null gate above now exempts declared columns.
+    if _all_core_declared(job, records):
+        logger.info(
+            "partner sample: skipped, every judged core column declared "
+            "unavailable (job %s)", job.id,
+        )
         return False
     # [round-10 GAP-6] The sample is a publishing surface too, and a string
     # price is non-null — the audit's 1208/1215/1176 `{"price": "$3.99"}` row

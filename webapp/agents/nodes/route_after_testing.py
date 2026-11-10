@@ -255,7 +255,12 @@ def _effective_missing_core(state: dict, missing_core):
     readable, dead = _artifact_core_coverage(state, core_order)
     if not readable or not dead:
         return missing_core
-    if all(_field_documented_unavailable(state, str(f)) for f in dead):
+    # [wave-72 Path B] the UNION: analyzer-documented ∪ empirically declared.
+    declared = _declared_unavailable_set(state)
+    if all(
+        _field_documented_unavailable(state, str(f)) or str(f) in declared
+        for f in dead
+    ):
         logger.warning(
             "route_after_testing: core field(s) %s documented unavailable in "
             "content_analysis (no anchor, samples in notes) — exempting from "
@@ -1323,6 +1328,126 @@ def _artifact_core_coverage(
     return True, list(dead)
 
 
+def _declared_unavailable_set(state: dict) -> set[str]:
+    """[wave-72 Path B] The mid-job empirical declaration, as a set."""
+    return {
+        str(f) for f in ((state or {}).get("fields_unavailable") or [])
+        if str(f).strip()
+    }
+
+
+def _live_row_floor(input_mode: str) -> int:
+    """[wave-72 P1-5] Live-row floor for the declaration trigger, replacing
+    the `_scraper_has_real_items` junk guard — that guard requires a
+    populated output field (title + price/availability), which is circular
+    on the flagship class (all-null core ⇒ no row passes ⇒ Path B could
+    never declare). url_list/list_page samples judge on 1 row;
+    discovery-bearing modes need 3."""
+    return 1 if (input_mode or "") in ("url_list", "list_page") else 3
+
+
+def _declare_unavailable_fields(state: dict, update: dict) -> list[str]:
+    """[wave-72 Path B] Empirical mid-job declaration of unextractable core
+    fields. Called from the TESTER NODE's single return exit (routers
+    return bare strings and cannot write state — F8), AFTER the
+    auth-wall/force-FAIL arms have had their say, so the verdict read here
+    is the verdict the router will actually see.
+
+    Trigger (F9, all required — fail-closed):
+    - a dict test_report exists AND (verdict PASS OR the retry ladder is
+      exhausted) — the mandate's "after cycle 3"; MAX_TEST_RETRIES=2 puts
+      exhaustion at the 3rd verdict;
+    - the field is a JUDGED core column dead on every live row
+      (``null_core_columns`` — the same predicate the finalize/partner
+      stamps and the router gate read);
+    - the writer already spent a remap attempt on it
+      (``remediation_fields_seen`` — "one honest remap shot", P1-3);
+    - live-row floor (P1-5): junk rows must not declare.
+
+    Writes: state channel ``fields_unavailable`` (read-modify-write),
+    SessionLog cascade row, and the DECLARATION-TIME job-row ORM stamp
+    (P1-4: finalize_from_artifacts completes jobs with NO graph state — a
+    finalize-only copy leaves the flag empty exactly on long
+    chase-then-declare jobs). The job keeps extracting the remaining
+    fields; the router consumes the union (documented ∪ declared).
+    """
+    report = state.get("test_report")
+    if not isinstance(report, dict):
+        return []
+    verdict = str(report.get("overall_assessment") or "").strip().upper()
+    retry = state.get("test_retry_count", 0)
+    exhausted = (
+        retry == FINAL_RETRY_SENTINEL
+        or (isinstance(retry, int) and retry >= MAX_TEST_RETRIES)
+    )
+    if verdict != "PASS" and not exhausted:
+        return []
+    page_type = (state.get("page_type") or "product").lower()
+    try:
+        from src.field_mapping import core_judged_set, union_output_fields
+
+        cfg = state.get("content_type_config") or {}
+        core_order = core_judged_set(
+            union_output_fields(state),
+            page_type,
+            cfg.get("core_field_names") if isinstance(cfg, dict) else None,
+        )
+    except Exception:
+        return []
+    if not core_order:
+        return []
+    slug = (state.get("site_slug") or "").strip()
+    if not slug:
+        return []
+    rows = _items_from_output_file(
+        slug, mtime_floor=_job_started_floor(state), skip_discovery=True
+    )
+    live = [r for r in rows if isinstance(r, dict) and not _is_dead_product(r)]
+    if len(live) < _live_row_floor(state.get("input_mode") or ""):
+        return []
+    dead = null_core_columns(live, page_type, core_field_names=core_order)
+    if not dead:
+        return []
+    attempted = {
+        str(f) for f in (state.get("remediation_fields_seen") or [])
+        if str(f).strip()
+    }
+    existing = _declared_unavailable_set(state)
+    newly = [
+        str(f) for f in dead
+        if str(f) not in existing and str(f) in attempted
+    ]
+    if not newly:
+        return []
+    declared = sorted(existing | set(newly))
+    update["fields_unavailable"] = declared
+    job_id = (state or {}).get("job_id")
+    if job_id:
+        try:
+            from scraper.models import ScrapeJob
+
+            ScrapeJob.objects.filter(pk=job_id).update(
+                fields_unavailable=declared,
+            )
+        except Exception as exc:
+            logger.warning(
+                "declare-unavailable: job-row stamp failed (job %s): %s",
+                job_id, exc,
+            )
+        _log_cascade(
+            state, "field-declared-unavailable",
+            "core column(s) {} dead on every live row after a remap "
+            "attempt — declared unavailable; extraction continues for the "
+            "remaining fields".format(", ".join(newly)),
+        )
+    logger.warning(
+        "declare-unavailable: core field(s) %s declared unavailable "
+        "(job %s) — verdict %s, retry %s",
+        ", ".join(newly), job_id, verdict or "exhausted", retry,
+    )
+    return newly
+
+
 def _core_field_zero_coverage(report: dict, state: ScrapeState) -> str | None:
     """Return the name of a CORE output field the scraper left at ~0% coverage.
 
@@ -2239,7 +2364,13 @@ def _terminal_after_grace_check(state: ScrapeState, dest: str) -> str:
     _rem = (state.get("test_report") or {}).get("remediation") or {}
     if isinstance(_rem, dict):
         _rem_fields = [f for f in ([_rem.get("field")] + list(_rem.get("fields") or [])) if f]
-        if any(_field_documented_unavailable(state, str(f)) for f in _rem_fields):
+        # [wave-72 Path B] declared fields join documented ones (F5): a
+        # declared field is unattemptable — the grace must not re-arm.
+        if any(
+            _field_documented_unavailable(state, str(f))
+            or str(f) in _declared_unavailable_set(state)
+            for f in _rem_fields
+        ):
             logger.warning(
                 "route_after_testing: remediation targets a documented-"
                 "unavailable field (%s) — grace not re-armed",

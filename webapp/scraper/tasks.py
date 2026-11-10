@@ -4040,6 +4040,10 @@ def _finalize_job(job: ScrapeJob) -> None:
     job.site_name = final_state.get("site_name", job.site_name)
     job.site_folder = f"scrapers/{site_slug}" if site_slug else job.site_folder
     job.error_message = final_state.get("error_message", job.error_message)
+    # [wave-72] belt-and-braces copy of the declared-unavailable flag (the
+    # tester node already ORM-stamped it at declaration time; this covers a
+    # declaration landing after that stamp, e.g. a second window).
+    job.fields_unavailable = list(final_state.get("fields_unavailable") or [])
 
     # ── Ground-truth override from the LOCAL workspace output (Phase 4 wrote it
     #    there). The output is published to the File Master (and job.output_file
@@ -4608,6 +4612,7 @@ def _finalize_job(job: ScrapeJob) -> None:
             "output_file",
             "site_folder",
             "error_message",
+            "fields_unavailable",
         ]
     )
     _publish_job_status(job.id, job.status)

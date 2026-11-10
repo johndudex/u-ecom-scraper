@@ -330,6 +330,17 @@ class ScrapeState(TypedDict, total=False):
     # undeclared keys are silently stripped from a node's update.
     listing_probe_verdict: Annotated[dict[str, Any], _last_write_wins]
 
+    # [wave-72 Path B] Empirical field-unavailable declaration. The tester
+    # node stamps core columns that stayed dead on every live row even after
+    # an honest remap attempt (``remediation_fields_seen`` is the writer's
+    # ledger of remediation target fields — fingerprints cannot map back to
+    # fields). ``fields_unavailable`` unions with the analyzer's
+    # documented-unavailable evidence in the router gate; the UI reads the
+    # job-row copy (stamped at declaration time + finalize copy). Declared
+    # per the wave-56b rule: undeclared keys are silently stripped.
+    fields_unavailable: Annotated[list, _last_write_wins]
+    remediation_fields_seen: Annotated[list, _last_write_wins]
+
     # ── Phase artifacts (JSON / code produced by each phase) ────────────
     site_analysis: Annotated[dict[str, Any], _last_write_wins]
     content_analysis: Annotated[dict[str, Any], _last_write_wins]

@@ -43,6 +43,10 @@ CHANNELS = {                       # key -> the value a writer stamps
     # ledger uses.
     "writer_recursion_deaths": 1,
     "writer_wall_clock_timeouts": 1,
+    # [wave-72 Path B] the tester's empirical field-unavailable declaration
+    # and the writer's remediation-field ledger (read-modify-write nodes).
+    "fields_unavailable": ["price"],
+    "remediation_fields_seen": ["price"],
 }
 
 
@@ -51,6 +55,8 @@ def _stale(value):
         return not value
     if isinstance(value, int):
         return value + 7
+    if isinstance(value, list):
+        return ["stale"] + list(value)
     return "stale " + value
 
 
