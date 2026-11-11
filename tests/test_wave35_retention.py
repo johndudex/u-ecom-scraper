@@ -308,8 +308,11 @@ class TestWiring:
         )
 
     def test_default_windows(self):
+        # [railway-db-offload D2] completed window 90d -> 30d once
+        # archive-on-purge ships (user decision 2026-11-11; the archive
+        # preserves what the shorter window gives up).
         assert dj_settings.RETENTION_DAYS_FAILED == 7
-        assert dj_settings.RETENTION_DAYS_COMPLETED == 90
+        assert dj_settings.RETENTION_DAYS_COMPLETED == 30
         assert dj_settings.RETENTION_ENABLED is True
 
     @override_settings(RETENTION_ENABLED=False)

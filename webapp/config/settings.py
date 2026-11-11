@@ -257,9 +257,22 @@ CELERY_BEAT_SCHEDULE = {
 # [wave-35] Retention windows (scraper/retention.py). Defaults match the
 # 2026-09-16 manual console purge that reclaimed prod postgres from 25GB —
 # failed/cancelled have no future, completed is kept a quarter for history.
+# [railway-db-offload D2, 2026-11-11] completed window 90d -> 30d: the purge
+# now ARCHIVES failed-job checkpoints to File-Master before deleting
+# (RETENTION_ARCHIVE_ENABLED), so the short window gives nothing up.
 RETENTION_ENABLED = config("RETENTION_ENABLED", default=True, cast=bool)
 RETENTION_DAYS_FAILED = config("RETENTION_DAYS_FAILED", default=7, cast=int)
-RETENTION_DAYS_COMPLETED = config("RETENTION_DAYS_COMPLETED", default=90, cast=int)
+RETENTION_DAYS_COMPLETED = config("RETENTION_DAYS_COMPLETED", default=30, cast=int)
+# [railway-db-offload P2] Archive failed-job checkpoint rows to File-Master
+# (NDJSON+gzip, checkpoints/{job_id}-job-{job_id}.ndjson.gz) before the purge
+# deletes them. Kill-switch: RETENTION_ARCHIVE_ENABLED=0. A job whose raw
+# archive payload exceeds RETENTION_ARCHIVE_CAP_MB skips archiving but is
+# still purged — disk safety outranks archival completeness (FM budget
+# approved ~15 GB, 2026-11-11).
+RETENTION_ARCHIVE_ENABLED = config(
+    "RETENTION_ARCHIVE_ENABLED", default=True, cast=bool
+)
+RETENTION_ARCHIVE_CAP_MB = config("RETENTION_ARCHIVE_CAP_MB", default=200, cast=int)
 
 # Fold B5: delivery HTTP must never share the scrape workers' 3-slot pool —
 # one hung partner endpoint ≈ 10 min of zero scrape capacity otherwise.

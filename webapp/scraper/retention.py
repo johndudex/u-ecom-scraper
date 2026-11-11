@@ -12,7 +12,20 @@ Retention windows (dead-end only — see ``_PURGEABLE_FAILED_GROUP``), anchored
 on the dead end itself: ``completed_at``, falling back to ``created_at`` only
 for rows that never got a terminal stamp (the UI cancel path leaves it NULL).
   failed, cancelled  → ``completed_at`` older than ``days_failed``  (default 7)
-  completed          → ``created_at`` older than ``days_completed`` (default 90)
+  completed          → ``created_at`` older than ``days_completed`` (default 30
+  since the railway-db-offload wave — the window that used to be 90)
+
+[railway-db-offload P2, 2026-11-11] Failed/cancelled jobs are now ARCHIVED
+before their checkpoint rows are deleted: the trio streams to File-Master as
+NDJSON+gzip (``checkpoints/{job_id}-job-{job_id}.ndjson.gz``), one key per
+job, ``load_checkpoint_archive`` reinserts it for re-drive/forensics.
+Completed jobs purge unarchived (their outputs already live in FM — user
+decision D1). Kill switch ``RETENTION_ARCHIVE_ENABLED``; a job whose raw
+payload exceeds ``RETENTION_ARCHIVE_CAP_MB`` (200 default) skips archiving
+but is still purged — disk safety outranks archival completeness. An
+File-Master outage logs and purges anyway: retention must never fail
+because its insurance failed. The reports carry ``database_size_bytes`` so
+the beat log shows the size trend forever.
 
 [wave-55 C5] the failed window used to key ``created_at``, so a job that sat
 parked/pending for weeks and then failed yesterday was already past the line
@@ -56,6 +69,9 @@ anything.
 
 from __future__ import annotations
 
+import gzip
+import io
+import json
 import logging
 import shutil
 from pathlib import Path
@@ -78,10 +94,134 @@ _PURGEABLE_FAILED_GROUP = (ScrapeJob.STATUS_FAILED, ScrapeJob.STATUS_CANCELLED)
 _CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 
 DEFAULT_DAYS_FAILED = 7
-DEFAULT_DAYS_COMPLETED = 90
+DEFAULT_DAYS_COMPLETED = 30
 DEFAULT_BATCH_SIZE = 500
 
 _THREAD_PREFIX = "job-"
+
+# [railway-db-offload P2] FM key layout for checkpoint archives. One key per
+# job; the loader reads it back by job id.
+_ARCHIVE_KEY_FMT = "checkpoints/{job_id}-job-{job_id}.ndjson.gz"
+
+
+def _archive_enabled() -> bool:
+    return bool(getattr(settings, "RETENTION_ARCHIVE_ENABLED", True))
+
+
+def _archive_cap_bytes() -> int:
+    return int(getattr(settings, "RETENTION_ARCHIVE_CAP_MB", 200)) * 1024 * 1024
+
+
+def _fm_write(key: str, data: bytes) -> int:
+    from artifacts import write
+
+    return write(key, data)
+
+
+def _fm_read(key: str) -> bytes:
+    from artifacts import read
+
+    return read(key)
+
+
+def _json_value(v):
+    """JSON-safe row value. Postgres bytea arrives as memoryview/bytes —
+    tagged ``{"__b64__": hex}`` so the loader can rebuild the exact bytes;
+    everything else rides ``default=str``."""
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return {"__b64__": bytes(v).hex()}
+    if hasattr(v, "isoformat"):
+        return v.isoformat()
+    return v
+
+
+def _archive_thread(thread_id: str, cap_bytes: int) -> dict:
+    """Stream one thread's checkpoint trio rows to File-Master (NDJSON+gzip).
+
+    Returns ``{"archived": bool, "bytes": int, "rows": int, "skipped": str|None,
+    "error": str|None}``. The cap counts RAW payload bytes — gzip of NDJSON is
+    strictly smaller, so the compressed archive is always under cap when this
+    passes. Never raises: an FM outage is logged and reported, because the
+    purge that follows must proceed regardless.
+    """
+    result: dict = {
+        "archived": False, "bytes": 0, "rows": 0, "skipped": None, "error": None,
+    }
+    if not checkpoint_tables_present():
+        result["skipped"] = "tables_absent"
+        return result
+    buf = io.BytesIO()
+    total_raw = 0
+    rows = 0
+    with connection.cursor() as cur:
+        for table in ("checkpoint_blobs", "checkpoint_writes", "checkpoints"):
+            cur.execute(
+                f"SELECT * FROM {table} WHERE thread_id = %s",  # noqa: S608
+                [thread_id],
+            )
+            cols = [d[0] for d in cur.description]
+            while True:
+                batch = cur.fetchmany(500)
+                if not batch:
+                    break
+                for row in batch:
+                    line = json.dumps(
+                        {"table": table, "row": dict(zip(cols, map(_json_value, row)))},
+                        default=str,
+                    ) + "\n"
+                    encoded = line.encode("utf-8")
+                    total_raw += len(encoded)
+                    if total_raw > cap_bytes:
+                        result["skipped"] = "over_cap"
+                        result["bytes"] = total_raw
+                        return result
+                    rows += 1
+                    buf.write(encoded)
+    if rows == 0:
+        result["skipped"] = "empty"
+        return result
+    gz = gzip.compress(buf.getvalue())
+    try:
+        _fm_write(_ARCHIVE_KEY_FMT.format(job_id=_job_id_from_thread(thread_id)), gz)
+    except Exception as exc:
+        result["error"] = str(exc)[:300]
+        return result
+    result.update(archived=True, bytes=len(gz), rows=rows)
+    return result
+
+
+def _job_id_from_thread(thread_id: str) -> int | None:
+    try:
+        return int(thread_id.removeprefix(_THREAD_PREFIX))
+    except ValueError:
+        return None
+
+
+def _database_size_bytes() -> int:
+    with connection.cursor() as cur:
+        cur.execute("SELECT pg_database_size(current_database())")
+        return int(cur.fetchone()[0])
+
+
+def _vacuum_full_tables(cur, tables: list[str]) -> dict[str, int]:
+    """[railway-db-offload P1] ``VACUUM FULL`` each table, blobs first.
+
+    Reclaims the dead-tuple high-water mark that plain DELETE/autovacuum
+    never return (the reason the Railway volume sat at 40 GB after every
+    successful purge). Runs OUTSIDE any transaction — VACUUM refuses to run
+    inside one — and takes an exclusive table lock per table, so the caller
+    (``reclaim_checkpoint_space``) refuses to start while any non-terminal
+    job exists. Made a module function so the guard tests can stub it.
+    """
+    sizes: dict[str, int] = {}
+    for table in tables:
+        cur.execute(f"VACUUM FULL {table}")  # noqa: S608 -- reviewed DDL, no params
+        cur.execute(
+            "SELECT pg_total_relation_size(%s)", [f"public.{table}"]
+        )
+        sizes[table] = int(cur.fetchone()[0])
+        logger.info("reclaim: VACUUM FULL %s -> %d bytes", table, sizes[table])
+    return sizes
 
 
 def _thread_id(job_id: int) -> str:
@@ -215,6 +355,7 @@ def _dry_run_report(
         "sessionlog_rows": SessionLog.objects.filter(job_id__in=job_ids).count(),
         "toolcalllog_rows": ToolCallLog.objects.filter(job_id__in=job_ids).count(),
         "step_rows": Step.objects.filter(job_id__in=job_ids).count(),
+        "database_size_bytes": _database_size_bytes(),
         "beat": _beat_entry_report(),
     }
     if job_ids and checkpoint_tables_present():
@@ -251,6 +392,14 @@ def purge_retention(
         "sessionlog_rows_purged": 0,
         "toolcalllog_rows_purged": 0,
         "step_rows_purged": 0,
+        "database_size_bytes": _database_size_bytes(),
+        "archives": {
+            "disabled": not _archive_enabled(),
+            "jobs_archived": 0,
+            "jobs_skipped_over_cap": 0,
+            "jobs_failed": 0,
+            "bytes": 0,
+        },
         "beat": _beat_entry_report(),
     }
 
@@ -263,6 +412,31 @@ def purge_retention(
         with transaction.atomic():
             if tables_present:
                 threads = [_thread_id(i) for i in job_ids]
+                # [railway-db-offload P2 / D1] Failed jobs only, and strictly
+                # BEFORE the delete that would erase the rows being archived.
+                if _archive_enabled():
+                    failed_ids = list(
+                        ScrapeJob.objects.filter(
+                            id__in=job_ids, status__in=_PURGEABLE_FAILED_GROUP
+                        ).values_list("id", flat=True)
+                    )
+                    for jid in failed_ids:
+                        res = _archive_thread(_thread_id(jid), _archive_cap_bytes())
+                        if res["archived"]:
+                            report["archives"]["jobs_archived"] += 1
+                            report["archives"]["bytes"] += res["bytes"]
+                        elif res["error"]:
+                            report["archives"]["jobs_failed"] += 1
+                            logger.warning(
+                                "retention: archive job %d failed (purging anyway): %s",
+                                jid, res["error"],
+                            )
+                        elif res["skipped"] == "over_cap":
+                            report["archives"]["jobs_skipped_over_cap"] += 1
+                            logger.info(
+                                "retention: archive job %d skipped (over cap) — "
+                                "purging unarchived", jid,
+                            )
                 report["checkpoint_rows_purged"] += sum(
                     _delete_checkpoint_threads(threads).values()
                 )

@@ -698,3 +698,62 @@ concurred, code-verified risk assessment.
   (prune bug, flag full), 725 FAILED (quality gate, flag full, 450 good
   rows preserved). Next: restart celery-worker → dispatch 726 → expect
   first COMPLETED (~450 rows + full flag).
+
+## Row 83 — 2026-11-11 — railway-db-offload P0/P2/P3 implemented (user-approved mid-wave)
+- User: "you can proceed with the railway plan" — decisions D1 failed-only
+  archive / D2 completed 30d / D3 I run the reclaim / D4 FM ~15 GB approved
+  (AskUserQuestion, all recommended). Plan doc
+  docs/plans/railway-db-offload-plan.md §5 updated with the decisions.
+- Implemented (TDD, tests/test_retention_archive.py 12 tests RED→GREEN +
+  wave-35 suite):
+  - P2 archive-on-purge (retention.py): failed/cancelled jobs stream their
+    checkpoint trio to FM as NDJSON+gzip (checkpoints/{id}-job-{id}.ndjson.gz)
+    STRICTLY BEFORE `_delete_checkpoint_threads` in the same batch; bytea
+    tagged {"__b64__": hex}; cap 200 MB on RAW bytes (gzip strictly smaller =
+    conservative); kill switch RETENTION_ARCHIVE_ENABLED; FM failure logs +
+    purges anyway; completed jobs purge unarchived (D1 — outputs already in
+    FM). Report block report["archives"] + database_size_bytes in live AND
+    dry-run reports (P3 trend line).
+  - Loader: manage.py load_checkpoint_archive <job_id> [--replace] —
+    reinserts with thread_id preserved; refuses to clobber existing rows.
+  - P0: manage.py pg_size_report — SELECT-only per-table bytes
+    (total/heap/toast) + n_dead_tup + database size (the 2026-09-16 console
+    death was unbounded DELETE; this command is read-only by construction).
+  - P1 guard: manage.py reclaim_checkpoint_space — refuses while any
+    non-terminal job exists (incl. parked statuses), then _vacuum_full_tables
+    blobs-first outside any transaction; module-level helper so tests stub it.
+  - D2: RETENTION_DAYS_COMPLETED default 90→30 (+ retention.DEFAULT_DAYS_COMPLETED);
+    wave-35 pin test_default_windows updated in the SAME commit (wave-51 rule).
+- Gotchas hit: from-import binding — commands import _fm_read/_vacuum_full_tables
+  directly so tests must patch the COMMAND module (loader fixed to route via
+  ret._fm_read); _ARCHIVE_KEY_FMT.format duplicate kwarg SyntaxError; mocked
+  vacuum returning None → `or {}` in the report path.
+- Gate: gate **6,039P / 2S / 1XF, PYTEST_EXIT=0 (27:26; 726 execution overlapped)**, ruff clean. Deploy-gated follow-ups: backfill purge +
+  VACUUM FULL window on Railway (post wave-72 merge, /jobs/ quiet), volume
+  resize guidance after metrics drop. Note: worker restart still pending for
+  726 (job running) — new retention code goes live with that restart.
+
+## Row 84 — 2026-11-11 — wave-72 e2e #5: JOB 726 COMPLETED — the mandate's local e2e VALIDATED
+- **completed | 491 rows | fields_unavailable=['availability','currency',
+  'price'] | disclosure "[PRICE-GATE] 491/491 row(s) retained at a zero or
+  null price — disclosed, not counted as priced"** — the first COMPLETED of
+  the campaign (721 cancelled infra, 722/723/724/725 FAILED each catching
+  one real design failure: floor vocabulary n=2, tested-boolean semantics,
+  sibling evidence, exhaustion-arm empirical declaration, prune judge,
+  quality-gate judge).
+- Chain on 726: declare fired at the PASS window 22:48:32 (verdict PASS,
+  retry 2 — evidence-gated arm this time, all three columns covered) →
+  field_confirmation done → execution running 22:50 → 491 rows inside the
+  3000s budget → quality gate PASSED on commit-8 code (worker restarted
+  pre-dispatch) → COMPLETED with the disclosure, not counted as priced.
+- UI verified (standing rule, scratch/w72ui726_shots/): VERIFY_RESULT PASS —
+  deep-link chips render asked fields, amber n/a pills on exactly the
+  declared three with correct tooltips + computed styles; intake library
+  row "3 n/a"; /jobs/ card **"491 items · 3 n/a · COMPLETED"** (screenshot
+  jobs726_card_2x.png — the whole mandate in one card).
+- Honesty notes: 491 rows is search_term seed/budget-bounded scope (same
+  replay family as 725's 450; not full-site). The PRICE-GATE disclosure
+  lives in error_message by design (disclosure channel, not an error).
+- Wave-72 e2e chain: **VALIDATED end-to-end.** Remaining: EB push of
+  17f83cc..HEAD (user-gated) + Railway env cleanup of
+  SCRAPER_FIELD_UNAVAIL_EXEMPT post-merge.
