@@ -160,9 +160,19 @@ class TestConsumerSeams:
         src = open(os.path.join(
             ROOT, "webapp", "agents", "nodes", "run_execution.py"
         )).read()
-        assert src.count("union_output_fields(") >= 4, (
-            "run_execution must pass the two-vocabulary union at the dispatch/"
-            "prune/quality-gate seams (round-2 B2 caller rows)"
+        # [wave-72 e2e #5] The judge seams (prune + F9 quality gate) consume
+        # the union via _prune_check_fields (union → core fallback →
+        # declared-unavailable subtracted) — a declared-unavailable field
+        # must never judge a row. The union itself still lives inside that
+        # helper, so the two-vocabulary contract holds end-to-end.
+        assert src.count("_prune_check_fields(state)") >= 3, (
+            "run_execution must judge post-run gates by the judgable set at "
+            "all three seams (two _run_in_process lanes + bs-lane quality "
+            "gate)"
+        )
+        assert src.count("union_output_fields(") >= 1, (
+            "the two-vocabulary union must remain the base of the judgable "
+            "set (round-2 B2 caller rows)"
         )
 
     def test_route_after_testing_uses_union(self):

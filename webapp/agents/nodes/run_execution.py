@@ -1846,7 +1846,9 @@ def run_execution(state: ScrapeState, config: RunnableConfig | None = None) -> d
             input_mode=input_mode,
             # [wave-36 B1] two-vocabulary union — the scraper emits both key
             # sets pre-rename.
-            target_fields=union_output_fields(state),
+            # [wave-72 e2e #5] judge post-run gates by the judgable set
+            # (union → core fallback → declared-unavailable subtracted).
+            target_fields=_prune_check_fields(state),
             seed_urls=state.get("input_urls"),
             job_url=str((state or {}).get("url") or ""),
             item_budget_seconds=_clamped_item,
@@ -1857,7 +1859,9 @@ def run_execution(state: ScrapeState, config: RunnableConfig | None = None) -> d
         env_overrides={**_stealth_env(state), **_ckpt_reuse_env},
         listing_url_env=_listing_url_env,
         input_mode=input_mode,
-        target_fields=union_output_fields(state),
+        # [wave-72 e2e #5] judge post-run gates by the judgable set
+        # (union → core fallback → declared-unavailable subtracted).
+        target_fields=_prune_check_fields(state),
         seed_urls=state.get("input_urls"),
         job_url=str((state or {}).get("url") or ""),
         item_budget_seconds=_clamped_item,
@@ -2784,7 +2788,9 @@ def _run_via_browser_service(
         # F9 quality gate (nav modes): collapse-level failure rates -> FAILED
         _q = _extraction_quality_gate(
             output_file, state.get("input_mode", ""), result.get("product_count", 0),
-            target_fields=union_output_fields(state),
+            # [wave-72 e2e #5] judge post-run gates by the judgable set
+            # (union → core fallback → declared-unavailable subtracted).
+            target_fields=_prune_check_fields(state),
         )
         if _q:
             # [wave-19 T1.9] Name the myhouse class when it fires: a collapsed
@@ -3517,6 +3523,11 @@ def _extraction_quality_gate(
     ('' when the gate passes).
     """
     if input_mode not in ("navigation", "list_page", "search_term"):
+        return ""
+    if target_fields is not None and not target_fields:
+        # [wave-72 e2e #5, job 725] EXPLICIT empty = every judgable field is
+        # declared unavailable — skip, never the price-requiring fallback
+        # (unjudgeable is not collapse).
         return ""
     try:
         # The user's requested set IS the contract when present (job-9: a

@@ -658,3 +658,43 @@ concurred, code-verified risk assessment.
   subtract declared-unavailable); explicit-empty check-set skips the prune;
   F15 default predicate unchanged. RED 9 → GREEN 9, pins 15 green,
   gate 6,020P EXIT=0 ruff-clean (tests/ + webapp/tests/).
+
+## Row 82 — 2026-11-11 — wave-72 e2e #5 (job 725 truesociety) + quality-gate RCA
+- Claim: commit 7 held (all 450 execution rows survived the prune,
+  pruned_empty_records untouched); the SECOND post-run judge — the F9
+  `_extraction_quality_gate` — then failed the job on the same root:
+  post-run judges must subtract declared-unavailable fields.
+- Evidence: 725 arc identical ladder to 724 + one extra targeted-fix window
+  (severity-force at retry 2), declare fired at the exhausted window
+  20:09:40 (all three dead columns — commit-6 empirical arm, by design);
+  PASS 0.95 → field_confirmation skip → execution: 450 rows appended inside
+  the 3000s graceful budget (duration 3007.61, stop=budget, failed_products
+  =0), rows title/brand/sku/description populated, declared three "" by
+  contract (FM output_2026-11-11_143941_976979_69545.json row 0 verified).
+  Gate fired "450/450 processed items lacked core fields (0 good)": its
+  call sites pass `union_output_fields(state)` = [] for a job that
+  requested nothing → `good_fields=None` → `_item_has_core_field`
+  (wave-50 price-requiring predicate) → 0 good on a price-less site. Job
+  FAILED but product_count=450 preserved (honest).
+- Fix (commit 8): gate gets explicit-empty skip (`target_fields=[]` →
+  "" — unjudgeable is not collapse); the three state-bearing call sites
+  (:1851/:1864 `_run_in_process` lanes, :2793 bs-lane) now pass
+  `_prune_check_fields(state)` — the SAME judgable set the prune uses
+  (union → registry-core fallback → declared subtracted). None-fallback
+  predicate unchanged (prod-330/335/337 classes still fire). RED 3 →
+  GREEN 8 (test_wave72_quality_gate_declared.py; registry core includes
+  url/src_url → 725 judgable set = title+url+src_url; wiring test counts
+  3 sites via importlib.import_module — `from agents.nodes import
+  run_execution` yields the rebound node FUNCTION, not the module).
+- Pin updated in the SAME commit (wave-51 rule): the gate caught
+  test_wave36_consumer_contract.test_run_execution_uses_union asserting the
+  raw-union contract (count >= 4) that this fix intentionally replaces —
+  rewritten to pin the NEW seam contract (_prune_check_fields(state) >= 3 +
+  union still the base >= 1). Suites 62/62. FULL gate re-run after the pin
+  (first run -x-stopped at 3,928 on the stale pin; note PYTEST_EXIT is now
+  captured via PIPESTATUS — the earlier "EXIT=0" lines were tail's status).
+- Gate: **6,026P / 2S / 1XF, PYTEST_EXIT=0 (17:19)**, ruff clean. Job dispositions honest: 721 cancelled (infra),
+  722/723 FAILED (flag stamped, union incomplete pre-commit-6), 724 FAILED
+  (prune bug, flag full), 725 FAILED (quality gate, flag full, 450 good
+  rows preserved). Next: restart celery-worker → dispatch 726 → expect
+  first COMPLETED (~450 rows + full flag).
