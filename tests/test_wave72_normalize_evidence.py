@@ -267,6 +267,141 @@ class TestProbeFloor:
         assert rat._field_documented_unavailable(state, "price")
 
 
+class TestSiblingCoherentEvidence:
+    """[wave-72 e2e #2, local 722] One probe set, per-field notes ellipsis.
+
+    The REAL 722 analyzer verified five not-available fields on the SAME 4
+    named PDPs but wrote the sample identities into only SOME entries'
+    notes — currency/original_price notes carry the quantified claim
+    ("Verified on 4 products: no currency symbol ...") without repeating
+    the codes. The per-field floor (correctly) rejects them: idents=0.
+    The analysis-level evidence is honest — a SIBLING entry names >=3
+    codes — so the field inherits it. A lazy analysis has no code-bearing
+    sibling, so the lazy-prose pin still holds.
+    """
+
+    # Verbatim from the real 722 artifact (FM scrapers/truesociety-com/
+    # analysis/product_analysis.json).
+    REAL_722_PRICE_NOTES = (
+        "NOT AVAILABLE — verified on 4 distinct products: ML2010 "
+        "(martina-liana/ml2010), Winona (all-who-wander/winona), SY8407 "
+        "(stella-york/sy8407), LE1503 (martina-liana-luxe/le1503). On all "
+        "4: zero '$' matches in visible text, zero 'price'/'MSRP'/"
+        "'starting at' strings, zero elements matching [class*='price']"
+    )
+    REAL_722_CURRENCY_NOTES = (
+        "NOT AVAILABLE — no price means no currency. Verified on 4 "
+        "products: no currency symbol or ISO code anywhere in the product "
+        "content. Emit empty string."
+    )
+    LAZY_SIBLING_NOTES = (
+        "NOT AVAILABLE — checked everywhere, nothing. Catalog publishes no "
+        "prices."
+    )
+
+    def _analysis(self, currency_notes: str, sibling_notes: str,
+                   sibling_selector: str | None = None) -> dict:
+        return {
+            "fields": {
+                "price": {
+                    "method": "none" if not sibling_selector else "css",
+                    "selector": sibling_selector,
+                    "tested": True,
+                    "available": False,
+                    "notes": sibling_notes,
+                },
+                "currency": {
+                    "method": "none",
+                    "selector": None,
+                    "tested": True,
+                    "available": False,
+                    "notes": currency_notes,
+                },
+            },
+        }
+
+    def _documented(self, analysis: dict, field: str = "currency") -> bool:
+        return rat._field_documented_unavailable(
+            {"content_analysis": analysis, "page_type": "product"}, field
+        )
+
+    def test_real_722_currency_inherits_sibling_evidence(self):
+        analysis = self._analysis(
+            self.REAL_722_CURRENCY_NOTES, self.REAL_722_PRICE_NOTES
+        )
+        assert self._documented(analysis) is True
+
+    def test_weak_notes_without_code_bearing_sibling_fail(self):
+        """The sibling requirement is what keeps lazy prose out: no
+        code-bearing sibling → the quantified-but-anonymous claim stays
+        unproven."""
+        analysis = self._analysis(
+            self.REAL_722_CURRENCY_NOTES, self.LAZY_SIBLING_NOTES
+        )
+        assert self._documented(analysis) is False
+
+    def test_solo_weak_entry_still_fails(self):
+        analysis = {
+            "fields": {
+                "currency": {
+                    "method": "none",
+                    "selector": None,
+                    "tested": True,
+                    "available": False,
+                    "notes": self.REAL_722_CURRENCY_NOTES,
+                },
+            },
+        }
+        assert self._documented(analysis) is False
+
+    def test_anchored_sibling_does_not_lend_evidence(self):
+        """A MAPPED sibling's named items are extraction targets, not probe
+        samples — its codes must not vouch for another field."""
+        analysis = self._analysis(
+            self.REAL_722_CURRENCY_NOTES, self.REAL_722_PRICE_NOTES,
+            sibling_selector=".price",
+        )
+        assert self._documented(analysis) is False
+
+    def test_unquantified_own_notes_do_not_inherit(self):
+        """The field's OWN notes must carry the quantified probe claim — a
+        bare 'none found' beside a strong sibling is not evidence."""
+        analysis = self._analysis(
+            "NOT AVAILABLE — none found.", self.REAL_722_PRICE_NOTES
+        )
+        assert self._documented(analysis) is False
+
+    def test_real_722_original_price_also_inherits(self):
+        original_price_notes = (
+            "NOT AVAILABLE — no current price exists, therefore no "
+            "compare-at price. Verified on 4 products: no "
+            ".compare-at-price, .was-price, <del>, <s> or strikethrough "
+            "price. Emit empty string."
+        )
+        analysis = {
+            "fields": {
+                "price": {
+                    "method": "none",
+                    "selector": None,
+                    "tested": True,
+                    "available": False,
+                    "notes": self.REAL_722_PRICE_NOTES,
+                },
+                "original_price": {
+                    "method": "none",
+                    "selector": None,
+                    "tested": True,
+                    "available": False,
+                    "notes": original_price_notes,
+                },
+            },
+        }
+        assert rat._field_documented_unavailable(
+            {"content_analysis": analysis, "page_type": "product"},
+            "original_price",
+        ) is True
+
+
 class TestAlwaysOn:
     """The env switch is GONE: unset must fire, "0" must not disable."""
 

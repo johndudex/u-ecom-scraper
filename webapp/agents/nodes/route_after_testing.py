@@ -148,6 +148,46 @@ _PROBE_CODE_TOKEN_RE = re.compile(
 _PROBE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_ .\-—–]{0,25}$")
 
 
+def _probe_quantified(notes: str) -> bool:
+    """The quantifier HALF of the probe floor: a contract-shaped count OR a
+    sentence carrying a probe verb AND a count (see _proven_probe_notes)."""
+    text = str(notes or "")
+    if not _PROBE_CONTRACT_COUNT_RE.search(text):
+        return any(
+            _PROBE_VERB_RE.search(sentence) and _PROBE_COUNT_RE.search(sentence)
+            for sentence in re.split(r"[.\n!?]", text)
+        )
+    return True
+
+
+def _sibling_probe_evidence(entries: dict, field: str) -> bool:
+    """[wave-72 e2e #2, local 722] Sibling-coherent sample evidence.
+
+    The REAL 722 analyzer verified five not-available fields on the SAME
+    4 named PDPs but wrote the sample identities into only SOME entries'
+    notes — currency/original_price carry the quantified claim without
+    repeating the codes. A SIBLING entry of the same analysis that passes
+    the FULL floor (anchor-free + quantifier + >=3 named idents) proves
+    the probe set was real and named; the field inherits it. A lazy
+    analysis has no code-bearing sibling, so the lazy-prose pin holds.
+    Anchor-free is required of the sibling: a MAPPED field's named items
+    are extraction targets, not probe samples.
+    """
+    for name, info in entries.items():
+        if name == field or not isinstance(info, dict):
+            continue
+        anchor = (
+            info.get("selector") or info.get("api_path")
+            or info.get("api_fallback_path") or info.get("jsonld_key")
+            or info.get("attribute") or ""
+        )
+        if str(anchor).strip():
+            continue
+        if _proven_probe_notes(str(info.get("notes") or "")):
+            return True
+    return False
+
+
 def _proven_probe_notes(notes: str) -> bool:
     """[wave-72] Deterministic floor for NOT-available evidence.
 
@@ -165,11 +205,7 @@ def _proven_probe_notes(notes: str) -> bool:
     text = str(notes or "")
     if not text.strip():
         return False
-    quantified = _PROBE_CONTRACT_COUNT_RE.search(text) or any(
-        _PROBE_VERB_RE.search(sentence) and _PROBE_COUNT_RE.search(sentence)
-        for sentence in re.split(r"[.\n!?]", text)
-    )
-    if not quantified:
+    if not _probe_quantified(text):
         return False
     idents = set()
     for segment in re.split(r"[,;]", text):
@@ -247,6 +283,15 @@ def _field_documented_unavailable(state: dict, field: str) -> bool:
     # artifact carries tested=true — commit-1's boolean disqualifier
     # rejected genuine evidence.]
     if _proven_probe_notes(str(info.get("notes") or "")):
+        return True
+    # [wave-72 e2e #2, local 722] Sibling-coherent evidence: the field's own
+    # notes carry a quantified probe claim (they are honest about WHAT was
+    # checked) and a sibling entry of the same analysis names the samples —
+    # one probe set, per-field notes ellipsis. The identity floor stays
+    # load-bearing AT THE ANALYSIS LEVEL.
+    if _probe_quantified(str(info.get("notes") or "")) and _sibling_probe_evidence(
+        entries, field
+    ):
         return True
     nav = analysis.get("not_available_fields")
     if isinstance(nav, dict):
