@@ -1434,8 +1434,12 @@ def _declare_unavailable_fields(state: dict, update: dict) -> list[str]:
     - the field is a JUDGED core column dead on every live row
       (``null_core_columns`` — the same predicate the finalize/partner
       stamps and the router gate read);
-    - the writer already spent a remap attempt on it
-      (``remediation_fields_seen`` — "one honest remap shot", P1-3);
+    - evidence gate, WINDOW-DEPENDENT: at EXHAUSTION the mandate's trigger
+      is empirical — every window spent, any dead core column declares
+      (wave-72 e2e #3: per-field evidence is stochastic across analyzer
+      runs). On an earlier PASS window the field needs one honest remap
+      attempt (``remediation_fields_seen``, P1-3) OR analyzer-documented
+      evidence (Path A);
     - live-row floor (P1-5): junk rows must not declare.
 
     Writes: state channel ``fields_unavailable`` (read-modify-write),
@@ -1495,11 +1499,25 @@ def _declare_unavailable_fields(state: dict, update: dict) -> list[str]:
         if _field_documented_unavailable(state, str(f))
     }
     existing = _declared_unavailable_set(state)
-    newly = [
-        str(f) for f in dead
-        if str(f) not in existing
-        and (str(f) in attempted or str(f) in documented)
-    ]
+    # [wave-72 e2e #3, local 723] AT EXHAUSTION the mandate's own trigger is
+    # EMPIRICAL — "if the field is really not available in any of the sample
+    # even after cycle 3": every remap window is spent, so any core column
+    # still dead on every live row IS unavailable. Evidence (attempted /
+    # documented) only ACCELERATES declaration on earlier PASS windows — the
+    # analyzer's per-field notes vocabulary is stochastic across runs (722:
+    # availability passed the floor, currency failed it; 723's fresh run was
+    # the exact reverse), so a per-field evidence requirement at exhaustion
+    # leaves a random dead column outside the union → severity force →
+    # exhausted-FAIL on a perfectly shippable PASS (the 1669 replay, fourth
+    # shape).
+    if exhausted:
+        newly = [str(f) for f in dead if str(f) not in existing]
+    else:
+        newly = [
+            str(f) for f in dead
+            if str(f) not in existing
+            and (str(f) in attempted or str(f) in documented)
+        ]
     if not newly:
         return []
     declared = sorted(existing | set(newly))

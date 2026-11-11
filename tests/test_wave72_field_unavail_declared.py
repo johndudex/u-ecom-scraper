@@ -206,9 +206,12 @@ class TestDeclarationTrigger:
         with mock_project_root(tmp_path):
             assert rat._declare_unavailable_fields(st, update) == []
 
-    def test_declares_only_remap_attempted_dead_columns(self, tmp_path):
-        """Two dead columns, only one remap-attempted → declare just that
-        one (the other stays veto-driving; fail-closed at the router)."""
+    def test_pass_selectivity_declares_only_evidenced_dead_columns(self, tmp_path):
+        """[wave-72 e2e #3] Per-field evidence selectivity lives on the
+        PASS-BEFORE-EXHAUSTION window: two dead columns, one remap-attempted
+        → declare just that one (the other stays veto-driving; fail-closed
+        at the router). At exhaustion BOTH declare — see
+        test_exhausted_declares_all_dead_columns_without_evidence."""
         rows = [
             {"title": f"Look {i}", "price": None, "availability": None,
              "currency": "USD",
@@ -219,7 +222,7 @@ class TestDeclarationTrigger:
         update: dict = {}
         st = _state(tmp_path, rows=rows, report=_pass_report(),
                     remediation_fields=["price"])
-        st["test_retry_count"] = rat.MAX_TEST_RETRIES
+        st["test_retry_count"] = 0
         with mock_project_root(tmp_path):
             assert rat._declare_unavailable_fields(st, update) == ["price"]
 
@@ -229,6 +232,52 @@ class TestDeclarationTrigger:
                     remediation_fields=["price"], declared=["price"])
         with mock_project_root(tmp_path):
             assert rat._declare_unavailable_fields(st, update) == []
+
+    def test_exhausted_declares_all_dead_columns_without_evidence(self, tmp_path):
+        """[wave-72 e2e #3 RED, local 723] At EXHAUSTION the mandate's own
+        trigger is EMPIRICAL: "if the field is really not available in any
+        of the sample even after cycle 3" — every remap window is spent, so
+        any core column still dead on every live row IS unavailable. The
+        evidence filter (attempted/documentd) applies only to the earlier
+        PASS windows: 723 died because its analyzer wrote floor-passing
+        notes for currency but NOT availability (722's run was the exact
+        reverse — the vocabulary is stochastic), leaving availability
+        outside the union → severity force → exhausted-FAIL on a PASS."""
+        rows = [
+            {"title": f"Look {i}", "price": None, "availability": None,
+             "currency": "USD",
+             "url": f"https://truesociety.com/products/look-{i}",
+             "src_url": "https://truesociety.com/collections/bridal"}
+            for i in range(1, 5)
+        ]
+        update: dict = {}
+        st = _state(tmp_path, rows=rows, report=_pass_report(),
+                    remediation_fields=[])
+        st["test_retry_count"] = rat.MAX_TEST_RETRIES
+        with mock_project_root(tmp_path):
+            newly = rat._declare_unavailable_fields(st, update)
+        assert sorted(newly) == ["availability", "price"]
+        assert sorted(update["fields_unavailable"]) == [
+            "availability", "price"
+        ]
+
+    def test_pass_before_exhaustion_still_requires_evidence(self, tmp_path):
+        """The evidence filter SURVIVES on the mid-ladder PASS windows — a
+        fixable mapping bug (no honest remap shot yet, no analyzer proof)
+        must not declare there (the original P1-3 rationale)."""
+        rows = [
+            {"title": f"Look {i}", "price": None, "availability": None,
+             "currency": "USD",
+             "url": f"https://truesociety.com/products/look-{i}",
+             "src_url": "https://truesociety.com/collections/bridal"}
+            for i in range(1, 5)
+        ]
+        update: dict = {}
+        st = _state(tmp_path, rows=rows, report=_pass_report(),
+                    remediation_fields=["price"])
+        st["test_retry_count"] = 0
+        with mock_project_root(tmp_path):
+            assert rat._declare_unavailable_fields(st, update) == ["price"]
 
     def test_documented_evidence_declares_without_remap(self, tmp_path):
         """[wave-72 Path A RED] The analyzer PROVED the field unavailable
