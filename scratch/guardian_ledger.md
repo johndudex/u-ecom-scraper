@@ -642,3 +642,19 @@ concurred, code-verified risk assessment.
 - **Fix (the mandate's own words are the spec)**: "if the field is really not available in any of the sample **even after cycle 3**" — at EXHAUSTION the trigger is EMPIRICAL, not evidence-conditional: every remap window is spent, any judged-core column still dead on every live row IS unavailable → declare. Evidence (remediation-attempted OR analyzer-documented) remains the gate ONLY on earlier PASS windows (a fixable mapping bug must not declare mid-ladder — P1-3 rationale intact). `_declare_unavailable_fields` split: `if exhausted: newly = dead − existing; else: dead − existing − (attempted ∪ documented)`.
 - **Tests (wave-51 same-commit pins)**: NEW test_exhausted_declares_all_dead_columns_without_evidence (RED first — 2 dead columns, zero evidence, exhausted → both declare); NEW test_pass_before_exhaustion_still_requires_evidence (mid-ladder PASS + one attempted → only it declares); REWRITTEN test_declares_only_remap_attempted_dead_columns → test_pass_selectivity_... (old semantics now pinned on the PASS window, retry 0). Suites 57/57, full gate 6,011P.
 - **State of the wave**: commits 1-6 landed (17f83cc, 8aabbae, 79f378f, 6e3a1c1, 347a6d2, commit-6). Three fresh e2es (721/722/723) each caught a REAL design failure the fixtures missed: vocabulary n=2, analyzer tested=true semantics + Path-A gap, sibling evidence, and now the exhaustion evidence-gate. Next: restart celery-worker (load commit-6 code), wipe scrapers/truesociety-com/, fire 724 — the decisive run: at the first exhausted-or-evidenced PASS the union covers ALL dead columns → main PASS arm → field_confirmation → run_execution → COMPLETED + rows + full flag.
+
+## Row 81 — 2026-11-11 — wave-72 e2e #4 (job 724 truesociety replay) + prune RCA
+- Claim: the field-unavailable chain fires END-TO-END in-graph; execution rows
+  were destroyed post-run by prune_empty_records — root-caused and fixed.
+- Evidence: 15:43:12 declare-unavailable(3 fields)/union exemption/PASS 0.95/
+  field_confirmation→execution dispatch (worker logs, same tick); graceful
+  budget flush at 3003s (exec_time_budget stop reason, wave-63 worked); 473
+  rows appended, failed_products=0; output metadata pruned_empty_records=473;
+  empirical shell test: the same prune removed 10/10 tester-certified rows —
+  job requested nothing (union=[]) → wave-50 soup fallback (no `title`) →
+  rows judged by the DECLARED-UNAVAILABLE fields ("" on every row by
+  contract). PDPs render fine pre/post run (h1+og:title live probes).
+- Fix (commit 7): _prune_check_fields (union → core_judged_set fallback →
+  subtract declared-unavailable); explicit-empty check-set skips the prune;
+  F15 default predicate unchanged. RED 9 → GREEN 9, pins 15 green,
+  gate 6,020P EXIT=0 ruff-clean (tests/ + webapp/tests/).

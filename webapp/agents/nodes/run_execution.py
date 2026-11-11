@@ -2759,11 +2759,16 @@ def _run_via_browser_service(
             str((state or {}).get("input_mode") or ""),
         )
         try:
-            _pruned = prune_empty_records(
-                output_file, union_output_fields(state) or None
-            )
-            if _pruned:
-                logger.info("run_execution: pruned %d empty records", _pruned)
+            _check_fields = _prune_check_fields(state or {})
+            if _check_fields:
+                _pruned = prune_empty_records(output_file, _check_fields)
+                if _pruned:
+                    logger.info("run_execution: pruned %d empty records", _pruned)
+            else:
+                logger.info(
+                    "run_execution: prune skipped — every judgable field is "
+                    "declared unavailable (unjudgeable is not noise)"
+                )
         except Exception as exc:
             logger.warning("run_execution: prune step: %s", exc)
         # [A3] normalize formatted price strings ("$17.00") to numerics so the
@@ -2960,12 +2965,64 @@ def _substantive_item_count(path: str, fields: list[str] | None = None) -> int:
         return 0
 
 
+def _prune_check_fields(state: dict) -> list[str]:
+    """[wave-72 e2e #4, job 724] The row-prune's judgable field set.
+
+    724 (truesociety, the 1669 flagship replay): the graph declared
+    ``price/availability/currency`` unavailable, PASSED, shipped execution;
+    the draft scraped 473 products inside its 3000s budget (graceful
+    budget stop + flush — wave-63 worked) and ``prune_empty_records``
+    removed EVERY row. The job requested nothing (union empty) so the
+    prune judged rows by the content-type-blind wave-50 soup — no
+    ``title`` in it — and its remaining members are exactly the fields
+    the site declared unavailable ("" on every row BY CONTRACT). The same
+    prune empirically removed 10/10 of the tester-certified rows.
+
+    Judgable set = the requested union; when the job requested nothing,
+    the content-type core (``core_judged_set`` — the router's own
+    accessor in ``_effective_missing_core``) replaces the soup. A
+    declared-unavailable field NEVER judges a row: it is legitimately
+    empty on every row — that is what the declaration MEANS. An empty
+    result (every judgable field declared) makes the caller skip the
+    prune: unjudgeable is not noise. The F15 default predicate
+    (``prune_empty_records(file, None)`` → soup, title-only rows are
+    junk) is unchanged for direct callers.
+    """
+    fields = union_output_fields(state)
+    if not fields:
+        try:
+            from src.field_mapping import core_judged_set
+
+            cfg = state.get("content_type_config") or {}
+            fields = core_judged_set(
+                None,
+                (state.get("page_type") or "product").lower(),
+                cfg.get("core_field_names") if isinstance(cfg, dict) else None,
+            )
+        except Exception:
+            fields = []
+    try:
+        from agents.nodes.route_after_testing import _declared_unavailable_set
+
+        declared = _declared_unavailable_set(state)
+    except Exception:
+        declared = set()
+    if declared:
+        fields = [f for f in fields if str(f) not in declared]
+    return fields
+
+
 def prune_empty_records(output_file: str, target_fields: list[str] | None = None) -> int:
     """Row-level dilution guard (job-10 lesson): records carrying NONE of the
     requested (or core) fields are discovery noise (delivery pseudo-SKUs, soft
     404s) — PRUNE, not fail (sparse is honest for some content types: optional
     salaries, OOS prices; those rows carry at least one field and survive).
-    Applied post-run, zero LLM cost. Returns rows removed."""
+    Applied post-run, zero LLM cost. Returns rows removed.
+
+    [wave-72 e2e #4, job 724] ``target_fields=[]`` (explicit empty) returns 0
+    WITHOUT the fallback: every judgable field was declared unavailable, so
+    row emptiness is UNJUDGEABLE, not noise. ``None`` keeps the F15 default
+    predicate (see ``_prune_check_fields`` for the production caller)."""
     import json as _json
     import os as _os
 
@@ -2981,8 +3038,12 @@ def prune_empty_records(output_file: str, target_fields: list[str] | None = None
     if not isinstance(data, dict):
         return 0
     fields = None
-    if target_fields:
+    if target_fields is not None:
         fields = [f for f in target_fields if isinstance(f, str)]
+        if not fields:
+            # [wave-72 e2e #4, job 724] EXPLICIT empty = every judgable field
+            # is declared unavailable — skip, never the fallback soup.
+            return 0
     if not fields:
         try:
             from src.content_types import output_filter_fields
