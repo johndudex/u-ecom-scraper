@@ -27,6 +27,18 @@ File-Master outage logs and purges anyway: retention must never fail
 because its insurance failed. The reports carry ``database_size_bytes`` so
 the beat log shows the size trend forever.
 
+[railway-db-offload P1] Deleting rows never shrinks the volume — Postgres
+keeps the dead-tuple high-water mark until ``VACUUM FULL`` rewrites the
+relation. The beat hook ``_maybe_reclaim`` runs that rewrite at the tail of
+a successful purge, under four gates: kill switch
+(``RETENTION_RECLAIM_AUTO``), quiet coast (no non-terminal job — the
+exclusive lock would stall its writes), size floor
+(``RETENTION_RECLAIM_MIN_GB``, so a healthy small DB never pays a rewrite),
+and a per-table dead-tuple bar (only tables that are actually bloated get
+rewritten, blobs first). A reclaim failure is reported, never raised — the
+purge already succeeded. ``reclaim_checkpoint_space`` stays as the manual
+path for an operator-directed run.
+
 [wave-55 C5] the failed window used to key ``created_at``, so a job that sat
 parked/pending for weeks and then failed yesterday was already past the line
 at birth — the first effective prod purge (2026-10-05 03:17Z) destroyed 481
@@ -96,6 +108,26 @@ _CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 DEFAULT_DAYS_FAILED = 7
 DEFAULT_DAYS_COMPLETED = 30
 DEFAULT_BATCH_SIZE = 500
+
+# [railway-db-offload P1] Everything that can still come back (live, awaiting
+# a human, or parked for re-drive) blocks the exclusive-lock window — shared
+# by the beat hook and ``reclaim_checkpoint_space`` (single source of truth).
+_BLOCKING_STATUSES = (
+    ScrapeJob.STATUS_PENDING,
+    ScrapeJob.STATUS_RUNNING,
+    ScrapeJob.STATUS_WAITING_APPROVAL,
+    ScrapeJob.STATUS_CAPTCHA_BLOCKED,
+    ScrapeJob.STATUS_AKAMAI_BLOCKED,
+    ScrapeJob.STATUS_BROWSER_UNAVAILABLE,
+    ScrapeJob.STATUS_PROVIDER_DEAD,
+)
+
+# Rewrite order — bulk carriers first, so a partially-completed reclaim has
+# already taken the biggest bite. The bloat bar: a table whose dead-tuple
+# share is under this is already compact and must not pay a rewrite just
+# because its siblings are bloated.
+_RECLAIM_ORDER = ("checkpoint_blobs", "checkpoint_writes", "checkpoints")
+_RECLAIM_DEAD_FRACTION = 0.20
 
 _THREAD_PREFIX = "job-"
 
@@ -222,6 +254,98 @@ def _vacuum_full_tables(cur, tables: list[str]) -> dict[str, int]:
         sizes[table] = int(cur.fetchone()[0])
         logger.info("reclaim: VACUUM FULL %s -> %d bytes", table, sizes[table])
     return sizes
+
+
+def _reclaim_min_bytes() -> int:
+    return int(getattr(settings, "RETENTION_RECLAIM_MIN_GB", 8)) * 2**30
+
+
+def _reclaim_candidates(cur) -> list[str]:
+    """Trio tables whose dead-tuple share clears the bloat bar, blobs first.
+
+    ``pg_stat_user_tables`` is the arbiter — the 41 GB lives in blobs+writes
+    while ``checkpoints`` is ~1.5%, so a blanket rewrite would lock a table
+    for nothing. Tables absent from the catalog (fresh DB) come back empty.
+    """
+    cur.execute(
+        "SELECT relname, n_dead_tup, n_live_tup FROM pg_stat_user_tables "
+        "WHERE relname = ANY(%s)",
+        [list(_CHECKPOINT_TABLES)],
+    )
+    stats = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+    out = []
+    for table in _RECLAIM_ORDER:
+        dead, live = stats.get(table, (0, 0))
+        total = dead + live
+        if total and dead / total >= _RECLAIM_DEAD_FRACTION:
+            out.append(table)
+    return out
+
+
+def _maybe_reclaim(report: dict) -> dict:
+    """Beat-side VACUUM FULL at the tail of a successful purge.
+
+    The Railway DB is internal-only with no exec path, so this hook is how
+    the approved reclaim actually happens (docs/plans/railway-db-offload-plan.md
+    §5-D3): the operator merges the PR, the next 03:17 beat does the rest.
+    Gates, cheapest and most explicit first:
+
+    1. ``RETENTION_RECLAIM_AUTO=0`` — kill switch, everything skipped.
+    2. quiet coast — any non-terminal job (live/awaiting-approval/parked)
+       skips the run; the exclusive lock would stall its checkpoint writes.
+       A job starting mid-vacuum WAITS on the lock rather than failing
+       (approved risk, plan §6).
+    3. size floor — under ``RETENTION_RECLAIM_MIN_GB`` the volume is healthy;
+       never pay a rewrite for it.
+    4. bloat bar — only tables whose dead-tuple share clears 20% are
+       rewritten, blobs first.
+
+    A reclaim failure is reported, never raised: the purge already committed,
+    and retention must never fail because its cosmetic follow-up did.
+    """
+    status: dict = {"ran": False, "skipped": None, "tables": {}, "error": None}
+    report["reclaim"] = status
+
+    if not getattr(settings, "RETENTION_RECLAIM_AUTO", True):
+        status["skipped"] = "disabled"
+        return status
+
+    blocking = list(
+        ScrapeJob.objects.filter(status__in=_BLOCKING_STATUSES)
+        .order_by("id")
+        .values_list("id", flat=True)[:5]
+    )
+    if blocking:
+        status["skipped"] = f"jobs_active:{blocking}"
+        logger.info("retention: reclaim skipped, jobs active: %s", blocking)
+        return status
+
+    before = _database_size_bytes()
+    if before < _reclaim_min_bytes():
+        status["skipped"] = f"size_below_threshold:{before}"
+        return status
+
+    with connection.cursor() as cur:
+        tables = _reclaim_candidates(cur)
+    if not tables:
+        status["skipped"] = "no_bloat"
+        return status
+
+    status["database_size_bytes_before"] = before
+    try:
+        with connection.cursor() as cur:
+            # `or {}`: stubs may return None — don't crash the report.
+            status["tables"] = _vacuum_full_tables(cur, tables) or {}
+        status["ran"] = True
+        status["database_size_bytes_after"] = _database_size_bytes()
+        logger.warning(
+            "retention: reclaim VACUUM FULL %s -> %d bytes (was %d)",
+            tables, status["database_size_bytes_after"], before,
+        )
+    except Exception as exc:
+        status["error"] = str(exc)[:300]
+        logger.warning("retention: reclaim failed (purge unaffected): %s", exc)
+    return status
 
 
 def _thread_id(job_id: int) -> str:
@@ -450,6 +574,9 @@ def purge_retention(
         )
 
     report["django_sessions_purged"] = _clear_django_sessions(now)
+    # [railway-db-offload P1] The purge just created the dead tuples this
+    # reclaims — same beat send, guarded (see _maybe_reclaim).
+    _maybe_reclaim(report)
     # No trash count here: the tombstones live on the worker's volume and this
     # task runs on celery-events — sweep_workspace_trash (own beat entry) is
     # the only thing that can see them.

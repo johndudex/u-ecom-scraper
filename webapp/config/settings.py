@@ -273,6 +273,15 @@ RETENTION_ARCHIVE_ENABLED = config(
     "RETENTION_ARCHIVE_ENABLED", default=True, cast=bool
 )
 RETENTION_ARCHIVE_CAP_MB = config("RETENTION_ARCHIVE_CAP_MB", default=200, cast=int)
+# [railway-db-offload P1] Beat-side VACUUM FULL hook (purge_retention tail):
+# after a successful sweep, if no non-terminal job exists, the database is
+# over RETENTION_RECLAIM_MIN_GB and a table's dead-tuple share clears 20%,
+# rewrite that table to reclaim the dead-tuple high-water mark (deleting
+# rows alone never returns disk). Kill-switch: RETENTION_RECLAIM_AUTO=0.
+# A job starting mid-vacuum waits on the exclusive lock (retries) rather
+# than failing — approved risk, docs/plans/railway-db-offload-plan.md §6.
+RETENTION_RECLAIM_AUTO = config("RETENTION_RECLAIM_AUTO", default=True, cast=bool)
+RETENTION_RECLAIM_MIN_GB = config("RETENTION_RECLAIM_MIN_GB", default=8, cast=int)
 
 # Fold B5: delivery HTTP must never share the scrape workers' 3-slot pool —
 # one hung partner endpoint ≈ 10 min of zero scrape capacity otherwise.

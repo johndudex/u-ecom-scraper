@@ -5590,9 +5590,12 @@ def purge_retention() -> dict:
 
     Purges langgraph checkpoint rows + SessionLog/ToolCallLog/Step for
     failed/cancelled jobs past RETENTION_DAYS_FAILED (default 7) and
-    completed jobs past RETENTION_DAYS_COMPLETED (default 90), and folds in
+    completed jobs past RETENTION_DAYS_COMPLETED (default 30), and folds in
     expired django_session cleanup. Never touches parked/live statuses —
     resumable jobs need their checkpoints (see scraper/retention.py).
+    [railway-db-offload P1] A successful live sweep also attempts the
+    guarded VACUUM FULL reclaim (retention._maybe_reclaim) in the same
+    report.
 
     Workspace tombstones are swept by the separate ``sweep-workspace-trash``
     beat entry (scraper.retention.sweep_workspace_trash) — that FS lives on

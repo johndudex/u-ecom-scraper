@@ -26,6 +26,10 @@ Locks in this file:
 - pg_size_report is SELECT-only and prints per-table bytes + dead tuples
 - reclaim_checkpoint_space refuses while any non-terminal job exists, and
   vacuums blobs-first when the coast is clear
+- [P1 beat hook] purge_retention's tail runs the same reclaim, guarded:
+  kill switch -> no non-terminal jobs -> database over threshold -> table's
+  dead-tuple share over the bloat bar; a vacuum failure is reported, never
+  raised (the purge already succeeded); dry-run never reclaims
 """
 
 from __future__ import annotations
@@ -403,6 +407,155 @@ class TestReclaimGuard:
         assert seen, "clear coast must proceed to vacuum"
         assert seen[0][0] == "checkpoint_blobs", "bulk carriers go first"
         assert set(seen[0]) == set(ret._CHECKPOINT_TABLES)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# P1: beat-side auto-reclaim — guarded VACUUM FULL at purge_retention's tail
+# ═══════════════════════════════════════════════════════════════════════════
+
+_BIG = 41 * 2**30
+_SMALL = 3 * 2**30
+
+
+class _FakeCur:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def execute(self, query, params=None):
+        pass
+
+    def fetchall(self):
+        return self._rows
+
+
+@pytest.mark.django_db
+class TestAutoReclaim:
+    """The hook at the tail of purge_retention is the only code this repo
+    can execute on Railway's internal-only DB (no console, no psql — the
+    user clicks merge, the next 03:17 beat does the rest). Gate order:
+    kill switch -> quiet coast -> size threshold -> dead-tuple bar; and a
+    vacuum failure must never fail the purge that already succeeded."""
+
+    def _purge(self):
+        return ret.purge_retention(days_failed=7, days_completed=30)
+
+    def test_fires_when_large_quiet_and_bloated(self, checkpoint_tables):
+        seen: list[list[str]] = []
+
+        def _fake(cur, tables):
+            seen.append(list(tables))
+            return {t: 100 for t in tables}
+
+        with mock.patch.object(
+            ret, "_database_size_bytes", side_effect=[_BIG, _BIG, _SMALL]
+        ), mock.patch.object(
+            ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+        ), mock.patch.object(ret, "_vacuum_full_tables", side_effect=_fake):
+            report = self._purge()
+
+        reclaim = report["reclaim"]
+        assert reclaim["ran"] is True
+        assert seen == [["checkpoint_blobs"]], "vacuum exactly the candidates"
+        assert reclaim["database_size_bytes_before"] == _BIG
+        assert reclaim["database_size_bytes_after"] == _SMALL
+
+    def test_skips_while_jobs_active(self, checkpoint_tables):
+        _seed_job("running", FRESH)
+        with mock.patch.object(
+            ret, "_vacuum_full_tables",
+            side_effect=AssertionError("vacuum must not run"),
+        ):
+            report = self._purge()
+        assert report["reclaim"]["ran"] is False
+        assert report["reclaim"]["skipped"].startswith("jobs_active")
+
+    def test_skips_below_threshold(self, checkpoint_tables):
+        with mock.patch.object(
+            ret, "_database_size_bytes", return_value=_SMALL
+        ), mock.patch.object(
+            ret, "_vacuum_full_tables",
+            side_effect=AssertionError("vacuum must not run"),
+        ):
+            report = self._purge()
+        assert report["reclaim"]["skipped"].startswith("size_below_threshold")
+
+    @override_settings(RETENTION_RECLAIM_AUTO=False)
+    def test_kill_switch(self, checkpoint_tables):
+        with mock.patch.object(
+            ret, "_vacuum_full_tables",
+            side_effect=AssertionError("vacuum must not run"),
+        ):
+            report = self._purge()
+        assert report["reclaim"]["skipped"] == "disabled"
+
+    def test_skips_when_no_bloat(self, checkpoint_tables):
+        with mock.patch.object(
+            ret, "_database_size_bytes", return_value=_BIG
+        ), mock.patch.object(
+            ret, "_reclaim_candidates", return_value=[]
+        ), mock.patch.object(
+            ret, "_vacuum_full_tables",
+            side_effect=AssertionError("vacuum must not run"),
+        ):
+            report = self._purge()
+        assert report["reclaim"]["skipped"] == "no_bloat"
+
+    def test_vacuum_failure_reported_not_raised(self, checkpoint_tables):
+        with mock.patch.object(
+            ret, "_database_size_bytes", return_value=_BIG
+        ), mock.patch.object(
+            ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+        ), mock.patch.object(
+            ret, "_vacuum_full_tables",
+            side_effect=RuntimeError("lock timeout mid-rewrite"),
+        ):
+            report = self._purge()
+        assert report["reclaim"]["ran"] is False
+        assert "lock timeout" in report["reclaim"]["error"]
+        assert report["jobs_purged"] >= 0, "the purge itself is untouched"
+
+    def test_dry_run_never_reclaims(self, checkpoint_tables):
+        with mock.patch.object(
+            ret, "_vacuum_full_tables",
+            side_effect=AssertionError("vacuum must not run"),
+        ):
+            report = ret.purge_retention(
+                days_failed=7, days_completed=30, dry_run=True
+            )
+        assert "reclaim" not in report
+
+    def test_candidates_filter_and_blobs_first_order(self):
+        cur = _FakeCur([
+            ("checkpoints", 0, 100),
+            ("checkpoint_writes", 5, 95),
+            ("checkpoint_blobs", 90, 10),
+        ])
+        assert ret._reclaim_candidates(cur) == ["checkpoint_blobs"]
+
+        cur = _FakeCur([
+            ("checkpoint_writes", 60, 40),
+            ("checkpoint_blobs", 90, 10),
+            ("checkpoints", 50, 50),
+        ])
+        assert ret._reclaim_candidates(cur) == [
+            "checkpoint_blobs", "checkpoint_writes", "checkpoints",
+        ], "output order is blobs-first regardless of catalog order"
+
+        cur = _FakeCur([("checkpoint_blobs", 0, 0)])
+        assert ret._reclaim_candidates(cur) == [], "no rows yet: nothing to reclaim"
+
+    def test_settings_pins(self):
+        from config import settings as dj_settings
+
+        assert dj_settings.RETENTION_RECLAIM_AUTO is True
+        assert dj_settings.RETENTION_RECLAIM_MIN_GB == 8
+
+    def test_blocking_statuses_single_source(self):
+        from scraper.management.commands import reclaim_checkpoint_space as rcs
+
+        assert rcs._BLOCKING_STATUSES is ret._BLOCKING_STATUSES, (
+            "one definition — command and beat hook must never drift"
+        )
 
 
 if __name__ == "__main__":

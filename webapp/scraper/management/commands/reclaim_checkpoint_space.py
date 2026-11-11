@@ -14,6 +14,11 @@ this runs on a plain cursor outside ``atomic`` — do not wrap the call.
 Run on Railway via console (DB is internal-only): the reviewed command
 replaces ad-hoc console SQL, which is exactly how the unbounded-DELETE
 incident of 2026-09-16 happened.
+
+[beat hook] The same reclaim now runs automatically at the tail of a
+successful purge (``scraper.retention._maybe_reclaim``, gated on quiet
+coast + size floor + dead-tuple bar). This command stays as the manual
+path — operator-directed timing, richer output.
 """
 from __future__ import annotations
 
@@ -21,22 +26,11 @@ from django.core.management.base import BaseCommand
 from django.db import connection
 
 from scraper.models import ScrapeJob
-from scraper.retention import (
+from scraper.retention import (  # noqa: I001 -- single source of truth
+    _BLOCKING_STATUSES,
     _CHECKPOINT_TABLES,
     _database_size_bytes,
     _vacuum_full_tables,
-)
-
-# Everything that can still come back (live, awaiting a human, or parked for
-# re-drive) blocks the exclusive-lock window.
-_BLOCKING_STATUSES = (
-    ScrapeJob.STATUS_PENDING,
-    ScrapeJob.STATUS_RUNNING,
-    ScrapeJob.STATUS_WAITING_APPROVAL,
-    ScrapeJob.STATUS_CAPTCHA_BLOCKED,
-    ScrapeJob.STATUS_AKAMAI_BLOCKED,
-    ScrapeJob.STATUS_BROWSER_UNAVAILABLE,
-    ScrapeJob.STATUS_PROVIDER_DEAD,
 )
 
 

@@ -1,6 +1,6 @@
 # Railway Postgres 40GB — offload + reclaim plan
 
-**Date:** 2026-11-11 · **Status:** APPROVED + IMPLEMENTED (P0/P2/P3 code; P1 reclaim + backfill purge run on Railway post-deploy) · **Author:** wave-72 session
+**Date:** 2026-11-11 · **Status:** APPROVED + IMPLEMENTED (P0/P2/P3 shipped via PR #63; P1 reclaim implemented as the beat-side hook `_maybe_reclaim` — merge redeploys, the next 03:17 beat purges + reclaims; volume resize after metrics drop) · **Author:** wave-72 session
 **Trigger:** user report "railway databases reaching 40GB; don't need historical data; offload to files, load when needed"
 
 ---
@@ -86,7 +86,7 @@ Extend `webapp/scraper/retention.py` (the wave-35 module — battle-tested, batc
 |---|---|---|
 | D1 | Archive scope | **Failed jobs only** (forensic/re-drive value; completed outputs already in FM) |
 | D2 | Completed retention | **30 days** once archiving ships |
-| D3 | Reclaim window | **I run it** — verify `/jobs/` empty, run VACUUM FULL via management command, verify metrics, hand resize guidance |
+| D3 | Reclaim window | **I run it** — verify `/jobs/` empty, run VACUUM FULL via management command, verify metrics, hand resize guidance. *Implemented as:* there is no exec path into Railway's internal-only DB, so "I run it" ships as the guarded beat hook `retention._maybe_reclaim` (same gates as the command: kill switch → quiet coast → 8 GB floor → 20% dead-tuple bar) at the tail of `purge_retention`; `reclaim_checkpoint_space` stays as the manual path. Merge = the next 03:17 beat runs purge + reclaim. |
 | D4 | FM storage budget | **Approved up to ~15 GB** (realistic need ~1–3 GB under failed-only scope) |
 
 ## 6. Risks
