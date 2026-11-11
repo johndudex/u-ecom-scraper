@@ -120,15 +120,32 @@ def _remap_proven_dead(state: dict, fields: list) -> bool:
 _PROBE_VERB_RE = re.compile(
     r"\b(checked|probed|sampled|verified|examined)\b", re.IGNORECASE,
 )
+# [wave-72 e2e, local 721] the contract rule also arrives as a NOUN phrase —
+# "Evidence (>=3 samples per NOT-available rule):" — the verb arm alone
+# rejected a REAL artifact. Second quantifier arm, contract-shaped.
+_PROBE_CONTRACT_COUNT_RE = re.compile(
+    r"(?:>=?\s*\d+\s*samples?)"
+    r"|(?:\b\d+\s+(?:distinct\s+)?(?:pdps?|samples?|products?|items?|urls?|looks?|codes?|cards?|pages?)\b)"
+    r"|(?:\bon all (?:three|four|five|six|seven|eight|nine|ten)\b)",
+    re.IGNORECASE,
+)
 _PROBE_COUNT_RE = re.compile(
     r"\b(\d+|three|four|five|six|seven|eight|nine|ten)\b", re.IGNORECASE,
 )
 _PROBE_IDENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{3,}")
+# Digit-bearing tokens are sample-code shaped WHEREVER they appear (ml2010,
+# sy8407 — local 721 glues its third code into running prose past any
+# segment cap). Non-digit words only count inside BARE comma-list segments —
+# the 1669 style list ("sy8407, ml2010, winona, ...") whose members may be
+# pure-alpha (winona, landon).
+_PROBE_CODE_TOKEN_RE = re.compile(
+    r"\b(?=[A-Za-z0-9_.\-]*\d)[A-Za-z0-9][A-Za-z0-9_.\-]{3,}\b"
+)
 # A segment qualifies as an identifier-list member only when it is a bare
 # token (letters/digits/space/underscore/dot/hyphen/dash) — prose segments
 # ("Checked 3 PDPs: sy8407") carry ':' or quotes and are excluded, so the
 # verb words themselves never inflate the distinct-identifier count.
-_PROBE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_ .\-—–]{0,40}$")
+_PROBE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_ .\-—–]{0,25}$")
 
 
 def _proven_probe_notes(notes: str) -> bool:
@@ -136,17 +153,19 @@ def _proven_probe_notes(notes: str) -> bool:
 
     Always-on has no kill switch left, so lazy prose ("no price on this
     site") must NOT exempt. BOTH required (P0-2):
-    (i) probe quantifier — some sentence contains a probe verb AND a count
-    ("Checked 6 distinct PDPs", "probed 3 codes"), matching the analyzer
-    contract's own vocabulary (.opencode/agents/product-analyzer.md:120-137);
-    (ii) >=3 DISTINCT identifier tokens, counted only from comma/semicolon
-    segments that are bare identifier lists — the real vocabulary is style
-    codes/SKUs, NOT URLs (truesociety 1669: 'sy8407, ml2010, winona, ...').
+    (i) probe quantifier — a contract-shaped count ("6 distinct PDPs",
+    ">=3 samples", "on all four") OR a sentence carrying a probe verb AND a
+    count — validated against BOTH real vocabularies: prod-1669 ("Checked
+    6 distinct PDPs: …") and local-721 ("Evidence (>=3 samples per
+    NOT-available rule): …", .opencode/agents/product-analyzer.md:120-137);
+    (ii) >=3 DISTINCT identifier tokens: digit-bearing code tokens count
+    anywhere; non-digit words only inside bare comma-list segments (the
+    real vocabulary is style codes/SKUs, NOT URLs).
     """
     text = str(notes or "")
     if not text.strip():
         return False
-    quantified = any(
+    quantified = _PROBE_CONTRACT_COUNT_RE.search(text) or any(
         _PROBE_VERB_RE.search(sentence) and _PROBE_COUNT_RE.search(sentence)
         for sentence in re.split(r"[.\n!?]", text)
     )
@@ -160,6 +179,7 @@ def _proven_probe_notes(notes: str) -> bool:
         m = _PROBE_IDENT_RE.search(seg)
         if m:
             idents.add(m.group(0).lower())
+    idents.update(m.group(0).lower() for m in _PROBE_CODE_TOKEN_RE.finditer(text))
     return len(idents) >= 3
 
 
@@ -215,8 +235,17 @@ def _field_documented_unavailable(state: dict, field: str) -> bool:
         if tested.strip().lower() in ("verified", "empty"):
             return False
         # "skipped" on an anchor-free entry: no verdict (artifact healing).
-    elif tested is False or tested is True:
+    elif tested is False:
+        # [contract :136-137] the analyzer's UNPROVEN marker — a
+        # not-available claim beside it violates the contract.
         return False
+    # tested=True on an ANCHOR-FREE entry is the analyzer's own
+    # verified-by-probe marker (contract output examples :261/:276), NOT a
+    # render verdict — the render writes strings, and since wave-72 P0-1a
+    # it no longer stamps anchor-free entries at all. No opinion here; the
+    # notes floor carries the proof. [wave-72 e2e, local 721: the REAL
+    # artifact carries tested=true — commit-1's boolean disqualifier
+    # rejected genuine evidence.]
     if _proven_probe_notes(str(info.get("notes") or "")):
         return True
     nav = analysis.get("not_available_fields")
@@ -1412,10 +1441,19 @@ def _declare_unavailable_fields(state: dict, update: dict) -> list[str]:
         str(f) for f in (state.get("remediation_fields_seen") or [])
         if str(f).strip()
     }
+    # [wave-72 Path A] analyzer-documented fields declare WITHOUT a remap
+    # attempt — the evidence contract already proved the site does not
+    # publish them (local 721: first-PASS with price null on 5/5 rows must
+    # still complete WITH the flag, not empty).
+    documented = {
+        str(f) for f in dead
+        if _field_documented_unavailable(state, str(f))
+    }
     existing = _declared_unavailable_set(state)
     newly = [
         str(f) for f in dead
-        if str(f) not in existing and str(f) in attempted
+        if str(f) not in existing
+        and (str(f) in attempted or str(f) in documented)
     ]
     if not newly:
         return []

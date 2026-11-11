@@ -54,6 +54,21 @@ TRUESOCIETY_NOTES = (
     "Checked 6 distinct PDPs: sy8407, ml2010, winona, le1503, sy8434, landon"
 )
 
+# [wave-72 e2e] Local job 721's REAL analyzer notes — the second real-world
+# vocabulary (noun-phrase rule "Evidence (>=3 samples ...)", third code glued
+# into prose, analyzer-native tested=true boolean). Captured verbatim from
+# workspace/truesociety-com/product_analysis.json on 2026-11-11.
+REAL_721_NOTES = (
+    "NOT AVAILABLE - do not attempt extraction. Evidence (>=3 samples per "
+    "NOT-available rule): ml2010, winona, sy8407 PDPs plus the 906-card "
+    "/wedding-dresses/ listing - zero price elements, zero currency+digit "
+    "matches in body text on all four. Site config sets price_ranges: \"0\"; "
+    "the PDP ships a COMMENTED-OUT 'Desktop: Display price range' block "
+    "containing the literal placeholder 'price range --'. This is a "
+    "price-on-request bridal retailer: gowns are quoted at appointment. "
+    "Emit empty string (never 0, never a guessed range)."
+)
+
 
 def _documented_entry(notes: str = TRUESOCIETY_NOTES) -> dict:
     """The contract shape: anchor-free, probed samples in notes, no verdict."""
@@ -194,6 +209,47 @@ class TestProbeFloor:
 
         # 3+ identifiers but NO probe quantifier = a list, not a probe
         assert not _proven_probe_notes("sy8407, ml2010, winona, le1503")
+
+    def test_real_721_local_notes_pass(self):
+        """[wave-72 e2e RED] The SECOND real-world vocabulary — local job
+        721's analyzer wrote the contract rule as a NOUN phrase ("Evidence
+        (>=3 samples per NOT-available rule):", not the verb "sampled") and
+        glued the third code into prose past the bare-segment cap. The
+        floor was validated on prod-1669's wording only; the real local
+        artifact failed it. Both real shapes must pass."""
+        from agents.nodes.route_after_testing import _proven_probe_notes
+
+        assert _proven_probe_notes(REAL_721_NOTES)
+
+    def test_lazy_prose_with_digits_but_no_codes_still_fails(self):
+        """[wave-72 e2e] The digit-token arm must not let years/counts stand
+        in for sample evidence."""
+        from agents.nodes.route_after_testing import _proven_probe_notes
+
+        assert not _proven_probe_notes(
+            "Site redesigned in 2024. Checked 5 pages, no price element "
+            "anywhere. Catalog publishes no prices."
+        )
+
+    def test_analyzer_probe_boolean_true_is_no_verdict(self):
+        """[wave-72 e2e RED] The contract's own output example writes
+        "tested": true on probe-verified entries (.opencode/agents/
+        product-analyzer.md:261,:276) and "tested": false = unproven
+        (:136-137). On an ANCHOR-FREE not-available entry the boolean is
+        the analyzer's verified-by-probe marker, NOT a render verdict —
+        the notes floor decides. (The render writes string verdicts and
+        no longer stamps anchor-free entries since wave-72 P0-1a.)"""
+        from agents.nodes.route_after_testing import _field_documented_unavailable
+
+        entry = _documented_entry(notes=REAL_721_NOTES)
+        entry["tested"] = True
+        entry["method"] = "none"
+        entry["selector"] = None
+        state = {
+            "content_analysis": {"fields": {"price": entry}},
+            "page_type": "product",
+        }
+        assert _field_documented_unavailable(state, "price") is True
 
     def test_not_available_fields_evidence_accepted(self):
         """Second evidence source seen in real artifacts (not in the .md

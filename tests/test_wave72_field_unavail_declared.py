@@ -159,7 +159,8 @@ class TestDeclarationTrigger:
         still be a fixable mapping bug — no declaration."""
         update: dict = {}
         st = _state(tmp_path, report=_pass_report(), remediation_fields=[])
-        assert rat._declare_unavailable_fields(st, update) == []
+        with mock_project_root(tmp_path):
+            assert rat._declare_unavailable_fields(st, update) == []
         assert "fields_unavailable" not in update
 
     def test_fail_verdict_without_exhaustion_does_not_declare(self, tmp_path):
@@ -168,7 +169,8 @@ class TestDeclarationTrigger:
                                                   ready_for_execution=False),
                     remediation_fields=["price"])
         st["test_retry_count"] = 0
-        assert rat._declare_unavailable_fields(st, update) == []
+        with mock_project_root(tmp_path):
+            assert rat._declare_unavailable_fields(st, update) == []
 
     def test_junk_rows_below_floor_do_not_declare(self, tmp_path):
         """P1-5: 2 live rows on a non-list mode (floor 3) is scrap — the
@@ -181,11 +183,14 @@ class TestDeclarationTrigger:
 
     def test_dead_report_does_not_declare(self, tmp_path):
         """The dead-tester arm ships test_report=None — no verdict the
-        router will see, no declaration."""
+        router will see, no declaration. (Set explicitly: the _state
+        fixture treats report=None as its PASS default.)"""
         update: dict = {}
-        st = _state(tmp_path, report=None, remediation_fields=["price"])
+        st = _state(tmp_path, remediation_fields=["price"])
+        st["test_report"] = None
         st["test_retry_count"] = rat.MAX_TEST_RETRIES
-        assert rat._declare_unavailable_fields(st, update) == []
+        with mock_project_root(tmp_path):
+            assert rat._declare_unavailable_fields(st, update) == []
 
     def test_no_dead_column_does_not_declare(self, tmp_path):
         rows = [
@@ -198,7 +203,8 @@ class TestDeclarationTrigger:
         update: dict = {}
         st = _state(tmp_path, rows=rows, report=_pass_report(),
                     remediation_fields=["price"])
-        assert rat._declare_unavailable_fields(st, update) == []
+        with mock_project_root(tmp_path):
+            assert rat._declare_unavailable_fields(st, update) == []
 
     def test_declares_only_remap_attempted_dead_columns(self, tmp_path):
         """Two dead columns, only one remap-attempted → declare just that
@@ -221,7 +227,34 @@ class TestDeclarationTrigger:
         update: dict = {}
         st = _state(tmp_path, report=_pass_report(),
                     remediation_fields=["price"], declared=["price"])
-        assert rat._declare_unavailable_fields(st, update) == []
+        with mock_project_root(tmp_path):
+            assert rat._declare_unavailable_fields(st, update) == []
+
+    def test_documented_evidence_declares_without_remap(self, tmp_path):
+        """[wave-72 Path A RED] The analyzer PROVED the field unavailable
+        (commit-1 evidence contract, passes the floor) — the flagship
+        first-PASS ship must still carry the flag WITHOUT a writer remap
+        attempt (local 721: price/availability/currency null on 5/5 rows
+        under a PASS verdict would otherwise complete with an EMPTY flag,
+        violating the mandate)."""
+        update: dict = {}
+        st = _state(tmp_path, report=_pass_report(), remediation_fields=[])
+        st["content_analysis"]["fields"]["price"] = {
+            "method": "none",
+            "selector": None,
+            "tested": True,
+            "available": False,
+            "notes": (
+                "NOT AVAILABLE - do not attempt extraction. Evidence (>=3 "
+                "samples per NOT-available rule): ml2010, winona, sy8407 "
+                "PDPs plus the 906-card /wedding-dresses/ listing - zero "
+                "price elements, zero currency+digit matches in body text "
+                "on all four."
+            ),
+        }
+        with mock_project_root(tmp_path):
+            assert rat._declare_unavailable_fields(st, update) == ["price"]
+        assert update["fields_unavailable"] == ["price"]
 
 
 # ── the router consumes the union ───────────────────────────────────────────
