@@ -958,3 +958,27 @@ concurred, code-verified risk assessment.
   completed/cancelled jobs' trios (local dry-run said 93/28,051), then reclaim
   bar finally passes (fresh deletes) → VACUUM FULL → 19.62 GB floor drops →
   volume 80 GB shrinkable toward ~10 GB.
+
+### Row 89 completion — diet + reclaim FIRED ON PROD (2026-11-12, user merged PR #65 + chose early fire)
+- Merge verified: aimleap/main 88957fb contains 3cc48b9 → all 6 services SUCCESS
+  @ 14:27:29Z (no migrations in wave → no 0055-class race). Standing beat 8
+  verified (crontab 2, enabled ✓) post-deploy.
+- User picked "Fire the beat now" → one-shot CrontabSchedule 5 (16:04 Nov 12)
+  + PeriodicTask 12 purge-retention-oneshot-diet via admin form-replay
+  (enabled=on POSTed explicitly + verified checked). Fired 16:04:00Z.
+- RESULT (task succeeded 896.7s): purge 1,456 claimed (job rows persist by
+  design — purge strips children+trio only); **DIET ran=True jobs_dieted=1036
+  checkpoint_rows_deleted=337,596**; **RECLAIM ran=True** (the autovacuum
+  no_bloat race is structurally dead — diet's fresh deletes fed the bar):
+  VACUUM FULL blobs+writes+checkpoints → in-DB 16.88 GB → 4.30 GB
+  (blobs 2.48 GB, writes 1.42 GB, checkpoints 34 MB, error=None).
+- Volume metric: 19.60 plateau → 19.8 → 14.35 → **6.97-6.98 GB STABLE ×2**.
+  Day arc: 41.33 → 19.62 (manual vacuum) → 6.97 (diet+reclaim). Floor is
+  live data only → **volume 80 GB now safely shrinkable to 10 GB**
+  (Railway UI only, API has no size mutation).
+- Cleanup: one-shot task 12 + crontab 5 DELETED (they'd have re-fired daily
+  16:04), verified gone; standing beat 8 intact. Railway API notes:
+  `projects` list 401s on project token (use project(id)/environment(id)
+  by ID); metrics() returns a LIST of series (values inside [0]["values"]);
+  serviceInstances not services for env listing; delete-confirm forms have
+  no form-id — parse the action="" form generically.
