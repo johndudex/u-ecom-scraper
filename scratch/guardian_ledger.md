@@ -949,3 +949,12 @@ concurred, code-verified risk assessment.
   run). STANDING RULE reinforced: NEVER edit gate-covered files while a gate
   is running. Three-suite rerun green 51P. Gate run 2 (boxeo4vqw) launched,
   NO edits until it lands.
+- Gate run 2 (boxeo4vqw): **GREEN 6059P/2S/1XF EXIT=0 (25:52)**. SHIPPED:
+  u-ecom commit 83780ba → EB tree-sync (7 files, zero junk) → commit 3cc48b9
+  on sync-w68 → merge-tree vs upstream/main exit 0 → pushed origin
+  sync-w68:main → ls-remote verified 3cc48b9 == HEAD. PR click-URL:
+  scratch/eb_pr_url_diet.txt (compare aimleap:main...al-johnf:main).
+- Expected prod behavior after user merge + tonight's 03:17 beat: diet ~160-190
+  completed/cancelled jobs' trios (local dry-run said 93/28,051), then reclaim
+  bar finally passes (fresh deletes) → VACUUM FULL → 19.62 GB floor drops →
+  volume 80 GB shrinkable toward ~10 GB.
