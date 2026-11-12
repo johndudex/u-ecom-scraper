@@ -5593,6 +5593,8 @@ def purge_retention() -> dict:
     completed jobs past RETENTION_DAYS_COMPLETED (default 30), and folds in
     expired django_session cleanup. Never touches parked/live statuses —
     resumable jobs need their checkpoints (see scraper/retention.py).
+    [checkpoint-diet] Also deletes the checkpoint trio of completed/cancelled
+    jobs past RETENTION_DIET_GRACE_HOURS (job rows + children stay).
     [railway-db-offload P1] A successful live sweep also attempts the
     guarded VACUUM FULL reclaim (retention._maybe_reclaim) in the same
     report.

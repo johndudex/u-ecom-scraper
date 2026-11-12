@@ -103,6 +103,12 @@ logger = logging.getLogger(__name__)
 # states — see module docstring).
 _PURGEABLE_FAILED_GROUP = (ScrapeJob.STATUS_FAILED, ScrapeJob.STATUS_CANCELLED)
 
+# [checkpoint-diet] Terminal-completed jobs whose checkpoint trio is deleted
+# after the grace window — narrower than the purge set by design: failed jobs
+# keep their trio for D1 forensics (the purge FM-archives before deleting),
+# parked/resumable statuses keep theirs for re-drive and approval resume.
+_DIET_STATUSES = (ScrapeJob.STATUS_COMPLETED, ScrapeJob.STATUS_CANCELLED)
+
 _CHECKPOINT_TABLES = ("checkpoints", "checkpoint_blobs", "checkpoint_writes")
 
 DEFAULT_DAYS_FAILED = 7
@@ -403,6 +409,83 @@ def _expired_page(
     return list(qs)
 
 
+def _diet_enabled() -> bool:
+    return bool(getattr(settings, "RETENTION_DIET_ENABLED", True))
+
+
+def _diet_cutoff(now):
+    return now - timezone.timedelta(
+        hours=int(getattr(settings, "RETENTION_DIET_GRACE_HOURS", 24))
+    )
+
+
+def _diet_dead_end(now) -> Q:
+    """Selector for the diet set: completed/cancelled past the grace window.
+
+    Same two-anchor semantics as ``_expired_dead_end`` — terminal time when
+    stamped, ``created_at`` for rows that never reached a stamp — but a
+    tighter window (24 h vs 30 d): the diet is about state that is already
+    dead value, not about record retention (job rows stay regardless).
+    """
+    cutoff = _diet_cutoff(now)
+    return (
+        Q(status__in=_DIET_STATUSES, completed_at__lt=cutoff)
+        | Q(
+            status__in=_DIET_STATUSES,
+            completed_at__isnull=True,
+            created_at__lt=cutoff,
+        )
+    )
+
+
+def _diet_page(now, after_id: int, limit: int) -> list[int]:
+    """Next id-ordered page of diet-eligible jobs (cursor-paginated)."""
+    qs = (
+        ScrapeJob.objects.filter(_diet_dead_end(now))
+        .filter(id__gt=after_id)
+        .order_by("id")
+        .values_list("id", flat=True)[:limit]
+    )
+    return list(qs)
+
+
+def _diet_checkpoints(now, batch_size: int) -> dict:
+    """Delete the checkpoint trio of diet-eligible jobs (the diet itself).
+
+    Deletes trio rows ONLY — job rows, SessionLog/ToolCallLog children, and
+    the FM archives of previous failed-job purges are untouched. Runs in the
+    purge beat's tail immediately before ``_maybe_reclaim``: the fresh
+    deletes are exactly the dead tuples the reclaim's bloat bar looks for
+    (autovacuum no longer gets a quiet window to race it).
+    """
+    if not _diet_enabled():
+        return {"ran": False, "skipped": "disabled", "jobs_dieted": 0,
+                "checkpoint_rows_deleted": 0}
+    if not checkpoint_tables_present():
+        return {"ran": False, "skipped": "tables_absent", "jobs_dieted": 0,
+                "checkpoint_rows_deleted": 0}
+
+    jobs_dieted = 0
+    rows_deleted = 0
+    after_id = 0
+    while True:
+        job_ids = _diet_page(now, after_id, batch_size)
+        if not job_ids:
+            break
+        after_id = job_ids[-1]
+        threads = [_thread_id(i) for i in job_ids]
+        with transaction.atomic():
+            counts = _delete_checkpoint_threads(threads)
+        rows_deleted += sum(counts.values())
+        jobs_dieted += len(job_ids)
+        logger.info(
+            "retention diet: %d job(s) dieted (through id %d)",
+            len(job_ids), after_id,
+        )
+    return {"ran": True, "skipped": None, "jobs_dieted": jobs_dieted,
+            "checkpoint_rows_deleted": rows_deleted}
+
+
 def _delete_checkpoint_threads(thread_ids: list[str]) -> dict[str, int]:
     """Delete the checkpoint trio rows for the given threads (blobs first —
     the bulk carriers — then writes, then the parent rows)."""
@@ -489,6 +572,19 @@ def _dry_run_report(
                 [[_thread_id(i) for i in job_ids]],
             )
             report["checkpoint_threads"] = cur.fetchone()[0]
+
+    # [checkpoint-diet] preview what the grace-window diet would delete.
+    diet_ids = list(ScrapeJob.objects.filter(_diet_dead_end(now))
+                    .values_list("id", flat=True))
+    report["diet_jobs"] = len(diet_ids)
+    report["diet_checkpoint_threads"] = 0
+    if diet_ids and checkpoint_tables_present():
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM checkpoints WHERE thread_id = ANY(%s)",
+                [[_thread_id(i) for i in diet_ids]],
+            )
+            report["diet_checkpoint_threads"] = cur.fetchone()[0]
     return report
 
 
@@ -524,6 +620,8 @@ def purge_retention(
             "jobs_failed": 0,
             "bytes": 0,
         },
+        "diet": {"ran": False, "skipped": None, "jobs_dieted": 0,
+                 "checkpoint_rows_deleted": 0},
         "beat": _beat_entry_report(),
     }
 
@@ -574,6 +672,10 @@ def purge_retention(
         )
 
     report["django_sessions_purged"] = _clear_django_sessions(now)
+    # [checkpoint-diet] Delete terminal-completed state BEFORE the reclaim —
+    # the diet's fresh deletes are the dead tuples the bloat bar needs to see
+    # (autovacuum otherwise races the beat and the vacuum skips as no_bloat).
+    report["diet"] = _diet_checkpoints(now, batch_size)
     # [railway-db-offload P1] The purge just created the dead tuples this
     # reclaims — same beat send, guarded (see _maybe_reclaim).
     _maybe_reclaim(report)

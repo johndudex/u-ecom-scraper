@@ -282,6 +282,14 @@ RETENTION_ARCHIVE_CAP_MB = config("RETENTION_ARCHIVE_CAP_MB", default=200, cast=
 # than failing — approved risk, docs/plans/railway-db-offload-plan.md §6.
 RETENTION_RECLAIM_AUTO = config("RETENTION_RECLAIM_AUTO", default=True, cast=bool)
 RETENTION_RECLAIM_MIN_GB = config("RETENTION_RECLAIM_MIN_GB", default=8, cast=int)
+# [checkpoint-diet] Completed/cancelled jobs' langgraph checkpoint trio is
+# dead value (~98 MB/job of write-amplified superstep history, zero readers
+# once terminal): the nightly purge deletes it after RETENTION_DIET_GRACE_HOURS,
+# keeping job rows, SessionLog children, and /jobs/ history. Failed jobs are
+# never dieted (D1 forensics — the purge FM-archives them first). Kill-switch:
+# RETENTION_DIET_ENABLED=0.
+RETENTION_DIET_ENABLED = config("RETENTION_DIET_ENABLED", default=True, cast=bool)
+RETENTION_DIET_GRACE_HOURS = config("RETENTION_DIET_GRACE_HOURS", default=24, cast=int)
 
 # Fold B5: delivery HTTP must never share the scrape workers' 3-slot pool —
 # one hung partner endpoint ≈ 10 min of zero scrape capacity otherwise.

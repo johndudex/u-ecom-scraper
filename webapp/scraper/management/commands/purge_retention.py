@@ -71,6 +71,13 @@ class Command(BaseCommand):
             self.stdout.write(f"sessionlog rows: {report['sessionlog_rows']}")
             self.stdout.write(f"toolcalllog rows: {report['toolcalllog_rows']}")
             self.stdout.write(f"step rows: {report['step_rows']}")
+            self.stdout.write(
+                f"diet jobs (completed/cancelled past grace): "
+                f"{report['diet_jobs']}"
+            )
+            self.stdout.write(
+                f"diet checkpoint threads: {report['diet_checkpoint_threads']}"
+            )
             self.stdout.write(f"beat: {report['beat']}")
             return
         for key, value in report.items():

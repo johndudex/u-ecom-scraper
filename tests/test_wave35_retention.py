@@ -177,7 +177,13 @@ class TestPurgeSemantics:
         old_cancelled = _seed_job("cancelled", OLD)
         old_completed = _seed_job("completed", DAYS_100)
         fresh_failed = _seed_job("failed", FRESH)
-        fresh_completed = _seed_job("completed", FRESH)
+        # [checkpoint-diet] completed jobs past the DIET grace (24 h) lose
+        # their checkpoint trio even though the purge window spares them —
+        # so the fresh completed row is seeded at 2 h, inside both windows
+        # (FRESH = 1 d would be dieted).
+        fresh_completed = _seed_job(
+            "completed", timezone.now() - timezone.timedelta(hours=2)
+        )
         _seed_checkpoints([old_failed.id, old_cancelled.id, old_completed.id,
                            fresh_failed.id, fresh_completed.id])
 

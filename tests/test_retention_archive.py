@@ -124,6 +124,15 @@ def _seed_job(status: str, created_at) -> models.ScrapeJob:
     return job
 
 
+def _seed_done_job(status: str, terminal_at) -> models.ScrapeJob:
+    """Seed a job stamped terminal at ``terminal_at`` (created_at fallback
+    also set — the diet anchor mirrors the purge's completed_at/created_at
+    semantics)."""
+    job = _seed_job(status, terminal_at)
+    models.ScrapeJob.objects.filter(pk=job.pk).update(completed_at=terminal_at)
+    return job
+
+
 def _seed_checkpoints(job_id: int, *, big: int = 0) -> None:
     thread = ret._thread_id(job_id)
     with connection.cursor() as cur:
@@ -556,6 +565,167 @@ class TestAutoReclaim:
         assert rcs._BLOCKING_STATUSES is ret._BLOCKING_STATUSES, (
             "one definition — command and beat hook must never drift"
         )
+
+
+@pytest.mark.django_db
+class TestCheckpointDiet:
+    """[checkpoint-diet] Terminal-completed jobs' superstep history is dead
+    value: ~98 MB/job of write-amplified checkpoint trio with zero readers
+    once a job is completed/cancelled (outputs live in FM + scrapers/ +
+    business tables; a re-scrape starts a NEW job id = new thread). The diet
+    deletes that trio after a grace window inside the nightly purge — job
+    rows, SessionLog children, and /jobs/ history stay. Failed jobs are
+    never dieted (D1 forensics, FM archives first); anything resumable is
+    never dieted. Deleting immediately before _maybe_reclaim also feeds the
+    dead-tuple bar the purge just emptied (autovacuum-bar race fix)."""
+
+    def _purge(self):
+        return ret.purge_retention(days_failed=7, days_completed=30)
+
+    def test_diet_deletes_completed_after_grace(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=2)
+        job = _seed_done_job("completed", died)
+        _seed_checkpoints(job.pk)
+        models.SessionLog.objects.create(job=job, content="keep me")
+
+        report = self._purge()
+
+        diet = report["diet"]
+        assert diet["ran"] is True
+        assert diet["jobs_dieted"] == 1
+        assert diet["checkpoint_rows_deleted"] == 3
+        assert _thread_rows(ret._thread_id(job.pk)) == 0, "trio deleted"
+        assert models.ScrapeJob.objects.filter(pk=job.pk).exists(), (
+            "job row survives the diet"
+        )
+        assert models.SessionLog.objects.filter(job=job).count() == 1, (
+            "session-log children survive the diet"
+        )
+
+    def test_diet_respects_grace_window(self, checkpoint_tables):
+        grace_ago = timezone.now() - timezone.timedelta(hours=2)
+        job = _seed_done_job("completed", grace_ago)
+        _seed_checkpoints(job.pk)
+
+        report = self._purge()
+
+        assert report["diet"]["jobs_dieted"] == 0
+        assert _thread_rows(ret._thread_id(job.pk)) == 3, "inside grace: intact"
+
+    def test_diet_completed_at_fallback(self, checkpoint_tables):
+        # completed_at never stamped — fall back to created_at (a completed
+        # row without the stamp is old-format noise, but must not hide from
+        # the diet forever).
+        job = _seed_job("completed", timezone.now() - timezone.timedelta(days=2))
+        _seed_checkpoints(job.pk)
+
+        report = self._purge()
+
+        assert report["diet"]["jobs_dieted"] == 1
+        assert _thread_rows(ret._thread_id(job.pk)) == 0
+
+    def test_diet_covers_cancelled(self, checkpoint_tables):
+        job = _seed_done_job(
+            "cancelled", timezone.now() - timezone.timedelta(days=2)
+        )
+        _seed_checkpoints(job.pk)
+
+        report = self._purge()
+
+        assert report["diet"]["jobs_dieted"] == 1
+        assert _thread_rows(ret._thread_id(job.pk)) == 0
+
+    def test_diet_never_touches_failed(self, checkpoint_tables):
+        job = _seed_done_job("failed", timezone.now() - timezone.timedelta(days=2))
+        _seed_checkpoints(job.pk)
+
+        report = self._purge()
+
+        assert report["diet"]["jobs_dieted"] == 0
+        assert _thread_rows(ret._thread_id(job.pk)) == 3, (
+            "failed = D1 forensics — 7d purge FM-archives first, diet never"
+        )
+
+    def test_diet_never_touches_resumable(self, checkpoint_tables):
+        threads = []
+        for status in ("running", "waiting_approval", "captcha_blocked"):
+            job = _seed_done_job(
+                status, timezone.now() - timezone.timedelta(days=2)
+            )
+            _seed_checkpoints(job.pk)
+            threads.append(ret._thread_id(job.pk))
+
+        report = self._purge()
+
+        assert report["diet"]["jobs_dieted"] == 0
+        for thread in threads:
+            assert _thread_rows(thread) == 3, f"{thread} live/resumable: intact"
+
+    @override_settings(RETENTION_DIET_ENABLED=False)
+    def test_kill_switch(self, checkpoint_tables):
+        job = _seed_done_job(
+            "completed", timezone.now() - timezone.timedelta(days=2)
+        )
+        _seed_checkpoints(job.pk)
+
+        report = self._purge()
+
+        assert report["diet"]["ran"] is False
+        assert report["diet"]["skipped"] == "disabled"
+        assert _thread_rows(ret._thread_id(job.pk)) == 3
+
+    def test_dry_run_reports_diet_but_deletes_nothing(self, checkpoint_tables):
+        job = _seed_done_job(
+            "completed", timezone.now() - timezone.timedelta(days=2)
+        )
+        _seed_checkpoints(job.pk)
+
+        report = ret.purge_retention(days_failed=7, days_completed=30, dry_run=True)
+
+        assert report["dry_run"] is True
+        assert report["diet_jobs"] >= 1
+        assert report["diet_checkpoint_threads"] >= 1
+        assert "diet" not in report, "dry-run carries counts, not the diet dict"
+        assert _thread_rows(ret._thread_id(job.pk)) == 3
+
+    def test_settings_pins(self):
+        from config import settings as dj_settings
+
+        assert dj_settings.RETENTION_DIET_ENABLED is True
+        assert dj_settings.RETENTION_DIET_GRACE_HOURS == 24
+
+    def test_diet_runs_before_reclaim(self, checkpoint_tables):
+        order: list[str] = []
+
+        def _diet(now, batch_size):
+            order.append("diet")
+            return {"ran": True, "skipped": None, "jobs_dieted": 1,
+                    "checkpoint_rows_deleted": 9}
+
+        def _fake_vacuum(cur, tables):
+            order.append("vacuum")
+            return {t: 100 for t in tables}
+
+        job = _seed_done_job(
+            "completed", timezone.now() - timezone.timedelta(days=2)
+        )
+        _seed_checkpoints(job.pk)
+
+        with mock.patch.object(
+            ret, "_database_size_bytes", side_effect=[_BIG, _BIG, _SMALL]
+        ), mock.patch.object(
+            ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+        ), mock.patch.object(
+            ret, "_vacuum_full_tables", side_effect=_fake_vacuum
+        ), mock.patch.object(ret, "_diet_checkpoints", side_effect=_diet):
+            report = self._purge()
+
+        assert "diet" in report and "reclaim" in report
+        assert order == ["diet", "vacuum"], (
+            "diet's fresh deletes must precede the dead-tuple check "
+            "(autovacuum-bar race fix)"
+        )
+        assert report["reclaim"]["ran"] is True
 
 
 if __name__ == "__main__":

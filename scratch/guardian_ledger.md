@@ -817,3 +817,135 @@ concurred, code-verified risk assessment.
   **6049 passed, 2 skipped, 1 xfailed, 21:19 — PYTEST_EXIT=0** (6039 prior
   + 10 new = 6049, all green; the first run's 1F/2E were poisoning
   artifacts, none real).
+- SHIPPED: dev commit b964c5d (7 files, +362/−16) → EB tree-sync clean
+  (7 M, 0 deletions, no junk) → EB commit c6ffae7 → `git push origin
+  sync-w68:main` → **ls-remote origin main == c6ffae7 == HEAD** (verified)
+  → merge-tree vs upstream/main exit 0. Prefilled PR URL:
+  scratch/eb_pr_url_reclaim.txt. THE ONE CLICK: user creates+merges the PR;
+  merge redeploys all 7 (django clears its 0055-race FAILED state), and the
+  next 03:17 UTC beat backfill-purges (30d + FM archives) then VACUUM FULLs
+  41 GB → single digits. Then: verify beat report (archives + reclaim
+  blocks) + volume resize guidance.
+
+## Row 87 — 2026-11-12 — LIVE RECLAIM FIRE: purge done ×2, zombies terminalized, vacuum pending coast
+- User merged EB c6ffae7 → deploy verified 20:19Z: all 7 SUCCESS, **django
+  healed** (0055 skipped as predicted). flower/browser-service finished after.
+- User: "make sure its reclaimed today and now". Mechanism: beat repoint via
+  Django admin (DatabaseScheduler row: PeriodicTask 8 "purge-retention",
+  crontab FK 2 = "17 3 * * *"; classifier required the user to NAME the
+  change — satisfied via AskUserQuestion selection). One-shot crontab 4
+  created, task 8 repointed, fired 20:31Z Nov-11.
+- Fire 1: purge 39.5 min, **1,333 jobs purged** (batches 500+500+333 through
+  id 1592), archives ON; **reclaim skipped: `jobs active: [18, 27, 30, 33, 38]`**
+  — ZOMBIE FINDING: 73 captcha_blocked + 22 akamai_blocked parked rows
+  (ids 18→1682) block the binary quiet-coast gate FOREVER (every future beat
+  too). Standing fix candidate: RETENTION_DAYS_PARKED knob (offload plan P3,
+  deliberately left OFF — now has a real motivating case).
+- User approved (named): terminalize all 95 → status=failed via admin
+  changeforms (completed_at left NULL → expires via created_at fallback,
+  7d window). 95/95 ok, 0 fail, 354s. Only post_save receiver (close
+  approvals) safe.
+- Restored task 8 → crontab 2 mid-flight to protect the standing schedule.
+- Fire 2 (one-shot 04:08Z): purge 80s, **1,438 claimed incl. all 95 with FM
+  archives**; reclaim skipped again — user's OWN live wave (1691-1711,
+  15 pending / 3 running, still dispatching).
+- STATE: beat = standing 17 3 * * * (tonight 03:17Z auto-fires purge+reclaim
+  if quiet). Vacuum pending first quiet window — watch: admin blocking
+  census (7 statuses) → when 0, repoint task 8 → crontab 4 (+4min one-shot)
+  → verify `reclaim VACUUM FULL` lines → disk drop → restore crontab 2 →
+  report + volume resize guidance.
+- Gotchas hit: Railway deploymentLogs filter is finicky (filter "retention"
+  returned stale/missing lines that filter "purge" showed; per-table vacuum
+  lines say "reclaim: ..." — filter "reclaim"); urllib Cookie positional
+  recipe shifted args (bool path); admin add-success redirects to changelist
+  (my /change/ regex misread success as failure); /admin/scraper/ (not
+  /scraper/) for job pages.
+
+## Row 88 — 2026-11-12: coast cleared, beat fired, reclaim skipped (no_bloat) — manual vacuum is the path
+- User put system in MAINTENANCE + later cancelled last runner (1710) → census
+  0 blocking (verified). Runner 1701-1710 finished naturally; dispatcher kept
+  draining pendings under maintenance, so only leftovers were killed per the
+  user's named approval: 1698 (captcha zombie) + 1711/1712 (stalled pendings
+  after a 3-tick frozen census) → status=failed via admin changeforms; 3/3 ok.
+- One-shot armed: crontab 4 edited to 07:15 UTC (form-replay, verified);
+  task 8 → FK 4 verified.
+- **TASK-8-WAS-DISABLED FINDING:** post-Fire-2 restore (Row 87) silently left
+  the checkbox UNCHECKED — tonight's 03:17 standing beat would have been a
+  no-op. Caught by checking the `checked` attr on re-GET. All future replays
+  POST `enabled="on"` explicitly + verify the attr. Now: enabled CHECKED,
+  FK 2 verified (standing schedule intact).
+- Fire 3 (07:15Z, task 737645e4): purge 65s, **1,447 jobs purged**
+  (checkpoint_rows 11,574), database_size_bytes 39,450,154,687, archives 0
+  (nothing failed-eligible left). **reclaim: {'ran': False, 'skipped':
+  'no_bloat'}** — AUTOCUVUM-BAR RACE: autovacuum processed the dead tuples
+  from fires 1-3 before the beat ran → n_dead_tup low → 20% bar finds no
+  candidates, but the FILES stay bloated (high-water mark). The beat hook is
+  blind in post-backfill windows; by design the manual command has NO
+  dead-tuple bar (verified: handle() = quiet-coast guard → _vacuum_full_tables
+  unconditional). Fix candidate (not built, user-gated): size-vs-live
+  heuristic or RETENTION_RECLAIM_FORCE override.
+- Beat restored → crontab 2 (17 3 * * *), enabled CHECKED, verified BEFORE the
+  vacuum (so tonight's beat won't collide mid-lock tonight either).
+- NEXT (user's 30s action): Railway console on django →
+  `cd /app/webapp && python manage.py reclaim_checkpoint_space`
+  (guard passes: 0 blocking). 15-45 min; per-table transactional — console
+  death mid-run preserves completed tables, rerun continues. Then I read
+  DISK_USAGE_GB, confirm the drop, volume resize ~10 GB (manual Railway UI).
+- New Railway API gotchas (schema changed + WAF): backboard.railway.com
+  REQUIRES browser User-Agent else 403; metrics() = metrics(environmentId,
+  serviceId, measurements:[DISK_USAGE_GB], groupBy:[SERVICE_ID], startDate
+  REQUIRED, sampleRateSeconds, averagingWindowSeconds){values{ts value}};
+  active deployment via deployments(input:{environmentId,serviceId}) —
+  deploymentCurrent gone; deploymentLogs(deploymentId,filter,limit:N)
+  {message timestamp} — `limit` not `last`, returns bare list.
+
+### Row 88 completion — vacuum landed (2026-11-12 ~08:30-09:00Z)
+- DiskFull lesson: first run died at 6.9 GiB free (VACUUM FULL needs free ≈ live
+  table content; .7 segment = ~6 GB written before wall). User expanded volume
+  50,000 MB -> 80,000 MB (postgres-volume), reran command.
+- Metric curve: 41.33 flat -> 44.47 GB peak 07:30Z (both copies) -> 30.88 mid
+  -> 22.93 (08:00) -> 19.62 (08:30) -> **19.62 (09:00) STABLE ×2 = floor**.
+- RESULT: **41.33 GB -> 19.62 GB metric (≈21.7 GB reclaimed)**; in-DB 39,450,326,719
+  -> ~18 GiB live (console final line pending user paste).
+- KEY CAVEAT: floor 19.62 GB is LIVE data (post-3-purge), NOT bloat — so the
+  plan's "shrink to ~10 GB" is NOT yet safe (usage 19.62 > 10). Safe shrink now
+  = 25,600 MB (25 GB). To go lower: trim live checkpoint state (e.g.
+  RETENTION_DAYS_COMPLETED 30->14, user decision) + future vacuum; or run
+  `pg_size_report` in console (SELECT-only) to see composition first.
+- Beat state: task 8 = crontab 2 (17 3 * * *), enabled CHECKED, verified.
+  Volume left at 80,000 MB pending user's shrink decision.
+
+### Row 89 — checkpoint-diet BUILT (2026-11-12, post-vacuum follow-up)
+- User Q: "why is so much data in the database" → verified 200 jobs in the 30d
+  window hold ~19.6 GB of checkpoint trio (~98 MB/job) — quadratic write
+  amplification (cumulative messages/agent_logs re-serialized every superstep,
+  JsonPlusSerializer uncompressed), ZERO readers once terminal-completed
+  (exhaustive grep: saver=live threads, _check_and_create_approval=waiting_
+  approval, retention, FM archive loader). User: "yes plan it out".
+- BUILT (plan linear-hugging-russell.md, TDD): retention.py `_DIET_STATUSES`
+  (completed+cancelled), `_diet_enabled/_diet_cutoff/_diet_dead_end/_diet_page/
+  _diet_checkpoints` (pure `_delete_checkpoint_threads` in id-cursor batches,
+  NO job-row/children/archive deletion); wired into purge_retention tail
+  immediately BEFORE `_maybe_reclaim` (diet's fresh deletes feed the bloat bar
+  = structural fix for Row 87's autovacuum no_bloat race); report["diet"] key
+  (no renames); _dry_run_report gains diet_jobs/diet_checkpoint_threads;
+  settings RETENTION_DIET_ENABLED=True / RETENTION_DIET_GRACE_HOURS=24;
+  purge_retention command dry-run prints diet lines; tasks.py docstring.
+- Failed jobs NEVER dieted (D1 forensics + FM-archive-first); parked/resumable
+  never (re-drive + approval resume). Verified interaction: cancelled job
+  dieted today → purge-expired in 5d → _archive_thread returns skipped="empty",
+  no counters — harmless.
+- Local dry-run proof: **diet jobs 93, diet checkpoint threads 28,051**
+  (deletes nothing). Suites: test_retention_archive 33P (9 new TestCheckpointDiet)
+  + wave55 sibling 24P; ruff clean; full gate running.
+- Gate run 1 (b4d5eoezo): 2 failed / 6057P — RCA: (1) wave35
+  test_purges_expired_deadends_spares_everything_else = REAL semantics
+  collision (fresh_completed at FRESH=1d is past the 24h diet grace → dieted;
+  test intent preserved by seeding fresh completed at 2h, inside both
+  windows); (2) wave56b test_redispatch_consults_the_lock = ARTIFACT of
+  editing tasks.py (2-line docstring) MID-GATE-RUN — line shift moved the
+  function's recorded firstlineno, inspect.getsource read shifted lines and
+  missed the JobExecutionLock token; passes on stable tree (proven two-file
+  run). STANDING RULE reinforced: NEVER edit gate-covered files while a gate
+  is running. Three-suite rerun green 51P. Gate run 2 (boxeo4vqw) launched,
+  NO edits until it lands.
