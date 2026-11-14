@@ -982,3 +982,39 @@ concurred, code-verified risk assessment.
   by ID); metrics() returns a LIST of series (values inside [0]["values"]);
   serviceInstances not services for env listing; delete-confirm forms have
   no form-id — parse the action="" form generically.
+
+### Row 90 — RCA job 1728: 5000+ expected, 1 delivered (2026-11-14, subagent evidence pull)
+- finland.dlapiper.com people directory. Intake: sample profile URL + GLOBAL www listing in
+  listing box (note on job: "about 5000 attorneys with pagination") → input_mode=list_page,
+  page_type=product (views.py:3117-3124, 3538-3539; src/intake_coerce.py PDP vocabulary is
+  commerce-only, /en/people/* doesn't coerce).
+- POISON CHAIN (each gate passed partial evidence downstream):
+  1. www.dlapiper.com/en/people = Next.js client-rendered shell: navigator browser-verified
+     25 cards (browser_traverse step 1 results_items=25), deterministic http_navigation got
+     CLEAN ZERO over HTTP — no reconciliation of the two verdicts anywhere.
+  2. validate_coverage SKIPPED on a bogus captured "API" (mega-menu-header — a menu, not a
+     results API) → false 100% (validate_coverage.py:293).
+  3. code_writer's draft KNEW the truth: DEFAULT_LISTING_URL=finland.dlapiper.com/en/landing/people
+     (Drupal server-rendered, writer self-test discovered 15 URLs; www → 0) — but candidate
+     loop = criteria-first, break on first non-zero.
+  4. code_tester ran prescribed www discover-only → 0 URLs → PASS anyway (bounded-scope waiver
+     subagents.py:6488 + seed-file verification scope; harness probe inconclusive → no
+     zero_yield verdict armed).
+  5. run_execution primary clean zero → job-77 RC1 rescue: only distinct same-domain fallback
+     = the SEED PROFILE page → discovery over a profile yields exactly 1 link (itself) →
+     adoption gate is merely >0 (run_execution.py:1205-1220) → adopted, COMPLETED products=1.
+     Code documents the 0-item profile hazard (:1537-1547) but not the 1-item-self-match shape.
+  6. No min-yield floor for list_page ≥1 row; [SCOPE-SHORTFALL] only fires for firstn+numeric
+     (tasks.py:92-118). skill_learner post-hoc even named the hub-vs-country divergence and
+     skipped it (skipped_specific).
+- CLASS: recombination of known classes (wave-65 F4 seed/listing boxes; nov9 zero-yield +
+  unmeasured listing verdicts; wave-71 tiny-success-vs-honest-failure) + NEW twist:
+  browser-verified listing vs HTTP-zero divergence feeding a self-crippled rescue whose
+  1-self-match false positive passes every >0 gate.
+- FIX QUEUE (ranked, not yet built): A. rescue self-match guard (yield==1 && ==seed → treat
+  as zero, keep chain going) B. draft's DEFAULT_LISTING_URL/LISTING_URLS promoted into the
+  execution fallback chain ahead of the seed profile (writer's self-heal data is already there)
+  C. browser-vs-http yield reconciliation (navigator cards>0 + http=0 → don't trust strategy
+  verdict / arm zero_yield) D. list_page min-yield floor or [SCOPE-SHORTFALL]-style honest
+  disclosure when discovered ≪ expectation E. coverage gate: menu-API capture must not skip
+  coverage F. tester: prescribed discover-only run with 0 links must not PASS.
