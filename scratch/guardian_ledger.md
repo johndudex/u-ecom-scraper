@@ -1018,3 +1018,43 @@ concurred, code-verified risk assessment.
   verdict / arm zero_yield) D. list_page min-yield floor or [SCOPE-SHORTFALL]-style honest
   disclosure when discovered ≪ expectation E. coverage gate: menu-API capture must not skip
   coverage F. tester: prescribed discover-only run with 0 links must not PASS.
+
+### Row 90b — Adversarial critique of Row 90 (2026-11-14, independent critic subagent, primary-source re-verification)
+- VERDICT: mechanism STANDS WITH CORRECTIONS. All 10 code claims + core log chain re-confirmed
+  at cited lines / fresh log pulls. TWO MATERIAL RCA ERRORS found:
+- C1 (identity of the 1 row): NOT a seed self-match. The delivered row = **Tiina Onkamo**
+  (finland.dlapiper.com/en/people/tiina-onkamo) — the single "Related employees" carousel link
+  on the seed profile page (live-verified: exactly 1 regex-matching anchor on the 816KB seed
+  HTML; input_urls.json = [tiina-onkamo]; dashboard output preview = Tiina Onkamo, Helsinki).
+  This is the people-directory twin of the PDP recommendation-carousel contamination that
+  wave-34/37 demote fixed FOR COMMERCE ONLY (_jsonld_product_entity needs Product; a Person
+  profile never trips it). ⇒ Original fix A (yield==1 && ==seed) would NOT have fired here —
+  the guard must be "discovery over an item page / 1-link yield = junk", not identity-based.
+- C2 (default-never-used REFUTED): the draft's candidate loop FALLS THROUGH on zero — the
+  finland/en/landing/people default WAS tried (writer run 2, execution probe, and by the
+  clean-zero outcome the primary execution too) and transiently yielded 0: 15 links at
+  06:06:33 → 0 at 06:06:44 (11 s later, same code) → 0 through execution → 20 links today
+  with ?page=1 (bare URL still 0). Writer run 1 had SCRAPED 5 valid rows (first = Nina
+  Aganimov) 4 minutes before the zero. ⇒ "promote the default" (old fix B) is NOT a
+  guaranteed fix — the landing was zeroing at execution time too; server-side cause unproven
+  (rate-limit most plausible).
+- MINOR: tester Discovered-0 stdout at 06:06:45 was the writer's run-2 self-test (tester's own
+  Phase-1 = tool #2 at 06:07:49, stdout truncated; PASS plausibly based on the 1-row Nina
+  sample under the active bounded-scope waiver); API-capture 06:00:23 vs coverage-skip
+  06:03:30 conflated; browser url_examples = 20 (25 = traverse results_items); /jobs/ header
+  "Listing: seed URL" is a UI display quirk, not intake evidence; www profile links are
+  3→4-segment (/en/people/<letter>/<slug>) so the draft's regex wouldn't match them anyway.
+- ALT HYPOTHESES: scope-cap KILLED (no --limit logged; discovery genuinely returned 1);
+  www-yielded-1 KILLED; proxy/tier difference REFUTED (all runs same container, "http-based,
+  running locally"); intake misclassification ALIVE as design critique only.
+- REVISED FIX QUEUE (supersedes Row 90's A–F): 1. adoption floor + item-page-as-listing guard
+  (extend the EXISTING listing_yield_failure machinery from the zero-side run_execution.py
+  docstring :1028-1050 to the adoption side :1205+) 2. browser-vs-HTTP listing divergence →
+  arm zero_yield / browser lane (now MORE load-bearing: URL choice alone can't save the run —
+  both listings zeroed over HTTP while the browser saw 25) 3. menu-API must not satisfy the
+  coverage skip 4. tester: discover-only 0-links must not PASS (waiver re-scope) 5. people-
+  directory vocabulary in intake/demote (bigger design item, separate wave). UNVERIFIABLE:
+  exact src_url string, primary-run stdout echo, tester verdict text, exact intake scope
+  values, server-side cause of the 15→0 flip, www soft-block variant at job time (now 429 to
+  critic's egress IP; 200/66KB/0-links + browser-25 same-IP at job time still supports
+  client-rendering).
