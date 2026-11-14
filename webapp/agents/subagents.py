@@ -6489,9 +6489,13 @@ def build_code_tester_message(state: dict) -> list:
     if _scope_l in ("firstn", "filter") or str(state.get("scope_value") or "").strip():
         _tester_volume_rule = (
             " BOUNDED SCOPE: this job runs under a firstn/filter scope, so a "
-            "small genuine yield that covers the scope is CORRECT — do NOT "
-            "flag sub-page-size discovery as a volume defect (the "
-            "deterministic gate waives it for bounded scopes too)."
+            "small NONZERO genuine yield that covers the scope is CORRECT — "
+            "do NOT flag sub-page-size discovery as a volume defect (the "
+            "deterministic gate waives it for bounded scopes too). This "
+            "waiver NEVER covers ZERO discovery: 0 discovered links is a "
+            "discovery failure (dead/wrong listing or client-rendered page), "
+            "not a bounded scope — record it as a HIGH issue; a PASS resting "
+            "on seed-file extraction alone is invalid."
         )
     else:
         _tester_volume_rule = ""
@@ -6527,6 +6531,14 @@ def build_code_tester_message(state: dict) -> list:
             "- A FAIL is expected if Phase 1 discovers category/landing page URLs instead of product URLs\n"
             "- This is a navigation scraper — input_urls.json is a seed hint, "
             "NOT the source of truth. Products come from the scraper's own discovery.\n"
+            # [job-1728] A zero-link Phase-1 run is a discovery failure, never
+            # a bounded-scope pass: the injected www listing served 0 profile
+            # links over HTTP while the prod browser showed 25 cards, the
+            # tester PASSed on the seed-file row, and the run finalized
+            # COMPLETED products=1.
+            "- A Phase-1 discovery run that reports 0 discovered URLs is a "
+            "discovery failure — flag it HIGH even under a bounded scope; do "
+            "not PASS on seed-file extraction alone.\n"
         )
 
         # Coverage-target context (Tier 2/3 inputs). The orchestrator stamps

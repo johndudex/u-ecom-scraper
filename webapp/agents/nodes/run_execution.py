@@ -1073,6 +1073,82 @@ def _execution_zero_discovery(result: dict) -> bool:
             return False
 
 
+def _rescue_junk_yield(retry_result: dict) -> dict | None:
+    """[job-1728] Is the listing-fallback RESCUE's yield the junk shape?
+
+    Prod 1728 (dlapiper people directory): the rescue crawled the SEED
+    PROFILE page, discovery over it found exactly 1 related-profile link,
+    extraction shipped that 1 row — and the bare ``>0`` adoption gate read
+    "1 item" as a working fallback and finalized COMPLETED products=1. The
+    zero side has rejected this shape since job-85 (``ZERO_YIELD_JUNK_LINKS``:
+    "a real listing page serves dozens of cards; 1-2 links is a detail page,
+    not a catalog"); the adoption side must hold the rescue to the SAME bar —
+    the fallback's DISCOVERY leg must prove a catalog, not merely ship rows.
+
+    Junk shapes (retry output's ``metadata.discovery_coverage``):
+    - the shared predicate ``listing_yield_failure`` fires (raw zero,
+      ``empty_first_page``, exhaustion with no usable yield);
+    - raw ``discovered_urls`` ≤ ``ZERO_YIELD_JUNK_LINKS`` even when rows
+      shipped — discovery over a detail page yields its self/related links
+      (the 1728 shape: 1 related-profile link, found=1);
+    - ``discovered_urls == 0`` with rows present — the rows came from the
+      seed file, not from the fallback listing.
+
+    Returns a small evidence dict (``reason`` + counts) for the admission
+    trail, or ``None`` when the rescue's yield is catalog-grade OR the
+    coverage is missing/unreadable — the gate stays a no-op on missing data
+    (the repo-wide convention; the legacy adoption contract then holds).
+    """
+    output_file = (retry_result or {}).get("output_file") or ""
+    if not output_file or not os.path.isfile(output_file):
+        return None
+    try:
+        import json as _json
+
+        with open(output_file, encoding="utf-8", errors="replace") as f:
+            data = _json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    cov = (data.get("metadata") or {}).get("discovery_coverage") or {}
+    if not isinstance(cov, dict) or not cov:
+        return None
+    disc = cov.get("discovered_urls")
+    if isinstance(disc, (list, tuple)):
+        disc = len(disc)
+    try:
+        disc_n = int(disc or 0)
+    except (TypeError, ValueError):
+        return None
+    try:
+        from src.listing_discovery import ZERO_YIELD_JUNK_LINKS, listing_yield_failure
+
+        if listing_yield_failure(cov):
+            return {
+                "reason": "listing_yield_failure",
+                "discovered_urls": disc_n,
+                "stop_reason": str(cov.get("stop_reason") or ""),
+            }
+        if disc_n <= ZERO_YIELD_JUNK_LINKS:
+            return {
+                "reason": "junk_yield",
+                "discovered_urls": disc_n,
+                "junk_floor": ZERO_YIELD_JUNK_LINKS,
+                "stop_reason": str(cov.get("stop_reason") or ""),
+            }
+    except Exception:
+        # Shared module unavailable — degrade to the raw-count arm only.
+        if disc_n <= 2:
+            return {
+                "reason": "junk_yield",
+                "discovered_urls": disc_n,
+                "junk_floor": 2,
+                "stop_reason": str(cov.get("stop_reason") or ""),
+            }
+    return None
+
+
 def _maybe_retry_execution_listing(
     result: dict,
     state: ScrapeState,
@@ -1203,6 +1279,24 @@ def _maybe_retry_execution_listing(
             _admit("rescue_result_unusable", fallback_listing=alt[:200])
             return result
         _n = int(retry_result.get("product_count") or 0)
+        _junk = _rescue_junk_yield(retry_result)
+        if _n > 0 and _junk:
+            # [job-1728] The fallback "listing" yielded a detail page's
+            # self/related links, not a catalog — its rows are carousel
+            # contamination, whatever their count. The honest zero stands.
+            logger.warning(
+                "run_execution: listing fallback produced %d items but its "
+                "discovery yield is the junk shape (%s; %s) — keeping the "
+                "primary honest zero [job-1728]",
+                _n, _junk.get("reason"), _junk.get("discovered_urls"),
+            )
+            _admit(
+                "rescue_junk_yield_rejected",
+                fallback_listing=alt[:200],
+                items=_n,
+                **_junk,
+            )
+            return result
         if _n > 0:
             logger.info(
                 "run_execution: listing fallback produced %d items (primary "

@@ -142,6 +142,23 @@ class TestExecutionZeroDiscovery:
 # ─── RC1: the bounded wrapper ────────────────────────────────────────────────
 
 
+def _yield_result(tmp_path, discovered, found, product_count,
+                  name="output_rescue.json"):
+    """A rescue-redispatch result with a HEALTHY-shape output file whose
+    discovery_coverage is fully specified (the fallback listing's own
+    discovery leg is what the [job-1728] adoption guard judges)."""
+    out = tmp_path / name
+    out.write_text(json.dumps({
+        "products": [{"title": f"p{i}"} for i in range(max(product_count, 0))],
+        "metadata": {"discovery_coverage": {
+            "discovered_urls": discovered, "found": found,
+            "stop_reason": "short_page",
+        }},
+    }))
+    return {"execution_status": "SUCCESS", "output_file": str(out),
+            "product_count": product_count}
+
+
 class TestMaybeRetryExecutionListing:
     def test_zero_primary_retries_once_and_adopts_fallback(self, tmp_path):
         from agents.nodes.run_execution import _maybe_retry_execution_listing
@@ -150,9 +167,12 @@ class TestMaybeRetryExecutionListing:
 
         def redispatch(alt):
             calls.append(alt)
-            r = _zero_result(tmp_path)
-            r["product_count"] = 40
-            return r
+            # [job-1728] adoption now requires a non-junk DISCOVERY yield on
+            # the fallback: the old fixture reused _zero_result (0 discovered)
+            # with a forced 40-row count — the exact seed-rescue junk shape
+            # the new guard refuses. A healthy fallback discovers URLs.
+            return _yield_result(tmp_path, discovered=40, found=40,
+                                 product_count=40)
 
         result = _maybe_retry_execution_listing(
             _zero_result(tmp_path), _state(), JOB_URL, redispatch
@@ -206,6 +226,90 @@ class TestMaybeRetryExecutionListing:
             lambda alt: calls.append(alt),
         )
         assert calls == []
+
+
+# ─── [job-1728] adoption requires a NON-junk discovery yield ─────────────────
+
+
+class TestRescueJunkYieldGuard:
+    """Job 1728 (dlapiper people directory): the primary zeroed on the
+    injected www listing, the rescue crawled the SEED PROFILE page, discovery
+    over it found exactly 1 related-profile link (tiina-onkamo), extraction
+    shipped that 1 row — and the bare ``>0`` adoption gate adopted it as
+    COMPLETED products=1. The zero side has known the junk shape since job-85
+    (``ZERO_YIELD_JUNK_LINKS``: "1-2 links is a detail page, not a catalog");
+    the adoption side must consult the same evidence. The desired 1728
+    outcome: the honest zero stands."""
+
+    def test_single_link_yield_refuses_adoption(self, tmp_path):
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
+
+        calls = []
+        rescue = _yield_result(tmp_path, discovered=1, found=1, product_count=1)
+        result = _maybe_retry_execution_listing(
+            _zero_result(tmp_path), _state(), JOB_URL,
+            lambda alt: (calls.append(alt), rescue)[1],
+        )
+        assert calls == [BRAS]
+        assert result["product_count"] == 0  # the primary honest zero stands
+        events = [
+            a.get("event")
+            for a in result.get("listing_rescue_admissions", [])
+        ]
+        assert "rescue_junk_yield_rejected" in events
+
+    def test_zero_discovered_with_rows_refuses_adoption(self, tmp_path):
+        # Rows that exist despite zero discovery came from the seed file, not
+        # from the fallback listing — adopting proves nothing about it.
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
+
+        rescue = _yield_result(tmp_path, discovered=0, found=5, product_count=5)
+        result = _maybe_retry_execution_listing(
+            _zero_result(tmp_path), _state(), JOB_URL, lambda alt: rescue,
+        )
+        assert result["product_count"] == 0
+        events = [
+            a.get("event")
+            for a in result.get("listing_rescue_admissions", [])
+        ]
+        assert "rescue_junk_yield_rejected" in events
+
+    def test_boundary_exactly_at_junk_floor_refuses(self, tmp_path):
+        # ZERO_YIELD_JUNK_LINKS is inclusive: 2 discovered links is still a
+        # detail page (self + one related), not a catalog.
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
+
+        rescue = _yield_result(tmp_path, discovered=2, found=2, product_count=2)
+        result = _maybe_retry_execution_listing(
+            _zero_result(tmp_path), _state(), JOB_URL, lambda alt: rescue,
+        )
+        assert result["product_count"] == 0
+
+    def test_healthy_fallback_yield_still_adopts(self, tmp_path):
+        # The original job-77 shape: the navigator-promoted /bras listing
+        # discovered 107 URLs and the rescue extracted 40 rows — a real
+        # catalog. Adoption must keep working for it.
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
+
+        rescue = _yield_result(tmp_path, discovered=107, found=40,
+                               product_count=40)
+        result = _maybe_retry_execution_listing(
+            _zero_result(tmp_path), _state(), JOB_URL, lambda alt: rescue,
+        )
+        assert result["product_count"] == 40
+        assert result["listing_fallback"]["adopted"] is True
+
+    def test_unreadable_retry_output_keeps_legacy_adoption(self, tmp_path):
+        # No output file → no coverage → the gate stays a no-op on missing
+        # data (the repo-wide convention); the old adoption contract holds.
+        from agents.nodes.run_execution import _maybe_retry_execution_listing
+
+        rescue = {"execution_status": "SUCCESS", "product_count": 7}
+        result = _maybe_retry_execution_listing(
+            _zero_result(tmp_path), _state(), JOB_URL, lambda alt: rescue,
+        )
+        assert result["product_count"] == 7
+        assert result["listing_fallback"]["adopted"] is True
 
 
 class TestArgsWithListingUrl:

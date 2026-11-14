@@ -249,6 +249,20 @@ class TestTesterVolumeWaiver:
         txt = self._tester_text({"scope": "", "scope_value": "25"})
         assert "BOUNDED SCOPE" in txt
 
+    def test_bounded_waiver_carves_out_zero_discovery(self):
+        """[job-1728] The bounded-scope waiver must never license a PASS over
+        ZERO discovery: the tester prescribed the www discover-only run, got
+        0 links, and PASSed on the seed-file row. Sub-page-size ≠ zero."""
+        txt = self._tester_text({"scope": "firstn", "scope_value": "10"})
+        assert "BOUNDED SCOPE" in txt
+        assert "NEVER covers ZERO discovery" in txt
+
+    def test_phase1_zero_links_reported_as_failure(self):
+        """[job-1728] Navigation/list_page validation must name a zero-link
+        Phase-1 discovery run a failure regardless of scope."""
+        txt = self._tester_text({})
+        assert "0 discovered URLs is a discovery failure" in txt
+
 
 # ─── N8: RC1 reaches the clean rc=0-no-output run ────────────────────────────
 
