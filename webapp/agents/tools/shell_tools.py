@@ -597,6 +597,25 @@ def get_shell_tools(
             if _seed_note:
                 logger.info("run_scraper: %s", _seed_note)
 
+        # [wave-73 fix-2] Absolutize the seed the draft is about to read. The
+        # writer emits relative seeds ("--input input_urls.json") that resolve
+        # next to the draft — true on the browser lane (its cwd IS the scraper
+        # dir) and false on this lane (cwd = project root), which is how 1796's
+        # seed read Errno-2'd and the draft fell back to a worse URL. Both
+        # lanes now receive the same absolute path. Only rewrite when the
+        # sibling file actually exists: a URL value or a path pointing
+        # elsewhere is left untouched.
+        _scraper_dir = os.path.dirname(full_path) or cwd
+        for _i, _arg in enumerate(cmd_args):
+            if _arg == "--input" and _i + 1 < len(cmd_args):
+                _val = cmd_args[_i + 1]
+                if (not os.path.isabs(_val)
+                        and "://" not in _val
+                        and os.path.isfile(os.path.join(_scraper_dir, _val))):
+                    cmd_args[_i + 1] = os.path.abspath(
+                        os.path.join(_scraper_dir, _val))
+                break
+
         # Discovery env overrides — computed ONCE for BOTH paths. (Previously
         # this block lived inside `if needs_browser:`, so the HTTP/local branch
         # below referenced an unassigned `env_overrides` → UnboundLocalError on
@@ -917,8 +936,19 @@ def get_shell_tools(
                 if _seed_note:
                     _out += f"\n[{_seed_note}]"
                 return _out
-            except subprocess.TimeoutExpired:
-                return f"Scraper timed out after {timeout}s"
+            except subprocess.TimeoutExpired as exc:
+                # [wave-73 fix-3] The captured output IS the hang forensics —
+                # Row 92 (revolve 1794) burned three writer windows with zero
+                # stderr on disk because this handler dropped what
+                # subprocess.run had already captured. Attach the tails.
+                out_tail = (getattr(exc, "stdout", None) or "").strip()
+                err_tail = (getattr(exc, "stderr", None) or "").strip()
+                msg = f"Scraper timed out after {timeout}s"
+                if out_tail:
+                    msg += f"\n[stdout tail] {out_tail[-2000:]}"
+                if err_tail:
+                    msg += f"\n[stderr tail] {err_tail[-2000:]}"
+                return msg
             except Exception as exc:
                 return f"Error running scraper: {exc}"
 

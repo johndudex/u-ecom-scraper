@@ -2647,14 +2647,32 @@ def check_accessibility(state: ScrapeState, config: RunnableConfig) -> Command:
 
     logger.info("check_accessibility: probing %s (job %s)", url[:100], job_id)
 
+    # [wave-73 fix-5] The admission gate walked this exact ladder seconds ago
+    # and stashed it when it did not convict — consume it instead of paying
+    # the re-walk (~75s of hopeless-site wall time per job on Row 92's
+    # evidence). Freshness TTL guards the handoff; a miss re-probes as today.
+    data = None
     try:
-        from .tools.probe_tools import run_probe_with_captcha_check
+        from .tools.probe_tools import take_admission_probe
 
-        data = run_probe_with_captcha_check(url, render_js=True, job_id=job_id)
-    except Exception as exc:
-        logger.warning("check_accessibility: probe failed, continuing: %s", exc)
-        _notify_phase(job_id, "accessibility_check", "done")
-        return _accessibility_goto(state)
+        data = take_admission_probe(url, job_id)
+    except Exception:
+        data = None
+    if data:
+        logger.info(
+            "check_accessibility: [PROBE-HANDOFF] job %s reuses the admission "
+            "gate's ladder (%d rung(s)) — no re-probe",
+            job_id, len(data.get("rung_outcomes") or []),
+        )
+    else:
+        try:
+            from .tools.probe_tools import run_probe_with_captcha_check
+
+            data = run_probe_with_captcha_check(url, render_js=True, job_id=job_id)
+        except Exception as exc:
+            logger.warning("check_accessibility: probe failed, continuing: %s", exc)
+            _notify_phase(job_id, "accessibility_check", "done")
+            return _accessibility_goto(state)
 
     if data.get("probe_failed"):
         # [wave-55 H1] Honest all-fail tail: every rung came back empty and

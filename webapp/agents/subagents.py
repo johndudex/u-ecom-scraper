@@ -17,6 +17,8 @@ Usage (from graph.py)::
 
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
 import os
 import re
@@ -338,6 +340,53 @@ def _run_scraper_target(args: tuple, kwargs: dict) -> str:
                 target = arg
                 break
     return str(target or "")
+
+
+class WriterWasteGuard:
+    """[wave-73 fix-4] code_writer-only waste breaker (Row 92b, job 1794).
+
+    Revolve burned three writer windows on consecutive full-draft self-tests
+    that each died on a subprocess timeout with zero diagnostic output — the
+    writer kept re-running the SAME full draft, every window one the tester
+    never saw. Two consecutive scraper_draft-bucket timeouts arm a refusal:
+    further full-draft runs are refused with instructions to probe the cause
+    with a tiny script or finalize for code_tester. A productive run resets
+    the streak (a real fix re-arms nothing); probe-family scripts — the
+    writer's legitimate diagnosis path — are a different cap bucket and are
+    never refused. Scoped to the writer's own tool instance: code_tester's
+    evidence path is untouched."""
+
+    CONSECUTIVE_DRAFT_TIMEOUTS = 2
+
+    def __init__(self) -> None:
+        self._streak = 0
+
+    def observe(self, bucket: str, result: object) -> None:
+        """Record a run outcome. Only scraper_draft results move the streak:
+        a timeout extends it, any other result (success, non-zero exit, a
+        refusal) resets it."""
+        if bucket != "scraper_draft":
+            return
+        text = result if isinstance(result, str) else ""
+        if text.startswith("Scraper timed out after"):
+            self._streak += 1
+        elif text:
+            self._streak = 0
+
+    def check(self, bucket: str) -> str | None:
+        """The pre-call refusal, ``None`` when the bucket may run."""
+        if bucket != "scraper_draft":
+            return None
+        if self._streak >= self.CONSECUTIVE_DRAFT_TIMEOUTS:
+            return (
+                "run_scraper refused: your full-draft self-test has timed out "
+                f"{self._streak} time(s) in a row and every window you burn "
+                "here is one the tester never sees. Stop re-running the same "
+                "full draft — diagnose with a small probe_*.py script (probe "
+                "runs have their own budget) or finalize the draft for "
+                "code_tester."
+            )
+        return None
 
 
 def _is_api_field(info: object) -> bool:
@@ -2438,6 +2487,44 @@ def _apply_guards(tools: list, agent_name: str) -> list:
         for i, t in enumerate(tools):
             if getattr(t, "name", "") == "run_scraper":
                 tools[i] = apply_guard(t, _make_guard(_cap_run_scraper))
+
+        # [wave-73 fix-4] The waste breaker rides OUTSIDE the cap guard: it
+        # pre-refuses when armed, and observes each real result so two
+        # consecutive full-draft timeouts arm it (probe-family results never
+        # move the streak — see WriterWasteGuard).
+        _waste = WriterWasteGuard()
+
+        def _observe_and_run(func):
+            if inspect.iscoroutinefunction(func):
+                @functools.wraps(func)
+                async def _async_wrapper(*args, **kwargs):
+                    bucket = _run_scraper_bucket(
+                        _run_scraper_target(args, kwargs))
+                    blocked = _waste.check(bucket)
+                    if blocked:
+                        return blocked
+                    result = await func(*args, **kwargs)
+                    _waste.observe(
+                        bucket, result if isinstance(result, str) else "")
+                    return result
+                return _async_wrapper
+
+            @functools.wraps(func)
+            def _sync_wrapper(*args, **kwargs):
+                bucket = _run_scraper_bucket(
+                    _run_scraper_target(args, kwargs))
+                blocked = _waste.check(bucket)
+                if blocked:
+                    return blocked
+                result = func(*args, **kwargs)
+                _waste.observe(
+                    bucket, result if isinstance(result, str) else "")
+                return result
+            return _sync_wrapper
+
+        for i, t in enumerate(tools):
+            if getattr(t, "name", "") == "run_scraper":
+                tools[i] = apply_guard(t, _observe_and_run)
         # [wave-23 W23-2] Draft-first forcing function — see apply_draft_nudge.
         tools = apply_draft_nudge(tools)
         # [wave-25 W25-b] Anti-read-spiral nudge — see apply_anti_read_nudge.

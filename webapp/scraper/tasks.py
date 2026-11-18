@@ -16,6 +16,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -683,7 +684,7 @@ def _gate_output_rows(rows: list) -> tuple[list, list[str], bool]:
     return kept, notes, changed
 
 
-def _variant_collapse_note(rows: list) -> str:
+def _variant_collapse_note(rows: list, title_key: str = "title") -> str:
     """[wave-55 R6b M15] The duplicate-title disclosure, "" when all distinct.
 
     Prod 1212 shipped 10 rows for 3 products (SFCC colourways) and prod 1191
@@ -693,11 +694,13 @@ def _variant_collapse_note(rows: list) -> str:
     aggregate duplicate-title share over it (which is what catches a
     multi-product collapse where no one title dominates). Under the threshold
     a duplicate is still disclosed — never silently passed — just not called a
-    collapse.
+    collapse. [wave-73] ``title_key`` is the schema-resolved title-ish key —
+    the 1772-class job whose rows carry ``product name`` must disclose on the
+    key it actually ships, not on a literal ``title`` it was never asked for.
     """
     from collections import Counter
 
-    titles = [str(r.get("title") or "").strip().casefold()
+    titles = [str(r.get(title_key) or "").strip().casefold()
               for r in rows if isinstance(r, dict)]
     titles = [t for t in titles if t]
     total = len(titles)
@@ -714,6 +717,238 @@ def _variant_collapse_note(rows: list) -> str:
         return (f"[VARIANT-COLLAPSE] {detail} — colour/fragment variant rows "
                 "are presented as distinct products")
     return f"[DUPLICATE-TITLES] {detail}"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [wave-73] The schema-aware COMPLETED bar (Row 92b: jobs 1790/1772)
+# ═══════════════════════════════════════════════════════════════════════════
+
+# The standing bar reads literal ``title`` + ``price`` — but a partner job
+# whose schema IS the request body (the api carve-out returns the mapping
+# identity deliberately) ships rows keyed by THAT schema: ``current_price``,
+# ``product name``, ``description`` ... The bar killed real hauls because the
+# keys it demanded were never in the contract. The resolver below maps the
+# job's declared fields to the title-ish / price-ish keys, and row-ness is
+# judged through them; jobs whose schema already says ``title``/``price`` (or
+# that declare nothing) resolve to CANONICAL mode — byte-for-byte today's bar.
+
+# [wave-73 S6 hardening] Text values that are structurally present but carry
+# no information: a row whose only populated declared fields are these is the
+# junk shape the bar exists to fail ({current_price: 0.0, description: "-",
+# id: "0", remarks: "In Stock"} passed every strip-only check).
+_PLACEHOLDER_TEXT_VALUES = frozenset({
+    "", "-", "--", "—", "–", "n/a", "n.a.", "na", "null", "none", "nil",
+    "tbd", "tba", "unknown", "in stock", "instock", "out of stock",
+    "sold out", "available", "unavailable", "backordered",
+    "pre-order", "preorder", "true", "false", "yes", "no", "0", "0.0",
+})
+_CHALLENGE_TEXT_MARKERS = (
+    "just a moment", "access denied", "attention required",
+    "pardon our interruption", "are you a robot", "verify you are",
+    "captcha", "unusual traffic", "checking your browser",
+    "enable javascript", "request blocked", "bot verification",
+)
+# Secondary/old-price spellings are NOT the bar's price: a schema that only
+# declares ``previous_price`` has no selling price to demand.
+_SECONDARY_PRICE_TOKENS = (
+    "previous", "old", "was", "rrp", "list", "original", "msrp",
+    "compare", "strike",
+)
+_TITLE_NAME_EXACT_CHIPS = frozenset({
+    "name", "product name", "product_name", "item name", "item_name",
+    "full name", "product title", "producttitle",
+})
+
+
+def _text_has_substance(value) -> bool:
+    """[wave-73 S6] The text-side realness rule: length ≥ 2, not a
+    placeholder from the denylist, no challenge-page marker. A lone "0", a
+    "-", an "In Stock" — the constructed false-pass's whole wardrobe — is
+    not substance."""
+    s = str(value if value is not None else "").strip()
+    if len(s) < 2:
+        return False
+    c = s.casefold()
+    if c in _PLACEHOLDER_TEXT_VALUES:
+        return False
+    return not any(m in c for m in _CHALLENGE_TEXT_MARKERS)
+
+
+def _schema_bar_keys(declared, analysis=None) -> dict:
+    """[wave-73] Which declared output keys are the bar's title-ish /
+    price-ish, and what row form judges them.
+
+    ``declared`` is the job's shipped key list (post-mapping keys when the
+    wave-36 mapping resolved, else the intake chips verbatim); ``analysis``
+    is the content analyzer's artifact (``content_analysis``) whose
+    ``fields[chip].selector`` map is the in-graph evidence of what maps to
+    what. Resolution per role: literal key → alias table (ALIAS_FIELDS,
+    reversed) → chip heuristics (``current_price`` beats ``previous_price``;
+    ``rrp``/``was-price`` are NOT the selling price) → the artifact's
+    selector hints (a chip named ``charge`` whose source is
+    ``JSON-LD Product.offers.price`` is price-ish).
+
+    Modes: ``canonical`` (declared empty, or both roles resolved to the
+    literal ``title``/``price``) keeps today's bar byte-for-byte; ``both``
+    (a renamed title-ish AND price-ish) demands substantive title + numeric
+    price under the resolved keys — 1772's shape; ``any`` (one role or
+    neither resolved) demands ≥1 real non-bookkeeping declared value —
+    1790's shape. Bookkeeping fields (url/src_url/scraped_at/status_code)
+    never resolve to a role and are excluded from the declared list.
+    """
+    clean: list[str] = []
+    for f in declared or []:
+        s = str(f or "").strip()
+        try:
+            from src.content_types import BOOKKEEPING_FIELDS
+
+            if s and s not in BOOKKEEPING_FIELDS:
+                clean.append(s)
+        except Exception:
+            if s:
+                clean.append(s)
+    if not clean:
+        return {"title": "title", "price": "price", "declared": [],
+                "mode": "canonical"}
+    try:
+        from src.field_mapping import ALIAS_FIELDS as _ALIASES
+
+        title_aliases = {k for k, v in _ALIASES.items() if v == "title"}
+        price_aliases = {k for k, v in _ALIASES.items() if v == "price"}
+    except Exception:
+        title_aliases, price_aliases = set(), set()
+    low = {c.casefold(): c for c in clean}
+
+    def _artifact_hint(kind: str):
+        try:
+            fields = (analysis or {}).get("fields") or {}
+        except Exception:
+            return None
+        pattern = (r"(?:^|[./_\-])(?:name|title|headline)$"
+                   if kind == "title" else r"(?:^|[./_\-])price$")
+        for chip, spec in fields.items():
+            key = str(chip or "").strip()
+            if key not in low:
+                continue
+            selector = str((spec or {}).get("selector") or "").casefold()
+            if re.search(pattern, selector):
+                return low[key]
+        return None
+
+    def _resolve(kind: str):
+        literal = "title" if kind == "title" else "price"
+        if literal in low:
+            return low[literal]
+        aliases = title_aliases if kind == "title" else price_aliases
+        for c in clean:
+            if c.casefold() in aliases:
+                return c
+        if kind == "title":
+            for c in clean:
+                cf = c.casefold()
+                if "title" in cf or cf in _TITLE_NAME_EXACT_CHIPS:
+                    return c
+        else:
+            cands = [c for c in clean
+                     if "price" in c.casefold() or "cost" in c.casefold()]
+            preferred = [c for c in cands
+                         if not any(t in c.casefold()
+                                    for t in _SECONDARY_PRICE_TOKENS)]
+            if preferred:
+                return preferred[0]
+            if cands:
+                return cands[0]
+        return _artifact_hint(kind)
+
+    title_key, price_key = _resolve("title"), _resolve("price")
+    if title_key == "title" and price_key == "price":
+        mode = "canonical"
+    elif title_key and price_key:
+        mode = "both"
+    elif title_key or price_key:
+        mode = "any"
+    else:
+        mode = "canonical"
+    return {"title": title_key, "price": price_key, "declared": clean,
+            "mode": mode}
+
+
+def _row_has_any_real_declared_value(row: dict, declared, price_key) -> bool:
+    """[wave-73 ``any`` form] One real non-bookkeeping declared value.
+
+    The resolved price-ish key must carry a numeric value > 0 (a lone typed
+    zero is NOT enough when it is the schema's only candidate — S6's
+    ``current_price: 0.0``); every other declared field must carry text with
+    substance (``_text_has_substance``)."""
+    try:
+        from src.content_types import BOOKKEEPING_FIELDS
+    except Exception:
+        BOOKKEEPING_FIELDS = ()
+    for f in declared or []:
+        if f in BOOKKEEPING_FIELDS:
+            continue
+        value = row.get(f)
+        if price_key and f == price_key:
+            price = _normalize_price(value)
+            if price is not None and price > 0:
+                return True
+        elif _text_has_substance(value):
+            return True
+    return False
+
+
+def _job_declared_fields(job) -> list[str]:
+    """[wave-73] The job's declared output keys: the mapping-resolved keys
+    when the wave-36 mapping fired (they are the shipped key order), else the
+    intake chips verbatim. The resolver consumes this — both stamp paths
+    agree on it."""
+    try:
+        from src.field_mapping import resolved_fields_from_mapping
+
+        blob = (job.field_mapping
+                if isinstance(getattr(job, "field_mapping", None), dict)
+                else None)
+        resolved = resolved_fields_from_mapping(blob)
+        if resolved:
+            return [str(f) for f in resolved]
+    except Exception:
+        pass
+    return [str(f).strip() for f in (getattr(job, "target_fields", None) or [])
+            if f and str(f).strip()]
+
+
+def _uniform_haul_reason(rows, page_type, bar_keys) -> str:
+    """[wave-73 S6 uniformity] N rows repeating ONE declared-value tuple is
+    one record, not N — a substance-passing repeat the row rule cannot see.
+
+    Only the ``any`` form consults it (the ``both`` form's duplicate share is
+    M15's disclosure, never a kill), only over the rows the bar already
+    counted real, and only on the non-bookkeeping declared projection — the
+    URLs differ; the record is the same. Needs ≥3 rows and a unanimous tuple."""
+    try:
+        from src.content_types import BOOKKEEPING_FIELDS
+    except Exception:
+        BOOKKEEPING_FIELDS = ()
+    real = _real_item_bar_rows(rows, page_type, bar_keys=bar_keys)
+    if len(real) < 3:
+        return ""
+    declared = [f for f in (bar_keys or {}).get("declared") or []
+                if f not in BOOKKEEPING_FIELDS]
+    if not declared:
+        return ""
+    seen: set = set()
+    for row in real:
+        if not isinstance(row, dict):
+            return ""
+        seen.add(tuple(
+            str(row.get(f) if row.get(f) is not None else "").strip()
+            for f in declared))
+    if len(seen) == 1:
+        return (
+            f"[COMPLETED-BAR] {len(real)} row(s) repeat one identical "
+            "declared-value tuple — one record, not "
+            f"{len(real)}")
+    return ""
 
 
 def _bar_content_type(page_type: str | None) -> str:
@@ -735,7 +970,9 @@ def _bar_content_type(page_type: str | None) -> str:
     return "product"
 
 
-def _real_item_bar_rows(rows, page_type: str | None = None) -> list:
+def _real_item_bar_rows(
+    rows, page_type: str | None = None, bar_keys: dict | None = None
+) -> list:
     """[wave-55 R6b] The standing COMPLETED bar, as a row list.
 
     A real product row carries a real title and a non-empty numeric price.
@@ -748,8 +985,20 @@ def _real_item_bar_rows(rows, page_type: str | None = None) -> list:
     ``_field_has_value`` rule — because a serp result, an article and a forum
     thread never carry a price, and a product's price floor failed every
     honest non-product run.
+
+    [wave-73] ``bar_keys`` (``_schema_bar_keys``) generalizes the product
+    reading to the job's own schema: ``both`` mode demands the resolved
+    title-ish (substantive) + price-ish (numeric) under those keys; ``any``
+    mode demands ≥1 real non-bookkeeping declared value (the price-ish key
+    must be > 0, everything else substantive); ``canonical`` — or missing,
+    malformed, or role-less keys — is the literal reading above, untouched.
     """
     domain = _bar_content_type(page_type)
+    keys = bar_keys if isinstance(bar_keys, dict) else {}
+    mode = keys.get("mode") or "canonical"
+    title_key = keys.get("title")
+    price_key = keys.get("price")
+    declared = keys.get("declared")
 
     def _nonproduct_row_is_real(row: dict) -> bool:
         try:
@@ -771,17 +1020,28 @@ def _real_item_bar_rows(rows, page_type: str | None = None) -> list:
         if not isinstance(row, dict):
             continue
         if domain == "product":
-            if not str(row.get("title") or "").strip():
-                continue
-            if _normalize_price(row.get("price")) is None:
-                continue
+            if mode == "both" and title_key and price_key:
+                if not _text_has_substance(row.get(title_key)):
+                    continue
+                if _normalize_price(row.get(price_key)) is None:
+                    continue
+            elif mode == "any" and declared:
+                if not _row_has_any_real_declared_value(
+                        row, declared, price_key):
+                    continue
+            else:
+                # canonical — byte-for-byte the wave-55 reading
+                if not str(row.get("title") or "").strip():
+                    continue
+                if _normalize_price(row.get("price")) is None:
+                    continue
         elif not _nonproduct_row_is_real(row):
             continue
         out.append(row)
     return out
 
 
-def _price_wall(rows) -> bool:
+def _price_wall(rows, bar_keys: dict | None = None) -> bool:
     """[wave-55 R6b] Every row titled and item-positioned, no price anywhere —
     the 1219 honest site wall, not a junk haul.
 
@@ -790,16 +1050,20 @@ def _price_wall(rows) -> bool:
     price and no name, or a titled row whose price never parsed). [round-10
     GAP-7] 'No price' includes the digit-free string spelling — the same site
     must not fail because its producer wrote 'Book an appointment' instead of
-    ``null``.
+    ``null``. [wave-73] ``bar_keys`` generalizes the title/price keys to the
+    job's resolved schema (canonical default keeps the literal reading).
     """
     if not rows:
         return False
+    keys = bar_keys if isinstance(bar_keys, dict) else {}
+    title_key = keys.get("title") or "title"
+    price_key = keys.get("price") or "price"
     for row in rows:
         if not isinstance(row, dict):
             return False
-        if not _price_is_absent(row.get("price")):
+        if not _price_is_absent(row.get(price_key)):
             return False
-        if not str(row.get("title") or "").strip():
+        if not str(row.get(title_key) or "").strip():
             return False
         if not _rescue_row_shaped(row):
             return False
@@ -807,7 +1071,8 @@ def _price_wall(rows) -> bool:
 
 
 def _completed_bar_reason(
-    rows, pre_count: int = 0, page_type: str | None = None
+    rows, pre_count: int = 0, page_type: str | None = None,
+    bar_keys: dict | None = None,
 ) -> str:
     """[wave-55 R6b] Why the standing bar fails this artifact, "" when it is met.
 
@@ -822,17 +1087,37 @@ def _completed_bar_reason(
     price gate that never ran. ``rows`` is the POST-gate list, so
     ``pre_count`` carries the rows the price gate removed; all-gate-dropped is
     a bar failure, not a wall.
+
+    [wave-73] ``bar_keys`` switches the product verdict to the job's own
+    schema: the failure names the declared fields the rows were judged
+    against (never a title+price demand a title-less contract never made),
+    and a unanimous declared-value tuple across the real rows is the
+    uniform-haul kill — one record shipped N times.
     """
+    keys = bar_keys if isinstance(bar_keys, dict) else {}
+    mode = keys.get("mode") or "canonical"
+    title_key = keys.get("title")
+    price_key = keys.get("price")
+    declared = keys.get("declared")
     domain = _bar_content_type(page_type)
     if rows is None or not rows:
         if pre_count:
+            if mode == "any" and declared:
+                return (
+                    f"[COMPLETED-BAR] all {pre_count} row(s) failed the row "
+                    f"gates - no row with a real value for any declared "
+                    f"field ({', '.join(declared[:6])})")
             return (
                 f"[COMPLETED-BAR] all {pre_count} row(s) failed the price gate "
                 "- no row with a real title + numeric price survives")
         return ""  # empty/unreadable: the zero-item ladder arm owns this
-    if _real_item_bar_rows(rows, page_type):
+    if _real_item_bar_rows(rows, page_type, bar_keys=keys):
+        if mode == "any":
+            reason = _uniform_haul_reason(rows, page_type, keys)
+            if reason:
+                return reason
         return ""
-    if domain == "product" and _price_wall(rows):
+    if domain == "product" and _price_wall(rows, bar_keys=keys):
         return ""
     if domain != "product":
         try:
@@ -845,6 +1130,14 @@ def _completed_bar_reason(
         return (
             f"[COMPLETED-BAR] 0 of {len(rows)} row(s) carry any {domain} core "
             f"field ({core})")
+    if mode != "canonical":
+        if mode == "any" and declared:
+            return (
+                f"[COMPLETED-BAR] 0 of {len(rows)} row(s) carry a real value "
+                f"for any declared field ({', '.join(declared[:6])})")
+        return (
+            f"[COMPLETED-BAR] 0 of {len(rows)} row(s) carry a real "
+            f"{title_key or 'title'} + numeric {price_key or 'price'}")
     priced = [r for r in rows if isinstance(r, dict)
               and not _price_is_absent(r.get("price"))]
     return (
@@ -950,7 +1243,13 @@ def _apply_finalize_row_gates(job, locator: str) -> tuple[list | None, list[str]
     if not rows:
         return [], [], 0
     kept, notes, changed = _gate_output_rows(rows)
-    collapse = _variant_collapse_note(kept)
+    # [wave-73] M15 discloses on the title-ish key the schema actually ships.
+    try:
+        _m15_title_key = _schema_bar_keys(_job_declared_fields(job)).get(
+            "title") or "title"
+    except Exception:
+        _m15_title_key = "title"
+    collapse = _variant_collapse_note(kept, title_key=_m15_title_key)
     if collapse:
         notes.append(collapse)
     if changed:
@@ -1011,11 +1310,15 @@ def finalize_from_artifacts(job_id: int, fallback_message: str) -> str:
         try:
             _gated, _gate_notes, _pre = _apply_finalize_row_gates(
                 job, job.output_file)
+            # [wave-73] The bar judges this job's own schema (the kill path
+            # has no final_state — the declared fields come from the job row).
+            _bar_keys = _schema_bar_keys(_job_declared_fields(job))
         except Exception as _gate_exc:
             logger.warning("Job %d: finalize row gates failed: %s",
                            job_id, _gate_exc)
-            _gated, _gate_notes, _pre = None, [], 0
-        if _bar := _completed_bar_reason(_gated, _pre, page_type=job.page_type):
+            _gated, _gate_notes, _pre, _bar_keys = None, [], 0, None
+        if _bar := _completed_bar_reason(
+                _gated, _pre, page_type=job.page_type, bar_keys=_bar_keys):
             logger.warning("Job %d: finalize_from_artifacts — %s", job_id, _bar)
             # [wave-58 3a] reconcile_count=False: the bar zeroed the credit on
             # purpose (pc counts GOOD rows; the artifact's raw rows are junk).
@@ -4368,6 +4671,21 @@ def _finalize_job(job: ScrapeJob) -> None:
         except Exception as exc:
             logger.warning("Job %d: schema resolve failed: %s", job.id, exc)
 
+    # [wave-73] The bar reads the job's own schema: keys resolved from the
+    # shipped schema + the content analyzer's field map, falling back to the
+    # literal title/price reading when nothing resolves (canonical mode —
+    # every existing verdict keeps its shape).
+    _bar_keys = None
+    if job.status == ScrapeJob.STATUS_COMPLETED:
+        try:
+            _bar_keys = _schema_bar_keys(
+                _schema_fields if _schema_fields else _job_declared_fields(job),
+                final_state.get("content_analysis") or None,
+            )
+        except Exception as exc:
+            logger.warning("Job %d: bar key resolve failed: %s", job.id, exc)
+            _bar_keys = None
+
     # Deterministic prune — the guarantee that the output matches the schema,
     # regardless of what the agents extracted. Pass the nested tree (if any) for
     # recursive inner-pruning of objects/arrays.
@@ -4401,7 +4719,8 @@ def _finalize_job(job: ScrapeJob) -> None:
         except Exception as exc:
             logger.warning("Job %d: finalize row gates failed: %s", job.id, exc)
             _gated, _gate_notes, _pre = None, [], 0
-        _bar = _completed_bar_reason(_gated, _pre, page_type=job.page_type)
+        _bar = _completed_bar_reason(
+            _gated, _pre, page_type=job.page_type, bar_keys=_bar_keys)
         if _bar:
             logger.warning("Job %d: %s — COMPLETED → FAILED", job.id, _bar)
             job.status = ScrapeJob.STATUS_FAILED
@@ -4994,6 +5313,17 @@ def _admission_gate(job: ScrapeJob, rescrape: bool = False) -> bool:
         probe = _admission_conviction_probe(job.url, job_id=job.id)
         convicted, reason = admission_conviction(probe)
         if not convicted:
+            # [wave-73 fix-5] The gate just walked the FULL ladder and is
+            # about to discard it — check_accessibility re-walks the identical
+            # ladder seconds later (Row 92b: ~75s of hopeless-site waste per
+            # job). Stash it; the graph consumes it once, fresh-TTL guarded.
+            if probe.get("rung_outcomes"):
+                try:
+                    from agents.tools.probe_tools import stash_admission_probe
+
+                    stash_admission_probe(job.url, job.id, probe)
+                except Exception:
+                    pass
             logger.info(
                 "Job %d: admission probe not convicted (%s) — proceeding",
                 job.id, reason or "n/a",

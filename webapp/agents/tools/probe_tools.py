@@ -13,6 +13,7 @@ store page data — every probe fetches fresh content.
 
 import logging
 import os
+import time
 from datetime import timedelta
 from urllib.parse import urlparse
 
@@ -399,6 +400,69 @@ def _ladder_restart_enabled() -> bool:
         "no",
         "off",
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [wave-73 fix-5] The admission-probe handoff (Row 92b)
+# ═══════════════════════════════════════════════════════════════════════════
+# The admission gate (`scraper.tasks._admission_gate`) walks the FULL probe
+# ladder at submission, then discards the result when it does not convict —
+# and check_accessibility re-walks the identical ladder seconds later, same
+# process (the gate sits at the top of run_scrape_task, the graph runs in the
+# same task). This stash hands the walked ladder over: one entry per URL,
+# owner-checked (job id), consume-once, TTL-guarded. A miss (different worker
+# process, expiry, mismatch) degrades to exactly today's re-probe.
+
+_ADMISSION_HANDOFF_TTL_S = 900
+_ADMISSION_HANDOFF_MAX_ENTRIES = 64
+_ADMISSION_HANDOFF: dict[str, tuple[float, int, dict]] = {}
+
+
+def _handoff_key(url: str) -> str:
+    return (url or "").strip().rstrip("/")
+
+
+def stash_admission_probe(url: str, job_id: int, probe: dict) -> None:
+    """Keep the admission gate's full-ladder result for check_accessibility.
+
+    Never raises; empty/foreign payloads are ignored; the oldest entries
+    evict first when the table caps out."""
+    try:
+        key = _handoff_key(url)
+        if not key or not isinstance(probe, dict) or not probe:
+            return
+        if len(_ADMISSION_HANDOFF) >= _ADMISSION_HANDOFF_MAX_ENTRIES:
+            now = time.time()
+            for k in [k for k, (ts, _, _) in _ADMISSION_HANDOFF.items()
+                      if now - ts > _ADMISSION_HANDOFF_TTL_S]:
+                _ADMISSION_HANDOFF.pop(k, None)
+            while len(_ADMISSION_HANDOFF) >= _ADMISSION_HANDOFF_MAX_ENTRIES:
+                _ADMISSION_HANDOFF.pop(next(iter(_ADMISSION_HANDOFF)))
+        _ADMISSION_HANDOFF[key] = (time.time(), int(job_id or 0), probe)
+    except Exception:
+        pass
+
+
+def take_admission_probe(
+    url: str, job_id: int, max_age_s: int = _ADMISSION_HANDOFF_TTL_S
+) -> dict | None:
+    """Consume the stashed admission ladder for this (url, job). A job-id
+    mismatch keeps the stash for the rightful consumer; anything expired is
+    dropped. ``None`` = no handoff — the caller re-probes exactly as today."""
+    try:
+        key = _handoff_key(url)
+        item = _ADMISSION_HANDOFF.get(key)
+        if not item:
+            return None
+        ts, owner, probe = item
+        if owner != int(job_id or 0):
+            return None
+        _ADMISSION_HANDOFF.pop(key, None)
+        if (time.time() - ts) > max_age_s:
+            return None
+        return probe
+    except Exception:
+        return None
 
 
 def run_probe_with_captcha_check(
