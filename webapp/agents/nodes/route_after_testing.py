@@ -3400,18 +3400,35 @@ def route_after_testing(state: ScrapeState) -> str:
                     "→ field_confirmation",
                 )
                 return "field_confirmation"
+            # [wave-74 task-2 review] the fall-through row must not claim "no
+            # real items" — the 1832 shape HAS a real seed row; the rescue was
+            # suppressed for lack of phase-1 discovery evidence. No "→
+            # cleanup" claim either: the terminal-cleanup invariant below may
+            # still convert the destination (its own row amends the record).
+            if _scraper_has_real_items(state, min_count=_rescue_min) and (
+                (state.get("input_mode") or "").strip() != "url_list"
+                and not _discovery_evidence_ok(report)
+            ):
+                _fa_log = (
+                    "real items but no phase-1 discovery evidence — "
+                    "override suppressed"
+                )
+                _fa_why = _fa_log
+            else:
+                _fa_log = "no real items → cleanup"
+                _fa_why = f"no real items (min_count={_rescue_min}) → cleanup"
             logger.error(
                 "route_after_testing: FINAL attempt FAILED (assessment=%s, "
-                "confidence=%.2f) + skip_approvals, no real items → cleanup "
-                "(honest failure, not auto-approved execution)",
+                "confidence=%.2f) + skip_approvals, %s (honest failure, not "
+                "auto-approved execution)",
                 assessment,
                 confidence,
+                _fa_log,
             )
             _log_cascade(
                 state, "final-attempt-cleanup",
                 f"FINAL attempt FAILED (assessment={assessment}, "
-                f"confidence={confidence:.2f}) + skip_approvals, no real items "
-                f"(min_count={_rescue_min}) → cleanup",
+                f"confidence={confidence:.2f}) + skip_approvals, {_fa_why}",
             )
             return _exhausted_cleanup_redirect(
                 state, _terminal_after_retest_check(state, "cleanup"),

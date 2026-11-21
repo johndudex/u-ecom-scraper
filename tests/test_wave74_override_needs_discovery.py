@@ -200,6 +200,27 @@ def test_exhausted_cascade_rescue_suppressed_without_discovery_evidence():
     assert dest != "field_confirmation"
 
 
+def test_final_attempt_suppression_row_names_the_evidence_reason():
+    # review fix: the FINAL arm's fall-through row claimed "no real items" —
+    # false in the 1832 shape (a real seed row IS present; the rescue was
+    # suppressed for lack of phase-1 discovery evidence). The row must say why
+    # the rescue did not fire — and must not claim a terminal the
+    # terminal-cleanup invariant below may still convert.
+    report = _needs_fixes_report(items=1, coverage=None, phases={})
+    state = _state("list_page", report)
+    state["test_retry_count"] = 99  # FINAL_RETRY_SENTINEL — the final-attempt arm
+    state["skip_approvals"] = True
+    _rat.route_after_testing(state)
+    rows = [r for a, r in _SEEN_CASCADES if a == "final-attempt-cleanup"]
+    assert rows, "the suppressed FINAL arm must still leave its cleanup row"
+    assert any(
+        "no phase-1 discovery evidence" in r and "override suppressed" in r
+        for r in rows
+    ), rows
+    assert not any("no real items" in r for r in rows), rows
+    assert not _cascade_has_action("final-attempt-rescue")
+
+
 def test_exhausted_cascade_rescue_still_fires_with_discovery_yield():
     # pin: gating must not kill the healthy exhausted rescue
     report = _needs_fixes_report(items=5,
