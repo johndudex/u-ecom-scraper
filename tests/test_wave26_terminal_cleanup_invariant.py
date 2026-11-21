@@ -57,6 +57,17 @@ def _state(**over):
         "test_report": {
             "overall_assessment": "PASS",
             "confidence_score": 0.82,
+            # [wave-74 C1 fixture modernization] the prod-410 run walked phase 1
+            # with yield (48 discovered URLs) — the modern two-phase templates
+            # write that walk into the report's discovery_coverage block, which
+            # the invariant's evidence conjunct (same `_discovery_evidence_ok`
+            # as the T2 rescue arms) now reads. The fixture predates the
+            # artifact; assertions below are byte-identical.
+            "discovery_coverage": {
+                "ran_phase1": True,
+                "discovered_urls": 48,
+                "found": 48,
+            },
             "sample_products": [
                 {"title": "Knit Dress", "price": "£89.00", "url": "https://x/p/1"},
             ],

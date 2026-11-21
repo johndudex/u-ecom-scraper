@@ -985,6 +985,13 @@ class TestKygDecideStrategy:
 
 class TestKygExhaustedRedirectVeto:
     def _state(self):
+        # [wave-74 C1 fixture modernization] job 1082's run walked phase 1 with
+        # a real yield (client-rendered listing, real items discovered) — the
+        # modern two-phase templates write that walk into the report's
+        # discovery_coverage block, which the terminal-cleanup invariant's
+        # evidence conjunct (same `_discovery_evidence_ok` as the T2 rescue
+        # arms) now reads. The fixture predates the artifact; the assertions
+        # below are byte-identical.
         return {
             "site_slug": "wonderbly-com",
             "input_mode": "list_page",
@@ -992,6 +999,13 @@ class TestKygExhaustedRedirectVeto:
             "scope": "firstn",
             "scope_value": "10",
             "page_type": "product",
+            "test_report": {
+                "discovery_coverage": {
+                    "ran_phase1": True,
+                    "discovered_urls": 10,
+                    "found": 10,
+                },
+            },
         }
 
     def _rat_mod(self):

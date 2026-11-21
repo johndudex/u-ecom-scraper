@@ -2332,6 +2332,16 @@ def _exhausted_cleanup_redirect(
     re-run execution with the SAME strategy and re-apply exactly the
     starvation the override veto just blocked — buying nothing. A kyg run
     terminates honestly instead.
+
+    [wave-74 task-2/job-1832, C1] The ground truth must be a DISCOVERY yield,
+    not seed rows: the seven vetoes include no input-mode term and
+    ``_discovery_coverage_failure`` is a deliberate no-op on a missing block,
+    so a seed-only run (no ``discovery_coverage``) sailed through every veto
+    and this invariant converted the honest cleanup into the doomed execution
+    the suppression arms had just refused. Same conjunct as T2's rescue arms —
+    ``_discovery_evidence_ok`` on the test report, ``url_list`` exempt (seeds
+    ARE its input contract). The prod-410 purpose is untouched: that shape's
+    run walked phase 1 with yield, which passes the evidence term.
     """
     if dest != "cleanup":
         return dest
@@ -2344,16 +2354,22 @@ def _exhausted_cleanup_redirect(
         and not det_blockers
         and not known_yield_gap
         and _scraper_has_real_items(state, min_count=1)
+        and (
+            (state.get("input_mode") or "").strip() == "url_list"
+            or _discovery_evidence_ok(state.get("test_report") or {})
+        )
     ):
         logger.warning(
             "route_after_testing: exhausted arm tried cleanup but the seven "
-            "vetoes are clean and the output holds real items — routing to "
-            "run_execution (terminal-cleanup invariant)"
+            "vetoes are clean and the output holds real items backed by real "
+            "phase-1 discovery evidence — routing to run_execution "
+            "(terminal-cleanup invariant)"
         )
         _log_cascade(
             state, "working-scraper-rescue",
             "exhausted-arm cleanup vetoed: seven vetoes clean + real items on "
-            "disk → run_execution",
+            "disk (phase-1 discovery evidence or url_list seeds) → "
+            "run_execution",
         )
         return "run_execution"
     return dest
@@ -3057,9 +3073,14 @@ def route_after_testing(state: ScrapeState) -> str:
         if confidence < MIN_CONFIDENCE_PASS:
             # widened leg only — wave-55 C3 invariant: every sibling arm logs a
             # durable cascade row (:3135-3136). The >=0.85 path stays byte-identical.
+            # [wave-74 C1 text] this row fires BEFORE the phase-coverage gate and
+            # the field-quality gate — either may still divert the route — so it
+            # must not promise execution.
             _log_cascade(state, "certified-pass-below-bar",
                          f"PASS conf={confidence:.2f} < {MIN_CONFIDENCE_PASS} "
-                         "but ready_for_execution=true — routing to execution")
+                         "but ready_for_execution=true — routing on the "
+                         "certified PASS; phase-coverage/field-quality gates "
+                         "may still divert it")
         # Phase-coverage gate (deterministic backstop): for two-phase
         # navigation scrapers, a PASS is only valid if Phase 1 discovery was
         # actually exercised. code_tester historically ran `--input
@@ -3412,6 +3433,18 @@ def route_after_testing(state: ScrapeState) -> str:
                 _fa_log = (
                     "real items but no phase-1 discovery evidence — "
                     "override suppressed"
+                )
+                _fa_why = _fa_log
+            elif _scraper_has_real_items(
+                state, min_count=_rescue_min
+            ) and missing_core_gate:
+                # [wave-74 C1 text] the real-items + null-core suppression
+                # shape: the seed row IS on the table; the rescue died on the
+                # empty core column — say so instead of the false "no real
+                # items".
+                _fa_log = (
+                    f"real items but core field '{missing_core}' is null on "
+                    "every row — rescue vetoed"
                 )
                 _fa_why = _fa_log
             else:

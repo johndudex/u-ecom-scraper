@@ -155,6 +155,21 @@ def test_pass_below_bar_logs_certified_pass_below_bar_cascade(tmp_path):
     assert _cascade_has_action("certified-pass-below-bar")
 
 
+def test_below_bar_row_does_not_claim_routing_to_execution(tmp_path):
+    # [wave-74 C1 text fix] the widened leg fires BEFORE the phase-coverage
+    # gate and the field-quality gate, either of which may still divert the
+    # route (phase1-untested → scraper_analyzer, cov reason → downgrade). The
+    # durable row must describe what actually happens — a below-bar certified
+    # PASS being routed on, diversion still possible — and must not promise
+    # "routing to execution".
+    report = _pass_report(confidence=0.60, ready=True, items=1,
+                          phases={"phase1_discovery": True})
+    _route(_state("list_page", report), tmp_path)
+    rows = [r for a, r in _SEEN_CASCADES if a == "certified-pass-below-bar"]
+    assert rows, "the widened leg must leave its durable cascade row"
+    assert not any("routing to execution" in r for r in rows), rows
+
+
 def test_exhausted_pass_060_ready_true_never_takes_the_widened_leg(tmp_path):
     # exhaustion pin (asymmetry doc): wave-71's terminal rescue keeps its 0.85
     # floor; this asserts only that the widened IN-BUDGET leg is not what
