@@ -1297,6 +1297,31 @@ def _scraper_has_real_items(state: ScrapeState, min_count: int = 3) -> bool:
 _scraper_has_priced_products = _scraper_has_real_items
 
 
+def _discovery_evidence_ok(report) -> bool:
+    """[wave-74 task-2/job-1832] True when the test run shows a real phase-1
+    discovery walk with yield.
+
+    Threshold is `found` (post-filter real items), never `discovered_urls`
+    (raw pre-filter diagnostic — contract §1). url_list jobs are exempt at
+    the call site (seeds ARE the input contract).
+
+    Fail-closed: no coverage block → False. Accepted false-negative
+    (deliberate, recorded): drafts from templates that emit no
+    discovery_coverage block (undetected_chromedriver_scraper.py:599-604,
+    shopify_scraper.py, playwright_scraper.py, api_scraper.py — critic-verified)
+    can never override and ladder into fix cycles instead. The modern
+    two-phase templates all emit the block (navigation_scraper.py
+    `_provisional_coverage` :1043-1055, http_navigation_scraper.py:1757-1762,
+    requests_scraper.py:670-687, ssr_div_list_scraper.py:343).
+    """
+    cov = report.get("discovery_coverage") or {}
+    try:
+        found = int(cov.get("found") or 0)
+    except (TypeError, ValueError):
+        found = 0
+    return cov.get("ran_phase1") is True and found > 0
+
+
 # [wave-55 GAP-C] The price-bearing core fields, and only these, may be judged
 # absent by a digit-free string. `currency` is deliberately NOT priceish: 'USD'
 # carries no digit and is real data, so the absence reading must never reach it.
@@ -3132,6 +3157,11 @@ def route_after_testing(state: ScrapeState) -> str:
     )
     if not _det_empty_core:
         _override_min = 1 if (state.get("input_mode") or "").strip() in ("url_list", "list_page") else 3
+        # [wave-74 task-2/job-1832] EVIDENCE conjunct: `_scraper_has_real_items`
+        # cannot tell seed-extracted rows from discovery-found rows, so for
+        # every non-url_list mode the override additionally demands a real
+        # phase-1 walk with post-filter yield (1832: one seed row overrode a
+        # NEEDS_FIXES verdict; execution's discovery then found 0).
         if (
             not _cov_reason
             and not missing_core_gate
@@ -3140,6 +3170,7 @@ def route_after_testing(state: ScrapeState) -> str:
             and not _volume_reason
             and not _det_blockers
             and _scraper_has_real_items(state, min_count=_override_min)
+            and ((state.get("input_mode") or "").strip() == "url_list" or _discovery_evidence_ok(report))
         ):
             if _confident_tester_fail:
                 logger.warning(
@@ -3191,8 +3222,13 @@ def route_after_testing(state: ScrapeState) -> str:
         _rescue_min_aw = (
             1 if (state.get("input_mode") or "") in ("url_list", "list_page") else 3
         )
-        if not _contract_bad and not missing_core_gate and _scraper_has_real_items(
-            state, min_count=_rescue_min_aw
+        # [wave-74 task-2/job-1832] same evidence conjunct as the override arm:
+        # a wall does not make seed-only rows a discovery yield.
+        if (
+            not _contract_bad
+            and not missing_core_gate
+            and _scraper_has_real_items(state, min_count=_rescue_min_aw)
+            and ((state.get("input_mode") or "").strip() == "url_list" or _discovery_evidence_ok(report))
         ):
             logger.info(
                 "route_after_testing: access-wall ×2 but output has real items "
@@ -3347,7 +3383,13 @@ def route_after_testing(state: ScrapeState) -> str:
             # [wave-55 GAP-1a round-7] Class closure: the same single-guard
             # hole the intake rescue arm had, on the last rescue arm in the
             # ladder.
-            if _scraper_has_real_items(state, min_count=_rescue_min) and not missing_core_gate:
+            # [wave-74 task-2/job-1832] same evidence conjunct: seed-only rows
+            # do not rescue a FINAL attempt either.
+            if (
+                _scraper_has_real_items(state, min_count=_rescue_min)
+                and not missing_core_gate
+                and ((state.get("input_mode") or "").strip() == "url_list" or _discovery_evidence_ok(report))
+            ):
                 logger.info(
                     "route_after_testing: FINAL attempt FAILED but output has real "
                     "items → field_confirmation (rescue, skip_approvals → run_execution)"
@@ -3553,7 +3595,13 @@ def route_after_testing(state: ScrapeState) -> str:
     # Cap on the strategy/scraper cascade: the early-return branches below
     # previously bypassed MAX_TEST_RETRIES (only the LLM fallback enforced it).
     if retry_count >= MAX_TEST_RETRIES:
-        if confidence >= MIN_CONFIDENCE_PARTIAL and _scraper_produced_valid_output(state):
+        # [wave-74 task-2/job-1832] same evidence conjunct: a partial valid
+        # output built from seed rows is not a discovery yield either.
+        if (
+            confidence >= MIN_CONFIDENCE_PARTIAL
+            and _scraper_produced_valid_output(state)
+            and ((state.get("input_mode") or "").strip() == "url_list" or _discovery_evidence_ok(report))
+        ):
             if missing_core_gate:
                 # [wave-55 GAP-1] The null column the arms below veto on
                 # (_exhausted_cleanup_redirect) is a veto here too: a "partial
@@ -3606,7 +3654,13 @@ def route_after_testing(state: ScrapeState) -> str:
                     f"'{missing_core}' is null on every row → not "
                     "field_confirmation",
                 )
-            elif _rescue_items:
+            # [wave-74 task-2/job-1832] same evidence conjunct on the rescue
+            # leg only — the null-core veto row above stays exactly as it was,
+            # so a suppressed rescue still logs the honest cleanup below.
+            elif _rescue_items and (
+                (state.get("input_mode") or "").strip() == "url_list"
+                or _discovery_evidence_ok(report)
+            ):
                 logger.info(
                     "route_after_testing: retries exhausted (count=%d, reason=%s) but "
                     "output has real items → field_confirmation (rescue, skip_approvals → run_execution)",

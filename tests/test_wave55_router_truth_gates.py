@@ -495,7 +495,14 @@ class TestDeadStoreShortCircuit:
     def test_real_items_on_disk_outrank_the_dead_store_claim(self, tmp_path):
         """Ground truth beats the tester's story in both directions: an
         extraction that DID pull real products is not killed by a dead-site
-        stamp."""
+        stamp. [wave-74 task-2] the extraction arrives WITH its
+        discovery_coverage block — the override now demands phase-1 evidence;
+        this pin is about the dead-store veto, not seed-only shipping."""
+        report = _dead_report(
+            discovery_coverage={
+                "ran_phase1": True, "found": 3, "stop_reason": "short_page",
+            },
+        )
         rows = [
             {"title": f"Jean {i}", "price": f"{89 + i}.00", "currency": "AUD",
              "availability": "in stock",
@@ -505,7 +512,7 @@ class TestDeadStoreShortCircuit:
         ]
         _stage_output(tmp_path, "johnnybigg-com-au", rows)
         with mock_project_root(tmp_path):
-            dest = rat.route_after_testing(_dead_state())
+            dest = rat.route_after_testing(_dead_state(report))
         assert dest != "cleanup"
         assert dest == "field_confirmation"
 
@@ -771,14 +778,21 @@ class TestExhaustedPartialArmHonoursMissingCore:
 
     def test_a_populated_column_still_takes_the_partial_arm(self, tmp_path):
         """The veto is keyed on the null column, not on exhaustion — a run
-        whose core columns carry data keeps the partial-credit route."""
+        whose core columns carry data keeps the partial-credit route.
+        [wave-74 task-2] the run arrives WITH its discovery_coverage block —
+        the partial arm now demands phase-1 evidence; this pin is about the
+        null-column veto, not seed-only shipping."""
+        report = self._report()
+        report["discovery_coverage"] = {
+            "ran_phase1": True, "found": 3, "stop_reason": "short_page",
+        }
         rows = [
             dict(r, availability="in stock", currency="AED")
             for r in _PARTIAL_NULL_ROWS
         ]
         _stage_output(tmp_path, "aleensabbagh-com", rows)
         with mock_project_root(tmp_path):
-            dest = rat.route_after_testing(self._state(self._report()))
+            dest = rat.route_after_testing(self._state(report))
         assert dest == "field_confirmation"
 
 

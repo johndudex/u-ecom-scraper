@@ -80,10 +80,16 @@ def _items(n):
     ]
 
 
-def _route(tmp_path, state_updates=None, n_stale_outputs=0, n_fresh_outputs=0):
+def _route(tmp_path, state_updates=None, n_stale_outputs=0, n_fresh_outputs=0,
+           discovery_yield=None):
     """Build a workspace with `n_stale_outputs` output files written BEFORE the
     draft (the stale-cycle shape) and `n_fresh_outputs` written AFTER it (the
-    current-cycle shape), then route the exhausted-cascade state."""
+    current-cycle shape), then route the exhausted-cascade state.
+
+    ``discovery_yield`` (wave-74 task-2): when set, the report carries a real
+    ``discovery_coverage`` block — the ground-truth rescue arms now demand
+    phase-1 evidence for non-url_list modes, and this file pins the FRESHNESS
+    floor, not a licence to ship seed-only rows."""
     ws = tmp_path / "workspace" / SLUG
     ws.mkdir(parents=True, exist_ok=True)
     out_paths = []
@@ -120,6 +126,12 @@ def _route(tmp_path, state_updates=None, n_stale_outputs=0, n_fresh_outputs=0):
         "probe_result": {},
     }
     base.update(state_updates or {})
+    if discovery_yield is not None:
+        base["test_report"]["discovery_coverage"] = {
+            "ran_phase1": True,
+            "found": discovery_yield,
+            "stop_reason": "short_page",
+        }
     rat = _importlib.import_module("agents.nodes.route_after_testing")
     with mock.patch.dict(os.environ, {"PROJECT_ROOT": str(tmp_path)}):
         return rat.route_after_testing(base)
@@ -136,8 +148,11 @@ class TestStaleOutputRescue:
     def test_fresh_output_still_rescues(self, tmp_path):
         """Guard-rail: a CURRENT-draft output (1 real item, below the 3-item
         ground-truth override but above the list_page rescue floor) still
-        rescues. Written after the draft → passes the freshness floor."""
-        assert _route(tmp_path, n_fresh_outputs=1) == "field_confirmation"
+        rescues. Written after the draft → passes the freshness floor.
+        [wave-74 task-2] the run arrives with its discovery_coverage block —
+        the rescue arms now demand phase-1 evidence; this pin is about the
+        freshness floor, not seed-only shipping."""
+        assert _route(tmp_path, n_fresh_outputs=1, discovery_yield=1) == "field_confirmation"
 
 
 class TestFinalAttemptSkipApprovals:
@@ -151,6 +166,9 @@ class TestFinalAttemptSkipApprovals:
         )
 
     def test_final_fail_rescues_on_real_items_in_report(self, tmp_path):
+        # [wave-74 task-2] the report carries its discovery_coverage block —
+        # the FINAL rescue now demands phase-1 evidence for non-url_list modes;
+        # this pin is about the skip_approvals final-attempt treatment.
         state = {
             "test_retry_count": 99,
             "test_report": {
@@ -158,6 +176,9 @@ class TestFinalAttemptSkipApprovals:
                 "confidence_score": 0.3,
                 "issues": [],
                 "sample_products": _items(1),
+                "discovery_coverage": {
+                    "ran_phase1": True, "found": 1, "stop_reason": "short_page",
+                },
             },
         }
         assert _route(tmp_path, state) == "field_confirmation"

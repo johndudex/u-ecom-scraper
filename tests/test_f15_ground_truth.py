@@ -201,13 +201,20 @@ class TestOverrideGateSite:
             r"and not _volume_reason\s*"
             r"and not _det_blockers\s*"
             r"and _scraper_has_real_items\(state, min_count=_override_min\)\s*"
+            # [wave-74 task-2/job-1832] phase-1 discovery evidence — seed
+            # rows alone no longer override a NEEDS_FIXES verdict (url_list
+            # exempt: its seeds ARE the input contract).
+            r"and \(\(state\.get\(\"input_mode\"\) or \"\"\)\.strip\(\) == \"url_list\" "
+            r"or _discovery_evidence_ok\(report\)\)\s*"
             r"\):",
             src,
         ), (
             "ground-truth override must be gated on: no coverage failure, no "
             "core field at ~0% coverage, no CLI-contract violation, no "
             "count regression vs prior runs, no volume gap, no deterministic "
-            "output defect, and >= the mode-aware real-item bar (_override_min)"
+            "output defect, >= the mode-aware real-item bar (_override_min), "
+            "and phase-1 discovery evidence for non-url_list modes "
+            "(_discovery_evidence_ok)"
         )
         # and the bar itself must stay mode-aware (not a bare constant)
         assert re.search(
