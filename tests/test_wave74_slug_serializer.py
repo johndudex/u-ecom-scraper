@@ -65,11 +65,65 @@ def _job_error_message(job):
     return job.error_message or ""
 
 
-def _run_guard(url):
+def _install_recording_lock(monkeypatch):
+    """Swap JobExecutionLock for a duck-typed recording fake over a shared
+    dict store (the class docstring's own test seam: "Tests inject any
+    duck-typed store with add/get/delete"). Returns the store so a test can
+    observe acquire/release — a non-empty ``kv`` after an exit path means the
+    exec lock survived it (the wave-56b stranded-claim shape)."""
+    import scraper.tasks as wt
+
+    class _Store:
+        def __init__(self):
+            self.kv = {}
+            self.acquires = 0
+
+        def add(self, key, owner, ttl):
+            if key in self.kv:
+                return False
+            self.kv[key] = owner
+            return True
+
+        def get(self, key):
+            return self.kv.get(key)
+
+        def delete(self, key):
+            return self.kv.pop(key, None) is not None
+
+    class _RecordingLock:
+        def __init__(self, cache=None, ttl_s=None):
+            self._store = store
+
+        @staticmethod
+        def _key(job_id):
+            return f"scraper:job-exec-lock:{job_id}"
+
+        def acquire(self, job_id, owner):
+            store.acquires += 1
+            return self._store.add(self._key(job_id), owner, 300)
+
+        def release(self, job_id, owner):
+            if self._store.get(self._key(job_id)) == owner:
+                self._store.delete(self._key(job_id))
+
+        def renew(self, job_id, owner):
+            return self.acquire(job_id, owner)
+
+        def is_held(self, job_id):
+            return self._store.get(self._key(job_id)) is not None
+
+    store = _Store()
+    monkeypatch.setattr(wt, "JobExecutionLock", _RecordingLock)
+    return store
+
+
+def _run_guard(url, capture=None):
     """Seed a PENDING job for *url* and drive run_scrape_task's raw body with
     the admission gate + graph stubbed. Returns 'proceeded' when the graph
     ran and 'failed' when the row was finalized FAILED; a held job propagates
-    celery's Retry (what the real ``self.retry`` raises after republishing)."""
+    celery's Retry (what the real ``self.retry`` raises after republishing).
+    *capture* (optional dict) receives the retry mock so tests can assert the
+    exact requeue kwargs the code passed (budget + countdown pins)."""
     import scraper.tasks as wt
 
     job = _seed_job(url)
@@ -77,6 +131,8 @@ def _run_guard(url):
         request=SimpleNamespace(id="wave74-t3"),
         retry=Mock(side_effect=Retry("same-site hold")),
     )
+    if capture is not None:
+        capture["retry"] = fake_self.retry
     calls = {"graph": 0}
 
     def _fake_graph(job, rescrape=False, force_full=False):
@@ -156,3 +212,63 @@ class TestSlugScope:
         _seed_job(url="https://www.amazon.in/dp/B0DFZ61P4X", status=STATUS_RUNNING)
         with pytest.raises(Retry):
             _run_guard(url="https://www.amazon.in/dp/B0DFZ61P4X")
+
+
+# ─── the hold mechanism itself: budget kwargs + lock hygiene ─────────────────
+
+
+class TestHoldMechanism:
+    """Pins the two load-bearing mechanics the outcome-level tests above
+    would survive a revert of:
+
+    - the retry kwargs: passing max_retries per call is the whole fix — a
+      revert to ``max_retries=None`` resolves to the decorator default (=1)
+      and fail-fasts ~60s after dispatch, with every outcome test still green;
+    - the exec-lock release on BOTH pre-try exits (the sibling block sits
+      before the try whose finally releases the lock — wave-56b: a dropped
+      release strands the claimed-RUNNING row behind a key only TTL reclaims).
+    """
+
+    def _seed_hold(self):
+        _seed_job(url="https://www.amazon.in/dp/B0D3DVC6FF", status=STATUS_RUNNING)
+
+    @pytest.mark.django_db
+    def test_hold_requeues_with_patient_per_call_budget(self, monkeypatch):
+        monkeypatch.delenv("SAME_SITE_HOLD_MAX_RETRIES", raising=False)
+        self._seed_hold()
+        capture = {}
+        with pytest.raises(Retry):
+            _run_guard(url="https://www.amazon.in/dp/B0DFZ61P4X", capture=capture)
+        kwargs = capture["retry"].call_args.kwargs
+        assert kwargs["countdown"] == 60
+        assert kwargs["max_retries"] == 180  # int(env default), NOT None (=1)
+
+    @pytest.mark.django_db
+    def test_hold_budget_reads_the_env_knob_per_call(self, monkeypatch):
+        monkeypatch.setenv("SAME_SITE_HOLD_MAX_RETRIES", "7")
+        self._seed_hold()
+        capture = {}
+        with pytest.raises(Retry):
+            _run_guard(url="https://www.amazon.in/dp/B0DFZ61P4X", capture=capture)
+        kwargs = capture["retry"].call_args.kwargs
+        assert kwargs["max_retries"] == 7
+        assert kwargs["countdown"] == 60
+
+    @pytest.mark.django_db
+    def test_hold_path_releases_the_exec_lock(self, monkeypatch):
+        self._seed_hold()
+        store = _install_recording_lock(monkeypatch)
+        with pytest.raises(Retry):
+            _run_guard(url="https://www.amazon.in/dp/B0DFZ61P4X")
+        assert store.acquires == 1  # the path really went through the lock
+        assert store.kv == {}  # released BEFORE raising Retry (wave-56b)
+
+    @pytest.mark.django_db
+    def test_waiting_approval_fail_path_releases_the_exec_lock(self, monkeypatch):
+        _seed_job(
+            url="https://www.amazon.in/dp/OTHER", status=STATUS_WAITING_APPROVAL
+        )
+        store = _install_recording_lock(monkeypatch)
+        assert _run_guard(url="https://www.amazon.in/dp/B0DFZ61P4X") == "failed"
+        assert store.acquires == 1
+        assert store.kv == {}  # released BEFORE the honest-fail return
