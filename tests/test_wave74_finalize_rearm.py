@@ -80,15 +80,17 @@ def _fm(monkeypatch, keys, payloads):
     monkeypatch.setattr(real, "read_json",
                         lambda key: json.loads(payloads[key]) if key in
                         payloads else None)
-    deleted: list = []
-    monkeypatch.setattr(real, "delete", lambda key: deleted.append(key) or True)
+    monkeypatch.setattr(
+        real, "delete", lambda key: True
+    )  # [wave-74 C2 test cleanup] the `deleted` recorder rode every _world /
+    # _flagship_world unpack but was never asserted — a plain no-op stands in.
 
     def _write(key, data):
         writes[key] = bytes(data)
         payloads[key] = bytes(data).decode("utf-8")
 
     monkeypatch.setattr(real, "write", _write)
-    return writes, payloads, deleted
+    return writes, payloads
 
 
 def _freeze_state(monkeypatch, state):
@@ -151,7 +153,7 @@ def _world(monkeypatch, tmp_path, fm_payloads: dict, *, exec_start,
     """Build the job + Step + FM stub world; return (job, writes, payloads)."""
     keys = list(fm_payloads)
     payload_blobs = {k: json.dumps(v) for k, v in fm_payloads.items()}
-    writes, payloads, deleted = _fm(monkeypatch, keys, payload_blobs)
+    writes, payloads = _fm(monkeypatch, keys, payload_blobs)
     monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
     kw = {"url": URL, "page_type": "product", "started_at": job_started}
     kw.update(job_kw or {})
@@ -168,7 +170,7 @@ def _world(monkeypatch, tmp_path, fm_payloads: dict, *, exec_start,
     }
     state.update(state_extra or {})
     _freeze_state(monkeypatch, state)
-    return job, writes, payloads, deleted
+    return job, writes, payloads
 
 
 def _mock_rerun(monkeypatch, tmp_path, *, rows, when, status="SUCCESS",
@@ -242,11 +244,11 @@ def _flagship_world(monkeypatch, tmp_path, *, tester_payload_extra=None,
     }
     kw = dict(job_kw or {})
     kw["final_key"] = final_key
-    job, writes, payloads, deleted = _world(
+    job, writes, payloads = _world(
         monkeypatch, tmp_path, fm,
         exec_start=tl["exec"], job_started=tl["started"],
         state_extra=state_extra, job_kw=kw)
-    return job, writes, payloads, deleted, tl, final_key
+    return job, writes, payloads, tl, final_key
 
 
 # ── the flagship (job 1850) ─────────────────────────────────────────────────
@@ -255,7 +257,7 @@ def _flagship_world(monkeypatch, tmp_path, *, tester_payload_extra=None,
 class TestRearmFires:
     def test_degraded_final_with_passing_test_rows_rearms_to_completed(
             self, monkeypatch, tmp_path):
-        job, writes, payloads, _deleted, tl, final_key = _flagship_world(
+        job, writes, payloads, tl, final_key = _flagship_world(
             monkeypatch, tmp_path)
         calls = _mock_rerun(monkeypatch, tmp_path, rows=_good_rows(4),
                             when=tl["rerun"])
@@ -283,7 +285,7 @@ class TestRearmFires:
             "name": {"target": "title"},
             "cost": {"target": "price"},
         }
-        job, writes, payloads, _deleted, tl, _final_key = _flagship_world(
+        job, writes, payloads, tl, _final_key = _flagship_world(
             monkeypatch, tmp_path, job_kw={"field_mapping": blob})
         raw_rows = [
             {"colour": "Red", "name": f"Trail Shoe {i}", "cost": 10.0 + i,
@@ -308,7 +310,7 @@ class TestRearmFires:
 class TestRearmRefuses:
     def test_rerun_that_still_fails_the_bar_stamps_todays_failed(
             self, monkeypatch, tmp_path):
-        job, _writes, _payloads, _deleted, tl, _final_key = _flagship_world(
+        job, _writes, _payloads, tl, _final_key = _flagship_world(
             monkeypatch, tmp_path)
         calls = _mock_rerun(monkeypatch, tmp_path, rows=_degraded_rows(4),
                             when=tl["rerun"])
@@ -334,7 +336,7 @@ class TestRearmRefuses:
             t2: {"products": _degraded_rows(2)},
         }
         kw = {"final_key": final_key}
-        job, _writes, _payloads, _deleted = _world(
+        job, _writes, _payloads = _world(
             monkeypatch, tmp_path, fm,
             exec_start=tl["exec"], job_started=tl["started"], job_kw=kw)
         calls = _mock_rerun(monkeypatch, tmp_path, rows=_good_rows(3),
@@ -354,7 +356,7 @@ class TestRearmRefuses:
         # (COMPLETED + error_message → "") empties error_message BEFORE the bar
         # block on every pass, so error_message alone cannot carry the bound —
         # the helper writes the marker to BOTH surfaces and gate 2 reads both.
-        job, _writes, _payloads, _deleted, tl, _final_key = _flagship_world(
+        job, _writes, _payloads, tl, _final_key = _flagship_world(
             monkeypatch, tmp_path,
             job_kw={"notes": "prior attempt ; [REARM] re-run did not clear "
                              "the bar"})
@@ -368,7 +370,7 @@ class TestRearmRefuses:
     def test_same_slug_running_sibling_blocks_rearm(self, monkeypatch, tmp_path):
         # Composed T3xT4 gap: mid-re-arm the row is invisible to Task 3's
         # serializer, so the helper owns its own slug-scan.
-        job, _writes, _payloads, _deleted, tl, _final_key = _flagship_world(
+        job, _writes, _payloads, tl, _final_key = _flagship_world(
             monkeypatch, tmp_path)
         ScrapeJob.objects.create(
             url="https://spot.example/collections/all",
@@ -392,7 +394,7 @@ class TestRearmRefuses:
             stale: {"products": _good_rows(3)},
         }
         kw = {"final_key": final_key}
-        job, _writes, _payloads, _deleted = _world(
+        job, _writes, _payloads = _world(
             monkeypatch, tmp_path, fm,
             exec_start=tl["exec"], job_started=tl["started"], job_kw=kw)
         calls = _mock_rerun(monkeypatch, tmp_path, rows=_good_rows(3),
@@ -403,7 +405,7 @@ class TestRearmRefuses:
         assert "skip_test_rows_fail_bar" in _admissions(job)
 
     def test_kill_switch_disables_rearm(self, monkeypatch, tmp_path):
-        job, _writes, _payloads, _deleted, tl, _final_key = _flagship_world(
+        job, _writes, _payloads, tl, _final_key = _flagship_world(
             monkeypatch, tmp_path)
         monkeypatch.setenv("FINALIZE_REARM_ENABLED", "0")
         calls = _mock_rerun(monkeypatch, tmp_path, rows=_good_rows(3),
@@ -416,7 +418,7 @@ class TestRearmRefuses:
     def test_rerun_exception_keeps_todays_stamp(self, monkeypatch, tmp_path):
         # incl. the bare state["site_slug"] read at run_execution.py:1462 —
         # whatever the re-run raises, the finalize pass must survive.
-        job, _writes, _payloads, _deleted, tl, _final_key = _flagship_world(
+        job, _writes, _payloads, tl, _final_key = _flagship_world(
             monkeypatch, tmp_path)
         calls = _mock_rerun(
             monkeypatch, tmp_path, rows=_good_rows(3), when=tl["rerun"],
@@ -460,7 +462,7 @@ class TestUnionJudge:
             t2: {"products": _good_rows(2, currency=False)},
         }
         kw = {"final_key": final_key}
-        job, _writes, _payloads, _deleted = _world(
+        job, _writes, _payloads = _world(
             monkeypatch, tmp_path, fm,
             exec_start=exec_start, job_started=tl["started"], job_kw=kw)
         calls = _mock_rerun(monkeypatch, tmp_path, rows=_good_rows(4),

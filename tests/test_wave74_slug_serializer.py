@@ -43,6 +43,7 @@ django.setup()
 
 import pytest  # noqa: E402
 from celery.exceptions import Retry  # noqa: E402
+from django.utils import timezone  # noqa: E402
 from scraper.models import ScrapeJob  # noqa: E402
 
 STATUS_PENDING = ScrapeJob.STATUS_PENDING
@@ -117,19 +118,22 @@ def _install_recording_lock(monkeypatch):
     return store
 
 
-def _run_guard(url, capture=None):
+def _run_guard(url, capture=None, retry_exc=None):
     """Seed a PENDING job for *url* and drive run_scrape_task's raw body with
     the admission gate + graph stubbed. Returns 'proceeded' when the graph
     ran and 'failed' when the row was finalized FAILED; a held job propagates
     celery's Retry (what the real ``self.retry`` raises after republishing).
     *capture* (optional dict) receives the retry mock so tests can assert the
-    exact requeue kwargs the code passed (budget + countdown pins)."""
+    exact requeue kwargs the code passed (budget + countdown pins).
+    *retry_exc* overrides the mock's side effect (default: celery Retry) —
+    the hold-exhausted tests simulate ``MaxRetriesExceededError``, which the
+    real ``self.retry`` raises once the per-call budget is spent."""
     import scraper.tasks as wt
 
     job = _seed_job(url)
     fake_self = SimpleNamespace(
         request=SimpleNamespace(id="wave74-t3"),
-        retry=Mock(side_effect=Retry("same-site hold")),
+        retry=Mock(side_effect=retry_exc or Retry("same-site hold")),
     )
     if capture is not None:
         capture["retry"] = fake_self.retry
@@ -272,3 +276,169 @@ class TestHoldMechanism:
         assert _run_guard(url="https://www.amazon.in/dp/B0DFZ61P4X") == "failed"
         assert store.acquires == 1
         assert store.kv == {}  # released BEFORE the honest-fail return
+
+
+# ─── the held row vs the watchdog: C2 (worker-alive beat BEFORE the Retry) ────
+
+
+def _install_fake_worker_alive(monkeypatch):
+    """Swap ``_RedisSetnxStore`` for a dict-backed fake shared by every
+    ``from_broker_url()`` call in the test, so the REAL ``_write_worker_alive``
+    and REAL ``_worker_alive_recent`` (writer + reader, neither mocked) run
+    against the same kv. The fake carries BOTH interfaces that hang off the
+    real class: the beat's ``_client_ref.set/exists`` AND the exec lock's
+    ``add/get/delete`` (``JobExecutionLock.cache`` resolves the store through
+    this same module attribute — miss ``add`` and ``acquire`` swallows the
+    AttributeError into a false "lock held" refusal, as the first RED run
+    proved). Returns the kv dict so a test can observe what the hold path
+    actually wrote."""
+    import scraper.tasks as wt
+
+    kv = {}
+
+    class _FakeStore:
+        def __init__(self):
+            self.kv = kv
+            self._client_ref = self  # set/exists live here too
+
+        @classmethod
+        def from_broker_url(cls):
+            return cls()
+
+        # — _RedisSetnxStore interface (exec lock, SET-NX-EX semantics) —
+        def add(self, key, owner, ttl):
+            if key in self.kv:
+                return False
+            self.kv[key] = owner
+            return True
+
+        def get(self, key):
+            return self.kv.get(key)
+
+        def delete(self, key):
+            return self.kv.pop(key, None) is not None
+
+        # — redis-client interface (worker-alive beat) —
+        def set(self, key, val, ex=None):
+            self.kv[key] = val
+            return True
+
+        def exists(self, key):
+            return 1 if key in self.kv else 0
+
+    monkeypatch.setattr(wt, "_RedisSetnxStore", _FakeStore)
+    return kv
+
+
+@pytest.fixture
+def _quiet_watchdog(monkeypatch):
+    """cleanup_stuck_jobs with every external voice silenced EXCEPT the
+    worker-alive belt under test: celery liveness says the task is provably
+    absent (a retry parked in the ETA scheduler is invisible to
+    ``inspect.active()``), no cluster member answers, revoke + dispatch
+    record instead of acting. Lock state is NOT silenced here — the test
+    installs ``_install_recording_lock`` (empty store → not held)."""
+    import scraper.tasks as wt
+
+    seen = {"dispatched": [], "revoked": []}
+    monkeypatch.setattr(wt, "_task_liveness", lambda task_id: "absent")
+    monkeypatch.setattr(wt, "_ping_answerers", lambda: [])
+    monkeypatch.setattr(wt, "_record_cluster_sighting", lambda sighting: None)
+    monkeypatch.setattr(
+        "celery.current_app.control.revoke",
+        lambda task_id, terminate=False, signal=None, **kw: seen[
+            "revoked"
+        ].append(task_id),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        wt, "dispatch_scrape_job",
+        lambda jid, **kw: seen["dispatched"].append(jid),
+    )
+    return seen
+
+
+class TestHeldRowKeepsItsBeat:
+    """[wave-74 C2] The hold path must write the T1 worker-alive beat BEFORE
+    raising ``self.retry``. The held row — claimed-RUNNING, started_at=None,
+    zero SessionLog rows, task id stamped — is EXACTLY the watchdog's
+    pre-graph candidate shape (``cleanup_stuck_jobs`` filters RUNNING), and
+    once the retry lives in celery's ETA scheduler the child is invisible to
+    ``inspect.active()``. The beat key is the only live signal the Q5 belt
+    can see; without it every tick past the 300s grace re-drives (then
+    fast-fails) a merely-patient row."""
+
+    def _seed_held_row(self):
+        """Drive the hold path once for a fresh PENDING dispatch: the row is
+        claimed RUNNING and the retry is published to celery's ETA queue.
+        Then age the row past the 300s pre-graph grace so the candidate
+        shape is live for the NEXT watchdog tick (minutes later in prod)."""
+        _seed_job(url="https://www.amazon.in/dp/B0D3DVC6FF", status=STATUS_RUNNING)
+        job_url = "https://www.amazon.in/dp/B0DFZ61P4X"
+        with pytest.raises(Retry):
+            _run_guard(url=job_url)
+        job = _job_by_url(job_url)
+        ScrapeJob.objects.filter(pk=job.pk).update(
+            created_at=timezone.now() - timezone.timedelta(seconds=400),
+        )
+        return job
+
+    @pytest.mark.django_db
+    def test_watchdog_spares_a_patient_held_row(self, monkeypatch, _quiet_watchdog):
+        kv = _install_fake_worker_alive(monkeypatch)
+        store = _install_recording_lock(monkeypatch)
+        job = self._seed_held_row()
+        import scraper.tasks as wt
+
+        wt.cleanup_stuck_jobs.__wrapped__()
+        job.refresh_from_db()
+        assert kv.get(f"scraper:worker-alive:{job.id}"), (
+            "the hold path must leave a fresh worker-alive beat behind — it "
+            "is the only live signal while the retry sits in the ETA queue"
+        )
+        assert job.status == STATUS_RUNNING, (
+            "a held row with a fresh worker-alive beat is a LIVE child (the "
+            "1222 shape), not a pre-graph corpse — the watchdog must keep it"
+        )
+        assert _quiet_watchdog["dispatched"] == [], (
+            "sparing the row must not re-dispatch it (the retry is already "
+            "queued)"
+        )
+        assert store.kv == {}, "the released lock must stay released"
+
+    @pytest.mark.django_db
+    def test_hold_exhaustion_fails_the_row_honestly(self, monkeypatch):
+        """Companion pin (green-on-base): when the per-call hold budget is
+        spent, ``self.retry`` RAISES ``MaxRetriesExceededError`` past the
+        hold — the row must finalize FAILED with the honest same-site note
+        instead of stranding claimed-RUNNING forever."""
+        from celery.exceptions import MaxRetriesExceededError
+
+        _install_fake_worker_alive(monkeypatch)
+        _seed_job(url="https://www.amazon.in/dp/B0D3DVC6FF", status=STATUS_RUNNING)
+        job_url = "https://www.amazon.in/dp/B0DFZ61P4X"
+        result = _run_guard(
+            url=job_url, retry_exc=MaxRetriesExceededError("hold budget spent")
+        )
+        assert result == "failed"
+        assert "Same-site requeue exhausted" in _job_error_message(
+            _job_by_url(job_url)
+        )
+
+    @pytest.mark.django_db
+    def test_non_integer_hold_budget_falls_back_to_the_default(self, monkeypatch):
+        """[wave-74 C2] A malformed ``SAME_SITE_HOLD_MAX_RETRIES`` must not
+        crash the hold path (holding is the COMMON dispatch under slug
+        scope) — the same parse guard as ``_rearm_budget`` falls back to the
+        180-retry default."""
+        _install_fake_worker_alive(monkeypatch)
+        monkeypatch.setenv("SAME_SITE_HOLD_MAX_RETRIES", "abc")
+        _seed_job(url="https://www.amazon.in/dp/B0D3DVC6FF", status=STATUS_RUNNING)
+        capture = {}
+        with pytest.raises(Retry):
+            _run_guard(url="https://www.amazon.in/dp/B0DFZ61P4X", capture=capture)
+        kwargs = capture["retry"].call_args.kwargs
+        assert kwargs["max_retries"] == 180, (
+            "the guard must fall back to the documented default, not crash"
+        )
+        assert kwargs["countdown"] == 60

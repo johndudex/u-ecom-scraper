@@ -1602,6 +1602,26 @@ PRE_GRAPH_FAIL_GRACE_SECONDS = 300
 PRE_GRAPH_REDRIVE_CAP = 2
 
 
+def _same_site_hold_budget() -> int:
+    """[wave-74 C2] Per-call hold budget for the same-site serializer, with
+    the same parse guard ``_rearm_budget`` applies to its env knob: a
+    malformed ``SAME_SITE_HOLD_MAX_RETRIES`` falls back to the documented
+    180 default instead of crashing the hold. The hold is the COMMON
+    dispatch path under slug scope (siblings run 20-100 min), so a typo'd
+    env value would have converted every same-site dispatch of the day into
+    a ValueError crash loop."""
+    raw = os.getenv("SAME_SITE_HOLD_MAX_RETRIES", "180")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "SAME_SITE_HOLD_MAX_RETRIES=%r is not an integer — using the "
+            "180-retry default",
+            raw,
+        )
+        return 180
+
+
 def dispatch_scrape_job(job_id: int, **kwargs) -> str:
     """Publish ``run_scrape_task`` with a client-generated task id, stamped on
     the job row BEFORE the publish.
@@ -1973,11 +1993,12 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
         None,
     )
     if _sibling is not None and _sibling.status == ScrapeJob.STATUS_RUNNING:
+        _hold_budget = _same_site_hold_budget()
         logger.info(
             "Job %d: same-site serializer holding for slug '%s' (sibling job %d "
-            "is RUNNING; per-call hold budget %s x 60s)",
+            "is RUNNING; per-call hold budget %d x 60s)",
             job.id, _my_slug, _sibling.id,
-            os.getenv("SAME_SITE_HOLD_MAX_RETRIES", "180"),
+            _hold_budget,
         )
         # per-call budget: the decorator default is max_retries=1
         # (tasks.py:1868-1870) — passing it per call is what makes the hold
@@ -1986,10 +2007,19 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
         # [wave-56b critique fix] self.retry raises Retry past the finally
         # below — release before raising so the retry can actually run.
         _exec_lock.release(job_id, owner=_exec_token)
+        # [wave-74 C2] Once this retry is parked in celery's ETA scheduler the
+        # child is invisible to ``inspect.active()`` — but the row is still
+        # RUNNING with started_at=None and zero SessionLog rows: EXACTLY the
+        # stuck-job watchdog's pre-graph candidate shape, and every
+        # cleanup_stuck_jobs tick past the 300s grace would re-drive (then
+        # fast-fail) a merely-patient dispatch. The T1 worker-alive beat is
+        # the only live signal the Q5 belt can see — write it BEFORE raising,
+        # mirroring the first synchronous beat at claim.
+        _write_worker_alive(job_id)
         try:
             raise self.retry(
                 countdown=60,
-                max_retries=int(os.getenv("SAME_SITE_HOLD_MAX_RETRIES", "180")),
+                max_retries=_hold_budget,
             )
         except MaxRetriesExceededError:
             # Once the per-call hold budget is spent, self.retry RAISES
