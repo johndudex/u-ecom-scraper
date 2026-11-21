@@ -1585,10 +1585,11 @@ _RUN_TASK_TIME_LIMIT = int(_settings.CELERY_TASK_TIME_LIMIT)
 # [wave-15 1.2] How long a PENDING row with no task id may sit before the
 # redispatch sweep (and the /health stranded gauge, which imports this)
 # considers it abandoned. Floor chosen ABOVE the worst legitimate queue wait:
-# the same-site serializer legitimately holds a PENDING row up to the task
-# time limit (EXECUTION_MAX_TIMEOUT + retries ≈ 11160s ≈ 3.1h) while a sibling
-# runs, so a naive 15-min floor would "recover" healthy queued work into a
-# double dispatch.
+# [wave-74 T3] the same-site serializer legitimately holds a CLAIMED
+# (RUNNING, celery-stamped — invisible to this sweep) row while a same-slug
+# sibling runs, for up to SAME_SITE_HOLD_MAX_RETRIES (default 180) x the 60s
+# retry countdown ≈ 3h, so a naive 15-min floor would "recover" healthy
+# queued work into a double dispatch.
 PENDING_CLAIM_MINUTES = 15
 # [wave-15 1.2] Redispatch attempts before a poison row is failed honestly
 # instead of looping forever (precedent: Approval.resume_attempts).
@@ -1944,49 +1945,78 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
     # check and _run_graph_job see the claimed row, not a stale PENDING one.
     job.refresh_from_db(fields=["status", "celery_task_id"])
 
-    # Same-site serialization: if another job is already RUNNING for this URL,
-    # requeue with a delay (workspace/{slug}/ is shared → concurrent writes
-    # race, and _finalize_job's rmtree would destroy the sibling's artifacts).
-    # The stuck-job watchdog (30 min) ensures the blocking job eventually ends.
-    running_sibling = (
-        ScrapeJob.objects
-        .filter(url=job.url, status=ScrapeJob.STATUS_RUNNING)
-        .exclude(pk=job.id)
-        .exists()
+    # Same-site serialization, slug-scoped [wave-74 T3, jobs 1827/1828]:
+    # workspace/{slug}/ is shared by every job of the same host (_generate_slug
+    # is host-only), so a sibling RUNNING or WAITING_APPROVAL on the same slug
+    # must gate this dispatch — concurrent writes race and _finalize_job's
+    # rmtree would destroy the sibling's artifacts. The old filter keyed on
+    # exact-URL equality, so 1827+1828 (both amazon.in, different URLs,
+    # minutes apart) passed it, shared workspace/amazon-in/, and 1828 probed
+    # + shipped 1827's row. Split-status handling:
+    #   RUNNING → patient hold (per-call retry budget below; the watchdog
+    #     reaps a crashed RUNNING sibling, so the hold cannot outlive death).
+    #   WAITING_APPROVAL → honest immediate fail (the watchdog NEVER reaps
+    #     WAITING_APPROVAL — holding against an approval park would auto-fail
+    #     fresh dispatches ~3h later anyway).
+    #   PENDING → no hold (livelock: neither row would ever claim first).
+    #   Empty slug (unparseable URL) → no hold: the Site model exempts "" from
+    #     slug uniqueness, so serialization would couple unrelated jobs.
+    _my_slug = _generate_slug(job.url or "")
+    _hold_siblings = (
+        ScrapeJob.objects.filter(
+            status__in=(ScrapeJob.STATUS_RUNNING, ScrapeJob.STATUS_WAITING_APPROVAL),
+        ).exclude(pk=job.id).only("id", "url", "status")
+        if _my_slug else ScrapeJob.objects.none()
+    )   # empty slug (unparseable URL): model exempts "" from uniqueness -> no hold
+    _sibling = next(
+        (row for row in _hold_siblings if _generate_slug(row.url or "") == _my_slug),
+        None,
     )
-    if running_sibling:
+    if _sibling is not None and _sibling.status == ScrapeJob.STATUS_RUNNING:
         logger.info(
-            "Job %d: another job is already running for %s — requeueing in 60s",
-            job_id, job.url[:60],
+            "Job %d: same-site serializer holding for slug '%s' (sibling job %d "
+            "is RUNNING; per-call hold budget %s x 60s)",
+            job.id, _my_slug, _sibling.id,
+            os.getenv("SAME_SITE_HOLD_MAX_RETRIES", "180"),
         )
+        # per-call budget: the decorator default is max_retries=1
+        # (tasks.py:1868-1870) — passing it per call is what makes the hold
+        # patient instead of a ~60s fail-fast. ~180 x 60s ~= 3h, matching the
+        # documented hold budget (tasks.py:1585-1591, de-staled by this task).
         # [wave-56b critique fix] self.retry raises Retry past the finally
-        # below, which is the ONLY release path — with the lock still held
-        # (TTL 300s > countdown 60s) the retried dispatch finds it locked,
-        # returns, and strands the claimed-RUNNING row; the honest
-        # "requeue exhausted" finalize becomes unreachable. Release before
-        # raising so the retry can actually run.
+        # below — release before raising so the retry can actually run.
         _exec_lock.release(job_id, owner=_exec_token)
         try:
             raise self.retry(
-                exc=RuntimeError("same-site job already running"),
                 countdown=60,
-                max_retries=None,
+                max_retries=int(os.getenv("SAME_SITE_HOLD_MAX_RETRIES", "180")),
             )
         except MaxRetriesExceededError:
-            # max_retries=None means "use the decorator default" (=1 here),
-            # NOT unlimited: once the requeue budget is spent, self.retry
-            # RAISES instead of republishing. That raise escapes past
+            # Once the per-call hold budget is spent, self.retry RAISES
+            # instead of republishing. That raise escapes past
             # _run_graph_job's try/except and is not a process-death excuse,
             # so nothing else would finalize the row — it used to strand
-            # claimed-RUNNING forever, and (pre-1.1) PENDING-with-id forever,
-            # which also blocked _do_schedule_next_site's auto-scheduling.
+            # claimed-RUNNING forever, which also blocked
+            # _do_schedule_next_site's auto-scheduling. Fail honestly here.
             _finalize_job_failed(
                 job_id,
-                "Same-site requeue exhausted: another job for this URL stayed "
-                "RUNNING through every 60s retry. Failed honestly by the "
-                "dispatch guard instead of stranding the row.",
+                "Same-site requeue exhausted: another job for the same site "
+                f"(slug '{_my_slug}') is still RUNNING after every 60s retry. "
+                "Failed honestly by the dispatch guard instead of stranding "
+                "the row.",
             )
             return
+    if _sibling is not None:
+        # WAITING_APPROVAL: never reaped by the watchdog (tasks.py:5544-5545);
+        # holding against an approval park burns the queue for days — honest
+        # immediate fail with a durable note instead.
+        _exec_lock.release(job_id, owner=_exec_token)
+        _note = (f"[SAME-SITE-HOLD] another job for site '{_my_slug}' "
+                 f"(job {_sibling.id}) is waiting for approval; resubmit after "
+                 "approving or failing that job")
+        logger.warning("Job %d: %s", job.id, _note)
+        _finalize_job_failed(job_id, _note)
+        return
 
     # [wave-56b F8] Heartbeat keeps the execution lock honest: a live run
     # renews every JOB_EXEC_LOCK_RENEW_S; process death stops the renew and

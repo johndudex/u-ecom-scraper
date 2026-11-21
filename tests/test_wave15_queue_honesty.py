@@ -219,7 +219,11 @@ class TestEntryClaim:
         job.refresh_from_db()
         assert job.celery_task_id == "pre-set"
 
-        fresh = _make_job(url="https://example.com/p/2")  # distinct: no sibling
+        # [wave-74 T3] distinct HOST, not just distinct URL: the same-site
+        # serializer is slug-scoped now, so a second example.com job IS a
+        # sibling and would hold this eager/no-id claim probe. This test pins
+        # eager claim semantics, not the serializer.
+        fresh = _make_job(url="https://other-example.com/p/2")
         calls = _run_task(fresh.id, task_id=None)
         assert calls["graph"] == 1
         fresh.refresh_from_db()
