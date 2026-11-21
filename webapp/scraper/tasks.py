@@ -4753,10 +4753,17 @@ def _finalize_job(job: ScrapeJob) -> None:
             _gated, _pre, page_type=job.page_type, bar_keys=_bar_keys)
         if _bar:
             logger.warning("Job %d: %s — COMPLETED → FAILED", job.id, _bar)
-            job.status = ScrapeJob.STATUS_FAILED
-            job.product_count = 0
-            _bar_forced_failed = True
-            job.error_message = f"{_bar} {job.error_message or ''}".strip()
+            # [wave-74 T4, job 1850] The bar failed the FINAL output — but the
+            # tester's own published rows may clear the same bar. One bounded
+            # re-run before the honest FAILED stamp; True = adopted, the
+            # COMPLETED verdict stands on the re-run output.
+            if _try_finalize_rearm(job, final_state, config, _bar_keys, _bar):
+                pass  # adopted: the re-run cleared the bar, keep COMPLETED
+            else:
+                job.status = ScrapeJob.STATUS_FAILED
+                job.product_count = 0
+                _bar_forced_failed = True
+                job.error_message = f"{_bar} {job.error_message or ''}".strip()
 
     if _gate_notes:
         # Disclosure rows land on any final status — a FAILED row owes the
@@ -4972,6 +4979,417 @@ def _finalize_job(job: ScrapeJob) -> None:
         job.product_count,
         job.platform,
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [wave-74 T4, job 1850 spotlightstores] One-shot finalize re-arm
+# ═══════════════════════════════════════════════════════════════════════════
+
+# The durable one-shot bound. Appended to job.error_message on adopt and on
+# the re-run-fail stamp, so EVERY re-entry — a second `_finalize_job` pass, a
+# `finalize_from_artifacts` soft-limit re-entry, a resume — sees it and
+# no-ops. Deliberately NOT a Step count: `_notify_phase` get_or_creates ONE
+# (job, "execution") Step forever (graph.py:1590-1598), so a Step-count bound
+# is vacuous and its test would assert an unreachable DB state.
+FINALIZE_REARM_MARKER = "[REARM]"
+REARM_FAIL_NOTE = "; [REARM] re-run did not clear the bar"
+
+
+def _rearm_budget(job: ScrapeJob) -> float:
+    """Bounded wall for the re-arm re-run, seconds.
+
+    ``min(FINALIZE_REARM_BUDGET_SECONDS, remaining soft-limit budget)`` when a
+    Celery soft-limit window applies to this task — proxy: ``claimed_at``,
+    stamped ONLY by ``run_scrape_task``'s ATOMIC claim, so a row without one
+    was never inside a soft-limited task and the env default stands. A job
+    entering finalize late must not die of SoftTimeLimitExceeded mid-re-arm:
+    THIS stamp is what bounds the re-run — the finalize-path config carries no
+    ``task_deadline`` at all, and with no deadline `_execution_wall_clocks`
+    returns the FULL default walls (run_execution.py:845-852), i.e. an
+    unstamped re-run would not refuse, it would run unbounded. A non-positive
+    remaining budget stamps a past deadline, which run_execution's budget gate
+    refuses as a named FAILED — the honest bound, never a lost kill.
+    """
+    try:
+        env_s = float(os.getenv("FINALIZE_REARM_BUDGET_SECONDS", "1800"))
+    except (TypeError, ValueError):
+        env_s = 1800.0
+    claimed = getattr(job, "claimed_at", None)
+    soft = int(_RUN_TASK_SOFT_TIME_LIMIT)
+    if soft > 0 and claimed is not None:
+        from datetime import timezone as _dttz
+
+        if timezone.is_naive(claimed):
+            claimed = claimed.replace(tzinfo=_dttz.utc)
+        remaining = soft - (time.time() - claimed.timestamp())
+        if remaining <= 0:
+            return 0.0
+        return min(env_s, remaining)
+    return env_s
+
+
+def _try_finalize_rearm(
+    job: ScrapeJob,
+    final_state: dict,
+    config: dict | None,
+    bar_keys: dict | None,
+    bar_message: str,
+) -> bool:
+    """[wave-74 T4, job 1850] One bounded re-run before the honest FAILED stamp.
+
+    Job 1850: the tester PASSED 0.95 with 18/18 complete rows; the final
+    ``firstn=5`` execution degraded to ``{colour, price, size, url}`` — no
+    name/currency — and the COMPLETED-BAR killed the job. The LISTING_RESCUE
+    ladder deliberately skips this case (``skip_not_a_clean_zero`` is
+    zero-yield-only), so the choice was degraded rows or an honest fail
+    without them. This helper re-judges the bar against the tester's OWN
+    published rows and, when they clear it, re-executes ONCE.
+
+    Gates (each refusal is a durable SessionLog admission row — wave-61
+    ``_admit`` pattern via ``agents.graph._log_event_row``):
+      1. ``FINALIZE_REARM_ENABLED != "0"`` (default ON) — else ``skip_disabled``.
+      2. ``[REARM]`` not already in ``job.error_message``/``job.notes`` — the
+         one-shot bound (``skip_already_rearmed``). The durable half lives in
+         ``notes``: the wave-19 stale-error scrub empties ``error_message`` on
+         every COMPLETED-ladder pass BEFORE the bar block, so ``notes`` (the
+         [SCOPE-SHORTFALL] precedent surface) carries the bound across passes.
+      3. ``_execution_started_epoch(job)`` is not None — a real final
+         execution ran; artifact-finalize kills excluded
+         (``skip_no_execution``).
+      4. No same-slug RUNNING/WAITING_APPROVAL sibling (``skip_sibling_running``)
+         — composed T3xT4 gap: Task 3's serializer gates on the row's status
+         and cannot hold for a job mid-re-arm, so this helper re-checks the
+         slug itself or `_maybe_delete_workspace` could tombstone a sibling's
+         live workspace (the 1827/1828 collision window re-opened).
+      5. Tester evidence passes TODAY's bar, judged as a UNION over a
+         two-sided window: FM ``scrapers/{slug}/output_*.json`` with
+         ``job.started_at - 5 <= _output_name_epoch(name) <
+         _execution_started_epoch(job)`` — the lower bound mirrors
+         `_real_items_evidence` (a PRIOR job's bar-passing output of the same
+         slug must not qualify), the upper bound excludes the execution's own
+         output except the same-second case (name epochs discard ``%f``,
+         tasks.py:3385-3387 — 1850's degraded self-output sorted BELOW its own
+         Step start). NOT per-file all-must-pass, and NOT gates-notes-empty:
+         the concatenated rows are gated + bar-judged once, so a same-second
+         degraded self-output cannot poison the set, and a tester artifact
+         carrying wave-72 declared-field notes is valid evidence — the BAR is
+         the single judge (``skip_test_rows_fail_bar``).
+      6. Budget: a ``deepcopy`` of ``config`` stamped with
+         ``task_deadline = now + _rearm_budget(job)`` (see that helper).
+
+    Body: LAZY function-level import of ``run_execution`` +
+    ``_ensure_draft_or_restore`` (module-level agents.nodes imports from
+    tasks.py are circular-adjacent; precedent run_execution.py:1428). The
+    draft is restored first; ``run_execution(state2, config2)`` reproduces
+    args/env/CLI-contract gates/lane selection/Step rows verbatim and runs
+    INSIDE the rerun-error try/except — it reads ``state["site_slug"]`` bare
+    at run_execution.py:1462, so a final_state lacking it must degrade to
+    ``rerun_error``, not crash the finalize pass. url_list seeds re-derive
+    from state every run (`_heal_url_list_seed`, `_stage_extra_files`), so
+    re-runs are not seed-doomed. On SUCCESS the workspace output is published
+    to the FM (same basename), the schema pipeline (`_rename_output_keys` +
+    `_prune_output_to_schema`, SAME mapping blob/field sets as the caller
+    resolved) is applied to the adopted artifact BEFORE ``job.output_file``
+    is re-pointed — the prune is what upholds the wave-73 guarantee that the
+    shipped bytes match the schema — then ``_prune_fm_outputs`` and a re-judge
+    with the SAME ``bar_keys``. Bar clears → ``adopted``: ``job.output_file``
+    re-pointed, ``[REARM]`` marker appended (status stays COMPLETED; the
+    normal post-bar flow continues — count reconcile NOT suppressed since
+    ``_bar_forced_failed`` stays False), the recreated workspace disposed
+    (gate 4 already excluded live siblings), True. Otherwise ``rerun_failed``/
+    ``rerun_error``: workspace disposed, ``REARM_FAIL_NOTE`` appended to
+    ``job.error_message`` (which also re-arms gate 2 on any re-entry), False —
+    the caller stamps FAILED with today's exact message. Never a second
+    Celery task: the exec-lock/heartbeat threads of the current task cover
+    the re-run.
+
+    HONEST LIMITS: nav-mode re-arms lose the tester's persisted-discovery
+    carrier (run_execution.py:913-915) and rediscover (behavior note);
+    ``finalize_from_artifacts`` (soft-limit kill path) has its OWN bar with NO
+    re-arm — that task just blew its time limit and has no config to re-arm
+    from (accepted asymmetry).
+    """
+    from datetime import timezone as _dttz
+
+    def _admit(event: str, **detail) -> None:
+        rec = {"event": event, "job": job.id, **detail}
+        try:
+            from agents.graph import _log_event_row
+
+            _log_event_row(
+                job.id, "finalize",
+                "FINALIZE_REARM " + json.dumps(rec, default=str)[:1500],
+            )
+        except Exception:
+            pass
+        logger.warning("Job %d: FINALIZE_REARM %s", job.id, rec)
+
+    # ── Gate 1: kill switch ─────────────────────────────────────────────
+    if os.getenv("FINALIZE_REARM_ENABLED", "1") == "0":
+        _admit("skip_disabled")
+        return False
+    # ── Gate 2: the one-shot bound. The marker is checked in BOTH the
+    #    operator surface (error_message) and the durable surface (notes):
+    #    the wave-19 stale-error scrub (COMPLETED + error_message → "") runs
+    #    BEFORE the bar block on every pass, so error_message alone cannot
+    #    carry the bound across passes — the same reason the
+    #    [SCOPE-SHORTFALL] precedent (tasks.py:4398) lives in notes. ──────
+    if (FINALIZE_REARM_MARKER in (job.error_message or "")
+            or FINALIZE_REARM_MARKER in (job.notes or "")):
+        _admit("skip_already_rearmed")
+        return False
+    # ── Gate 3: a real final execution ran ──────────────────────────────
+    exec_epoch = _execution_started_epoch(job)
+    if exec_epoch is None:
+        _admit("skip_no_execution")
+        return False
+    # ── Gate 4: same-slug sibling (composed T3xT4 gap) ──────────────────
+    my_slug = _generate_slug(job.url or "")
+    if my_slug:
+        sibling = next(
+            (row for row in ScrapeJob.objects.filter(
+                status__in=(ScrapeJob.STATUS_RUNNING,
+                            ScrapeJob.STATUS_WAITING_APPROVAL),
+            ).exclude(pk=job.id).only("id", "url", "status")
+             if _generate_slug(row.url or "") == my_slug),
+            None,
+        )
+        if sibling is not None:
+            _admit("skip_sibling_running", sibling_job=sibling.id,
+                   sibling_status=sibling.status, slug=my_slug)
+            return False
+    # ── Gate 5: tester evidence passes today's bar (two-sided window +
+    #    UNION judge — one artifact set, one judgment, so a same-second
+    #    degraded self-output cannot poison the evidence). ────────────────
+    slug = (final_state or {}).get("site_slug") or my_slug
+    started = getattr(job, "started_at", None)
+    window: list[str] = []
+    if slug and started is not None:
+        try:
+            import src.artifacts as _artifacts
+
+            if timezone.is_naive(started):
+                started = started.replace(tzinfo=_dttz.utc)
+            lo = started.timestamp() - 5.0
+            for key in _artifacts.list_keys(f"scrapers/{slug}/"):
+                name = key.split("/")[-1]
+                if not (name.startswith("output_") and name.endswith(".json")):
+                    continue
+                epoch = _output_name_epoch(name)
+                if epoch is not None and lo <= epoch < exec_epoch:
+                    window.append(key)
+        except Exception as exc:
+            logger.warning(
+                "Job %d: rearm FM listing unavailable: %s", job.id, exc)
+            window = []
+    union: list = []
+    pre = 0
+    for key in window:
+        payload = _read_output_payload(key)
+        if not payload:
+            continue
+        _container, _key, rows = payload
+        pre += len(rows)
+        union.extend(rows)
+    evidence_ok = False
+    try:
+        gated, _notes, _changed = _gate_output_rows(union)
+        union_bar = _completed_bar_reason(
+            gated, pre, page_type=job.page_type, bar_keys=bar_keys)
+        evidence_ok = bool(
+            not union_bar
+            and _real_item_bar_rows(gated, job.page_type, bar_keys=bar_keys)
+        )
+    except Exception as exc:
+        logger.warning("Job %d: rearm evidence judge failed: %s", job.id, exc)
+        evidence_ok = False
+    if not evidence_ok:
+        # The draft never produced bar-passing rows — a re-run is waste; the
+        # honest FAILED stamp stands unchanged (no marker appended here).
+        _admit("skip_test_rows_fail_bar", window_files=len(window),
+               union_rows=len(union))
+        return False
+    slug = slug or _generate_slug(job.url or "")
+    if not slug:
+        return False
+
+    def _dispose() -> None:
+        try:
+            from pathlib import Path as _P
+
+            _maybe_delete_workspace(
+                job, _P(settings.PROJECT_ROOT) / "workspace" / slug)
+        except Exception as exc:
+            logger.warning(
+                "Job %d: rearm workspace dispose failed: %s", job.id, exc)
+
+    def _mark_notes(line: str) -> None:
+        """The durable half of the one-shot bound (see gate 2). ``notes`` is
+        NOT in `_finalize_job`'s final ``update_fields``, so — exactly like
+        the [SCOPE-SHORTFALL] precedent — the helper persists it itself."""
+        if FINALIZE_REARM_MARKER in (job.notes or ""):
+            return
+        try:
+            job.notes = ((job.notes or "") + "\n" + line).strip()
+            job.save(update_fields=["notes"])
+        except Exception as exc:
+            logger.warning("Job %d: rearm note write failed: %s", job.id, exc)
+
+    def _decline(event: str, **detail) -> bool:
+        # The clause re-arms gate 2 on any re-entry (the bound is durable).
+        job.error_message = ((job.error_message or "") + REARM_FAIL_NOTE).strip()
+        _mark_notes(REARM_FAIL_NOTE)
+        _admit(event, **detail)
+        _dispose()
+        return False
+
+    # ── Budget (gate 6) + the re-run ────────────────────────────────────
+    import copy as _copy
+    from pathlib import Path as _P
+
+    budget = _rearm_budget(job)
+    config2 = _copy.deepcopy(config or {})
+    config2.setdefault("configurable", {})
+    config2["configurable"]["task_deadline"] = time.time() + budget
+    state2 = dict(final_state or {})
+    state2["job_id"] = state2.get("job_id") or job.id
+    ws = _P(settings.PROJECT_ROOT) / "workspace" / slug
+    try:
+        ws.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        return _decline("rerun_error", stage="workspace", error=str(exc)[:300])
+    # Lazy import: module-level agents.nodes imports from tasks.py are
+    # circular-adjacent (run_execution lazy-imports graph the same way).
+    try:
+        from agents.nodes.run_execution import (
+            _ensure_draft_or_restore,
+        )
+        from agents.nodes.run_execution import (
+            run_execution as _run_execution,
+        )
+    except Exception as exc:
+        return _decline("rerun_error", stage="import", error=str(exc)[:300])
+    try:
+        refusal = _ensure_draft_or_restore(
+            str(settings.PROJECT_ROOT), slug, job.id, ws)
+    except Exception as exc:
+        return _decline("rerun_error", stage="draft_restore",
+                        error=str(exc)[:300])
+    if refusal is not None:
+        return _decline("rerun_error", stage="draft_restore_refused")
+    _admit("rearm_fired", slug=slug, budget_seconds=round(budget, 1),
+           execution_epoch=exec_epoch, window_files=len(window),
+           bar=str(bar_message or "")[:160])
+    try:
+        result = _run_execution(state2, config2)
+    except Exception as exc:
+        # incl. the bare state["site_slug"] read (run_execution.py:1462) —
+        # degrade to rerun_error, never crash the finalize pass.
+        return _decline("rerun_error", error=str(exc)[:300])
+    if isinstance(result, dict):
+        state2.update(result)
+    if str(state2.get("execution_status") or "").upper() != "SUCCESS":
+        return _decline(
+            "rerun_failed",
+            execution_status=str(state2.get("execution_status") or ""))
+    # ── Publish the re-run output to the FM (copy loop pattern of the
+    #    finalize publish block; same basename). ─────────────────────────
+    matched = ""
+    try:
+        import src.artifacts as _artifacts
+
+        out_name = os.path.basename(str(state2.get("output_file") or ""))
+        for f in sorted(ws.glob("output_*.json")):
+            key = _artifacts.scrapers_key(slug, f.name)
+            _artifacts.write(key, f.read_bytes())
+            logger.info(
+                "Job %d: rearm preserved %s to scrapers/%s/",
+                job.id, f.name, slug,
+            )
+            if out_name and out_name == f.name:
+                matched = key
+    except Exception as exc:
+        return _decline("rerun_error", stage="publish", error=str(exc)[:300])
+    if not matched:
+        return _decline("rerun_failed", stage="no_published_output")
+    # ── Schema pipeline on the ADOPTED artifact — the rename/prune only
+    #    ever touched the OLD artifact upstream, so without this the
+    #    wave-73 guarantee (shipped bytes match the schema) breaks for
+    #    every downstream consumer. SAME mapping blob/field sets as the
+    #    caller resolved, BEFORE job.output_file is re-pointed. ──────────
+    try:
+        from src.content_types import (
+            BOOKKEEPING_FIELDS,
+            resolve_allowed_fields,
+            schema_field_names,
+        )
+        from src.field_mapping import resolved_fields_from_mapping
+
+        _mapping_blob = (
+            job.field_mapping
+            if isinstance(getattr(job, "field_mapping", None), dict)
+            else None
+        )
+        _resolved = resolved_fields_from_mapping(_mapping_blob)
+        if _resolved:
+            _schema_fields = _resolved
+            _allowed_fields = set(_resolved) | set(BOOKKEEPING_FIELDS)
+            try:
+                _rename_output_keys(matched, _mapping_blob)
+            except Exception as exc:
+                logger.warning("Job %d: rearm rename failed: %s", job.id, exc)
+        else:
+            try:
+                from scraper.models import Site as _Site
+
+                _site_for_schema = _Site.objects.filter(
+                    url=job.url.rstrip("/")
+                ).first()
+                _db_os = (
+                    (_site_for_schema.output_schema or {})
+                    if _site_for_schema
+                    else (final_state.get("output_schema") or {})
+                )
+            except Exception:
+                _db_os = (final_state.get("output_schema") or {})
+            _schema_fields = schema_field_names(job.target_fields or [], _db_os)
+            _allowed_fields = resolve_allowed_fields(
+                job.target_fields or [], _db_os)
+    except Exception as exc:
+        logger.warning("Job %d: rearm schema resolve failed: %s", job.id, exc)
+        _schema_fields, _allowed_fields = [], None
+    if _allowed_fields and matched:
+        try:
+            _prune_output_to_schema(
+                matched, _allowed_fields,
+                (final_state or {}).get("nested_schema") or None,
+                order=_schema_fields or None,
+            )
+        except Exception as exc:
+            logger.warning("Job %d: rearm prune failed: %s", job.id, exc)
+    try:
+        _prune_fm_outputs(job, slug)
+    except Exception as exc:
+        logger.warning("Job %d: rearm FM prune failed: %s", job.id, exc)
+    # ── Re-judge with the SAME bar keys (bar checks substance, not key
+    #    conformance — the prune above is what keeps the schema contract). ─
+    try:
+        _gated2, _notes2, _pre2 = _apply_finalize_row_gates(job, matched)
+        bar2 = _completed_bar_reason(
+            _gated2, _pre2, page_type=job.page_type, bar_keys=bar_keys)
+    except Exception as exc:
+        return _decline("rerun_error", stage="rejudge", error=str(exc)[:300])
+    if bar2:
+        return _decline("rerun_failed", rejudge_bar=bar2[:200])
+    # ── Adopt: keep COMPLETED, re-point, mark, dispose, continue ────────
+    job.output_file = matched
+    _adopt_note = f"{FINALIZE_REARM_MARKER} degraded first run replaced by re-run"
+    job.error_message = ((job.error_message or "") + "\n" + _adopt_note).strip()
+    _mark_notes(_adopt_note)
+    _admit("adopted", output_key=matched, rows=len(_gated2 or []),
+           budget_seconds=round(budget, 1))
+    _dispose()
+    return True
 
 
 # ═══════════════════════════════════════════════════════════════════════════
