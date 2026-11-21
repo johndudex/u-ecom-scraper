@@ -3002,9 +3002,26 @@ def route_after_testing(state: ScrapeState) -> str:
     except Exception as _exc_cb:
         logger.debug("route_after_testing: contract re-check errored: %s", _exc_cb)
 
+    # [wave-74 task-1/job-1823] Widen the PASS arm to a tester-CERTIFIED PASS:
+    # ready_for_execution=true at conf >= MIN_CONFIDENCE_PARTIAL is executable
+    # below the 0.85 bar — the tester already certified the run, and the
+    # 1823 class died in the strategy ladder because ready_for_execution was
+    # read NOWHERE on the PASS path. The widened leg is IN-BUDGET ONLY: at
+    # retry exhaustion the wave-71 terminal certified-pass rescue keeps its
+    # 0.85 floor (exhaustion demands a higher bar —
+    # tests/test_wave71_terminal_pass_rescue.py:169; this arm sits BEFORE the
+    # exhausted gate, so without the budget conjunct the widened leg would
+    # pre-empt it). The >=0.85 disjunct above stays byte-identical.
     if (
         assessment == "PASS"
-        and confidence >= MIN_CONFIDENCE_PASS
+        and (
+            confidence >= MIN_CONFIDENCE_PASS
+            or (
+                int(retry_count or 0) < MAX_TEST_RETRIES
+                and report.get("ready_for_execution") is True
+                and confidence >= MIN_CONFIDENCE_PARTIAL
+            )
+        )
         and _extracted_item_count(report) > 0
         and not high_severity
         and not _contract_bad
@@ -3012,6 +3029,12 @@ def route_after_testing(state: ScrapeState) -> str:
         and not _volume_reason
         and not _det_blockers
     ):
+        if confidence < MIN_CONFIDENCE_PASS:
+            # widened leg only — wave-55 C3 invariant: every sibling arm logs a
+            # durable cascade row (:3135-3136). The >=0.85 path stays byte-identical.
+            _log_cascade(state, "certified-pass-below-bar",
+                         f"PASS conf={confidence:.2f} < {MIN_CONFIDENCE_PASS} "
+                         "but ready_for_execution=true — routing to execution")
         # Phase-coverage gate (deterministic backstop): for two-phase
         # navigation scrapers, a PASS is only valid if Phase 1 discovery was
         # actually exercised. code_tester historically ran `--input
