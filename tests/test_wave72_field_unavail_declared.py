@@ -316,8 +316,20 @@ class TestRouterConsumesUnion:
         """The Path-B-only integration: NO analyzer evidence, the field is
         declared mid-job, PASS 0.7 at exhaustion → field_confirmation
         (today: the veto kills the run and it cleans up 0 rows)."""
-        st = _state(tmp_path, report=_pass_report(confidence_score=0.7),
-                    declared=["price"], remediation_fields=["price"])
+        # [wave-74 C1 fixture modernization] the production shape is a
+        # two-phase search_term run that extracted 4 live rows — it
+        # necessarily walked phase 1 with yield, and code_tester copies the
+        # run's metadata.discovery_coverage into the report. The shared
+        # _pass_report predates that artifact; THIS test's report carries it
+        # (narrowest blast radius: the fail-closed sibling keeps its stale
+        # fixture deliberately). Assertions byte-identical.
+        st = _state(
+            tmp_path,
+            report=_pass_report(
+                confidence_score=0.7,
+                discovery_coverage={"ran_phase1": True, "found": 4},
+            ),
+            declared=["price"], remediation_fields=["price"])
         st["test_retry_count"] = rat.MAX_TEST_RETRIES
         with mock_project_root(tmp_path):
             assert rat.route_after_testing(st) == "field_confirmation"

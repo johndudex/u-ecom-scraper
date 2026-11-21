@@ -228,9 +228,33 @@ class TestRouterAccessWallTerminal:
     def test_rescue_wins_ahead_of_the_terminal(self, monkeypatch):
         """Real items on disk beat the wall (ground truth, same as siblings)."""
         monkeypatch.setattr(rat, "_scraper_has_real_items", lambda *a, **k: True)
+        # [wave-74 C1 fixture modernization — the fixture predates the evidence
+        # conjunct, not the behavior] The production shape that reaches the ×2
+        # arm's rescue is the persisted-count + positive-yield cycle: a
+        # non-terminal wall exit (all-throttled park, supervised human_approval
+        # retry) latches access_wall_cycles >= 2 into a LATER cycle whose run
+        # itself yielded items — and W24-2 (_zero_yield_coverage_update) keeps
+        # the run's own positive-yield block live over a probe zero. The old
+        # fixture hardwired the wall's zero-yield block into the same report,
+        # i.e. the stale-yield shape the conjunct exists to suppress (T2).
+        # ready_for_execution=False keeps the wave-55 confident-fail veto
+        # between the GROUND-TRUTH OVERRIDE arm and this route, so the ×2
+        # arm's own rescue is what fires. Assertions byte-identical.
         state = _wall_state(
             access_wall_cycles=2, access_wall_all_throttled=False,
             skip_approvals=True,
+            test_report={
+                "overall_assessment": "FAIL",
+                "confidence_score": 0.1,
+                "issues": [],
+                "ready_for_execution": False,
+                "discovery_coverage": {
+                    "ran_phase1": True,
+                    "discovered_urls": 25,
+                    "found": 25,
+                    "stop_reason": "target_met",
+                },
+            },
         )
         assert rat.route_after_testing(state) == "field_confirmation"
 
