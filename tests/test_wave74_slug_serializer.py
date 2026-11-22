@@ -118,7 +118,7 @@ def _install_recording_lock(monkeypatch):
     return store
 
 
-def _run_guard(url, capture=None, retry_exc=None):
+def _run_guard(url, capture=None, retry_exc=None, seed_sibling=None):
     """Seed a PENDING job for *url* and drive run_scrape_task's raw body with
     the admission gate + graph stubbed. Returns 'proceeded' when the graph
     ran and 'failed' when the row was finalized FAILED; a held job propagates
@@ -127,10 +127,16 @@ def _run_guard(url, capture=None, retry_exc=None):
     exact requeue kwargs the code passed (budget + countdown pins).
     *retry_exc* overrides the mock's side effect (default: celery Retry) —
     the hold-exhausted tests simulate ``MaxRetriesExceededError``, which the
-    real ``self.retry`` raises once the per-call budget is spent."""
+    real ``self.retry`` raises once the per-call budget is spent.
+    *seed_sibling* (optional callable, receives the seeded job) runs AFTER the
+    job under test is created — for arbitration tests whose RUNNING sibling
+    must be YOUNGER (larger id) than the job, i.e. the simultaneous-pair race
+    where both rows are claimed before either task reaches the scan."""
     import scraper.tasks as wt
 
     job = _seed_job(url)
+    if seed_sibling is not None:
+        seed_sibling(job)
     fake_self = SimpleNamespace(
         request=SimpleNamespace(id="wave74-t3"),
         retry=Mock(side_effect=retry_exc or Retry("same-site hold")),
@@ -165,6 +171,48 @@ def _quiet_finalize(monkeypatch):
     """_finalize_job_failed recycles DB connections (F4) — under pytest that
     closes the TEST's transactional connection. Neutralize, like wave-15."""
     monkeypatch.setattr("django.db.close_old_connections", lambda: None)
+
+
+# ─── simultaneous-pair arbitration (live e2e 727/728 deadlock) ───────────────
+
+
+class TestSimultaneousPairArbitration:
+    """Live e2e (2026-11-22, jobs 727/728, wthn pair): two same-slug tasks
+    consumed in the same instant each find the other's claimed-RUNNING row
+    and BOTH held — a mutual deadlock that burns the full 3h budget and
+    double-fails the pair (sequential unit tests can never produce it: the
+    race needs both rows RUNNING before either task reaches the scan).
+    Contract: smallest-id-wins — a job holds only behind an ELDER RUNNING
+    sibling; younger siblings yield to it, so the eldest always proceeds and
+    N-way bursts serialize instead of deadlocking."""
+
+    @pytest.mark.django_db
+    def test_elder_proceeds_when_only_a_younger_sibling_runs(self):
+        # the job under test is created FIRST (elder); the RUNNING sibling is
+        # the younger one — the exact simultaneous-pair shape.
+        def _seed_younger_running(_elder_job):
+            _seed_job(url="https://www.amazon.in/dp/B0YOUNGER777", status=STATUS_RUNNING)
+
+        assert _run_guard(
+            url="https://www.amazon.in/dp/B0DFZ61P4X",
+            seed_sibling=_seed_younger_running,
+        ) == "proceeded"
+
+    @pytest.mark.django_db
+    def test_middle_job_still_holds_when_an_elder_sibling_runs(self):
+        # 3-way burst: elder RUNNING (pre-seeded), this job, younger RUNNING.
+        # The ELDER governs — this job holds even though a younger sibling
+        # also runs (the younger one yields to it under the same rule).
+        _seed_job(url="https://www.amazon.in/dp/B0ELDER111", status=STATUS_RUNNING)
+
+        def _seed_younger_running(_elder_job):
+            _seed_job(url="https://www.amazon.in/dp/B0YOUNGER777", status=STATUS_RUNNING)
+
+        with pytest.raises(Retry):
+            _run_guard(
+                url="https://www.amazon.in/dp/B0DFZ61P4X",
+                seed_sibling=_seed_younger_running,
+            )
 
 
 # ─── slug scope: the 1827/1828 class ─────────────────────────────────────────

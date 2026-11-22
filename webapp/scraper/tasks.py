@@ -1988,16 +1988,29 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
         ).exclude(pk=job.id).only("id", "url", "status")
         if _my_slug else ScrapeJob.objects.none()
     )   # empty slug (unparseable URL): model exempts "" from uniqueness -> no hold
-    _sibling = next(
-        (row for row in _hold_siblings if _generate_slug(row.url or "") == _my_slug),
-        None,
+    _siblings = [
+        row for row in _hold_siblings
+        if _generate_slug(row.url or "") == _my_slug
+    ]
+    # [wave-75-early — live e2e 2026-11-22, jobs 727/728] Smallest-id-wins
+    # arbitration. Two same-slug tasks consumed in the same instant each find
+    # the OTHER's claimed-RUNNING row and both hold — a mutual deadlock that
+    # burns the full 3h budget and double-fails the pair (sequential tests
+    # can't produce it; the race needs both rows RUNNING before either task
+    # reaches this scan). Rule: hold only behind an ELDER RUNNING sibling
+    # (id < mine); younger siblings yield to me, so the eldest always
+    # proceeds and N-way bursts serialize instead of deadlocking. Also fixes
+    # the nondeterministic sibling pick: the elder id is now deterministic.
+    _elder_run = min(
+        (row.id for row in _siblings if row.status == ScrapeJob.STATUS_RUNNING),
+        default=None,
     )
-    if _sibling is not None and _sibling.status == ScrapeJob.STATUS_RUNNING:
+    if _elder_run is not None and _elder_run < job.id:
         _hold_budget = _same_site_hold_budget()
         logger.info(
-            "Job %d: same-site serializer holding for slug '%s' (sibling job %d "
-            "is RUNNING; per-call hold budget %d x 60s)",
-            job.id, _my_slug, _sibling.id,
+            "Job %d: same-site serializer holding for slug '%s' (elder sibling "
+            "job %d is RUNNING; per-call hold budget %d x 60s)",
+            job.id, _my_slug, _elder_run,
             _hold_budget,
         )
         # per-call budget: the decorator default is max_retries=1
@@ -2036,13 +2049,17 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
                 "the row.",
             )
             return
-    if _sibling is not None:
+    _wait_sibling = next(
+        (row for row in _siblings if row.status == ScrapeJob.STATUS_WAITING_APPROVAL),
+        None,
+    )
+    if _wait_sibling is not None:
         # WAITING_APPROVAL: never reaped by the watchdog (tasks.py:5544-5545);
         # holding against an approval park burns the queue for days — honest
         # immediate fail with a durable note instead.
         _exec_lock.release(job_id, owner=_exec_token)
         _note = (f"[SAME-SITE-HOLD] another job for site '{_my_slug}' "
-                 f"(job {_sibling.id}) is waiting for approval; resubmit after "
+                 f"(job {_wait_sibling.id}) is waiting for approval; resubmit after "
                  "approving or failing that job")
         logger.warning("Job %d: %s", job.id, _note)
         _finalize_job_failed(job_id, _note)

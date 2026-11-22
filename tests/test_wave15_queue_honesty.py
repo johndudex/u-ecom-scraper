@@ -256,8 +256,13 @@ class TestRequeueExhaustion:
 
         from scraper.models import ScrapeJob
 
-        job = _make_job()
-        _make_job(url=job.url, status=ScrapeJob.STATUS_RUNNING)  # the sibling
+        # [wave-75-early arbitration] The RUNNING sibling must be ELDER
+        # (seeded first): under smallest-id-wins, a job with only a YOUNGER
+        # RUNNING sibling proceeds (the simultaneous-pair shape, e2e 727/728).
+        # The exhaustion path this test pins is reachable only for a job
+        # yielding to an elder.
+        _elder = _make_job(status=ScrapeJob.STATUS_RUNNING)  # the elder sibling
+        job = _make_job(url=_elder.url)
         calls = _run_task(job.id, task_id="t", retry_exc=MaxRetriesExceededError())
         assert calls["graph"] == 0
         job.refresh_from_db()
