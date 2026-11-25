@@ -280,11 +280,15 @@ class TestW2Tini:
     def test_cmd_execs_tini_as_pid1(self):
         path = os.path.join(ROOT, "browser_service", "Dockerfile")
         src = pathlib.Path(path).read_text()
-        assert "exec tini -- uvicorn" in src
+        # [selfheal 2026-11-25] tini is STILL PID 1 (orphan reaping unchanged);
+        # selfheal supervises uvicorn between tini and the server — the W2
+        # contract is preserved and extended, not replaced.
+        assert "exec tini -- python -m browser_service.selfheal -- uvicorn" in src
         # preamble (core-dump ulimit, LD_LIBRARY_PATH/PYTHONPATH) must be
         # exported BEFORE the exec so tini's children inherit it
-        assert src.index("ulimit -c 0") < src.index("exec tini -- uvicorn")
-        assert src.index("export PYTHONPATH=/app") < src.index("exec tini -- uvicorn")
+        exec_idx = src.index("exec tini -- python -m browser_service.selfheal")
+        assert src.index("ulimit -c 0") < exec_idx
+        assert src.index("export PYTHONPATH=/app") < exec_idx
 
 
 # ── [poison RCA 2026-09-03] ephemeral-launch thread poisoning ───────────────

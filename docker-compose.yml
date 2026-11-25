@@ -86,7 +86,12 @@ services:
       timeout: 10s
       start_period: 60s
     restart: unless-stopped
-    mem_limit: 1g
+    # [2026-11-25] 2g: the full pytest gate legitimately peaks ~1.2-1.4GB RSS.
+    # 1g + swap worked only while the host swap pool had headroom — with the
+    # WSL host swap exhausted (CONSTRAINT_MEMCG kills at the same suite spot,
+    # twice), the cgroup could not swap out and the kernel killed pytest at
+    # ~77-78%. 2g runs the gate on RAM instead of borrowed swap.
+    mem_limit: 2g
 
   celery-worker:
     profiles: ["full"]
