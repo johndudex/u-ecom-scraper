@@ -66,6 +66,13 @@ EXPOSE 8001 8111 9222 9223
 # tini is PID 1: reaps orphaned grandchildren (killed launchers' Chrome trees —
 # uvicorn as PID 1 never reaped them) and forwards signals. The preamble's
 # ulimit/exports are inherited by tini and everything it supervises.
+# [selfheal 2026-11-25] Railway healthchecks are deploy-gates ONLY — nothing
+# watches a live service — and tini meant a WEDGED uvicorn (alive, refusing
+# connections for 24h, prod jobs 1948-1976) never exited, so nothing restarted
+# it. selfheal supervises uvicorn: K consecutive refused/timeout /health probes
+# terminate it and exit nonzero → container exit → the platform's restart
+# brings the service back. BROWSER_SERVICE_SELFHEAL=0 restores the old
+# behavior (exec the command directly).
 CMD ["sh", "-c", "\
     rm -rf /tmp/.X98-lock /tmp/.X11-unix/X98 && \
     rm -rf /tmp/chrome-profiles/mcp/SingletonLock /tmp/chrome-profiles/mcp/SingletonSocket /tmp/chrome-profiles/mcp/SingletonCookie && \
@@ -74,5 +81,5 @@ CMD ["sh", "-c", "\
     ulimit -c 0 && \
     export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} && \
     export PYTHONPATH=/app && \
-    exec tini -- uvicorn browser_service.server:app --host 0.0.0.0 --port 8001 --workers 1 --log-level info --no-access-log \
+    exec tini -- python -m browser_service.selfheal -- uvicorn browser_service.server:app --host 0.0.0.0 --port 8001 --workers 1 --log-level info --no-access-log \
 "]
