@@ -508,6 +508,19 @@ PLAYWRIGHT_MCP_URL = config("PLAYWRIGHT_MCP_URL", default="http://browser_servic
 # underscored default ("browser_service:8001") which doesn't resolve on Railway
 # (Railway private DNS is hyphenated: "browser-service.railway.internal").
 BROWSER_SERVICE_URL = config("BROWSER_SERVICE_URL", default="http://browser_service:8001")
+# MCP token pairing (scratch/mcp/plan_django.md §4.5, W2) — DEDICATED Fernet
+# key for McpToken.paired_key_secret. NEVER MODEL_CONFIG_ENCRYPTION_KEY (no
+# shared blast radius with the LLM provider keys). Fail-closed on empty: unset
+# → the admin mint refuses entirely (scraper/mcp_pairing.py mirrors
+# scraper/crypto.py — no fallback key, ever). DEPLOY PARITY: the same value
+# must ride the env wherever the mint/introspect run (compose django env
+# carries it, mirroring MODEL_CONFIG_ENCRYPTION_KEY; Railway parity likewise).
+MCP_PAIRING_ENCRYPTION_KEY = config("MCP_PAIRING_ENCRYPTION_KEY", default="")
+# Where Django reaches the MCP service container (admin resync_catalog's
+# server-side served-catalog fetch — BROWSER_SERVICE_URL pattern: compose
+# service name, hyphenated Railway DNS overrides via env). Client-facing
+# connection URLs are the docs page's business, never this one.
+MCP_SERVICE_URL = config("MCP_SERVICE_URL", default="http://mcp_service:8003")
 # Scraper execution routing (browser_service-rework Step 3). Controls how
 # run_execution + the run_scraper tool dispatch a generated scraper:
 #   "auto" (default) — _needs_browser decides per-scraper (sniff imports).

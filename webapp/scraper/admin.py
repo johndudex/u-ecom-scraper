@@ -1,10 +1,15 @@
 import json
 import logging
+import secrets
 import urllib.request
 from datetime import timedelta
 
+from django import forms
 from django.conf import settings
 from django.contrib import admin, messages
+from django.contrib.admin import widgets
+from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.shortcuts import render
 from django.utils import timezone
 
@@ -308,6 +313,389 @@ class EventOutboxAdmin(admin.ModelAdmin):
     raw_id_fields = ("job", "user")
     date_hierarchy = "created_at"
     readonly_fields = ("payload",)
+
+
+# ── MCP server surfaces (scratch/mcp/plan_django.md §3 — W2) ────────────────
+# Catalog management, token mint/revoke, and the append-only usage audit.
+# Credential model (plan_contract.md §4): the paired ApiKey's RAW value is
+# Fernet-encrypted in McpToken.paired_key_secret under the DEDICATED
+# MCP_PAIRING_ENCRYPTION_KEY and is EXCLUDED from the admin entirely — both
+# raws are shown exactly ONCE, in the single no-store response_add, and are
+# never persisted, logged, or re-derivable afterwards.
+from . import mcp_pairing  # noqa: E402
+from .models import McpToken, McpTool, McpToolCall  # noqa: E402
+
+# The MCP service's served-catalog endpoint (W4 builds the service; until it
+# exists the resync fetch is simply unreachable — that is the expected path
+# today, reported as a note, never an error). URL comes from settings
+# (MCP_SERVICE_URL, the BROWSER_SERVICE_URL pattern) — this fetch runs INSIDE
+# the django container, where the compose service name resolves and localhost
+# does NOT reach the sibling container.
+MCP_SERVICE_CATALOG_URL = f"{settings.MCP_SERVICE_URL.rstrip('/')}/internal/catalog"
+
+
+def _fetch_served_tool_names():
+    """SERVER-SIDE fetch of the MCP service's served catalog, best-effort, for
+    resync drift reporting only. Returns ``(names | None, note)``:
+      - ``(None, note)`` when the secret is unset / service unreachable /
+        payload unexpected — the admin never blocks on the service, and the
+        note carries the exception CLASS NAME only (never the seam secret,
+        never a URL).
+      - ``(set[str], "")`` with the served tool names otherwise.
+    """
+    secret = str(getattr(settings, "MCP_SERVICE_SECRET", "") or "")
+    if not secret:
+        return None, "not checked (MCP_SERVICE_SECRET unset)"
+    try:
+        req = urllib.request.Request(
+            MCP_SERVICE_CATALOG_URL, headers={"X-MCP-Service-Secret": secret}
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 — drift reporting is best-effort
+        return None, f"unreachable ({exc.__class__.__name__}); DB-only sync"
+    if isinstance(payload, dict) and isinstance(payload.get("tools"), list):
+        names = {
+            str(t.get("name"))
+            for t in payload["tools"]
+            if isinstance(t, dict) and t.get("name")
+        }
+        return names, ""
+    return None, "unexpected payload shape; DB-only sync"
+
+
+@admin.register(McpTool)
+class McpToolAdmin(admin.ModelAdmin):
+    """The catalog (plan §3.1). ``is_active`` is the GLOBAL kill switch —
+    introspection filters on it, so deactivating a row revokes that tool from
+    EVERY token instantly, and the seed never touches it."""
+
+    list_display = (
+        "name",
+        "route",
+        "operation_id",
+        "source",
+        "is_mutating",
+        "enabled_by_default",
+        "is_active",
+        "updated_at",
+    )
+    list_filter = ("source", "is_mutating", "enabled_by_default", "is_active")
+    search_fields = ("name", "route", "operation_id")
+    readonly_fields = ("created_at", "updated_at")
+    actions = ("deactivate_selected", "resync_catalog")
+
+    @admin.action(description="Deactivate selected (global kill switch)")
+    def deactivate_selected(self, request, queryset):
+        count = queryset.update(is_active=False)
+        self.message_user(
+            request,
+            f"Deactivated {count} tool(s) — introspection excludes them for "
+            "EVERY token immediately.",
+        )
+
+    @admin.action(description="Resync catalog from snapshot (superuser)")
+    def resync_catalog(self, request, queryset):
+        if not request.user.is_superuser:
+            self.message_user(
+                request, "Catalog resync is superuser-only.", messages.ERROR
+            )
+            return
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        out = StringIO()
+        call_command("seed_mcp_tools", stdout=out)
+        report = " | ".join(out.getvalue().strip().splitlines())
+
+        served, note = _fetch_served_tool_names()
+        if served is None:
+            self.message_user(
+                request,
+                f"seed_mcp_tools: {report}. Service catalog: {note}.",
+                messages.WARNING,
+            )
+            return
+        db_active = set(
+            McpTool.objects.filter(is_active=True, source="partner")
+            .values_list("name", flat=True)
+        )
+        served_only = sorted(served - db_active)
+        db_only = sorted(db_active - served)
+        if served_only or db_only:
+            self.message_user(
+                request,
+                f"seed_mcp_tools: {report}. SERVICE/DB DRIFT — served but "
+                f"not in active DB rows: {served_only}; in active DB rows "
+                f"but not served: {db_only}.",
+                messages.WARNING,
+            )
+        else:
+            self.message_user(
+                request,
+                f"seed_mcp_tools: {report}. Service catalog matches the "
+                "active DB rows.",
+            )
+
+
+class McpTokenAddForm(forms.ModelForm):
+    """The mint form: the paired ApiKey is minted UNDER the chosen
+    service-account user (plan §3.2). Superuser owners are REFUSED — the
+    upstream auth-state machine 403s superuser keys on every call, so the
+    mint refuses rather than minting a dead pairing."""
+
+    service_user = forms.ModelChoiceField(
+        queryset=None,  # set in __init__ — active, non-superuser users only
+        label="Service-account user",
+        help_text=(
+            "Owner of the minted paired partner ApiKey. Active non-superuser "
+            "users only — superuser-owned keys are refused at mint."
+        ),
+        empty_label=None,
+    )
+
+    class Meta:
+        model = McpToken
+        fields = ("name", "expires_at", "enabled_tools")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        User = get_user_model()
+        self.fields["service_user"].queryset = User.objects.filter(
+            is_active=True, is_superuser=False
+        )
+
+    def clean(self):
+        cleaned = super().clean()
+        user = cleaned.get("service_user")
+        if user is not None and (user.is_superuser or not user.is_active):
+            raise forms.ValidationError(
+                "Superuser- or inactive-owned paired keys are refused at mint "
+                "— pick an active non-superuser service account."
+            )
+        try:
+            mcp_pairing.assert_configured()
+        except mcp_pairing.PairingKeyNotConfigured as exc:
+            # Fail-closed: refuse the ENTIRE mint before anything is created
+            # — never a plaintext or fallback-key pairing.
+            raise forms.ValidationError(str(exc))
+        return cleaned
+
+
+@admin.register(McpToken)
+class McpTokenAdmin(admin.ModelAdmin):
+    """Mint + lifecycle (plan §3.2). Deletion is OFF — revoke is the
+    lifecycle (and PROTECT blocks usage-bearing deletes anyway). The change
+    surface is prefix-only; ``paired_key_secret`` is excluded entirely (not
+    even readonly), and the paired ApiKey's RAW value exists in exactly one
+    place after mint: the single no-store response_add."""
+
+    list_display = (
+        "prefix",
+        "name",
+        "created_by",
+        "tool_count",
+        "created_at",
+        "expires_at",
+        "last_used_at",
+        "revoked_at",
+        "is_active",
+    )
+    search_fields = ("prefix", "name", "created_by__username")
+    list_filter = ("revoked_at",)
+    date_hierarchy = "created_at"
+    filter_horizontal = ("enabled_tools",)
+    readonly_fields = (
+        "prefix",
+        "key_hash",
+        "created_at",
+        "created_by",
+        "last_used_at",
+        "revoked_at",
+    )
+    actions = ("revoke_selected",)
+    # Change surface: NEVER api_key / paired_key_secret (contract §4 — the
+    # upstream key never appears in the admin, not even as a reference).
+    fieldsets = (
+        (None, {"fields": ("name", "expires_at", "enabled_tools")}),
+        (
+            "Minted (read-only)",
+            {
+                "fields": (
+                    "prefix",
+                    "key_hash",
+                    "created_by",
+                    "created_at",
+                    "last_used_at",
+                    "revoked_at",
+                )
+            },
+        ),
+    )
+    add_fieldsets = (
+        (None, {"fields": ("name", "expires_at", "enabled_tools", "service_user")}),
+    )
+
+    @admin.display(boolean=True, description="Active")
+    def is_active(self, obj):
+        return obj.is_active
+
+    def check(self, **kwargs):
+        # DEVIATION FROM STOCK CHECKS, narrow and deliberate: admin.E013
+        # ("cannot include the ManyToManyField … because that field manually
+        # specifies a relationship model") predates Django 2.2's through-M2M
+        # `.set()` support — the ModelForm + filter_horizontal shuttle
+        # round-trips enabled_tools through McpTokenTool correctly at runtime
+        # (the junction's only extra field is the auto enabled_at audit
+        # stamp). Suppressed for THIS admin and THIS check id ONLY, so the
+        # plan's §1.2/§3.2 shape (explicit through + checkbox shuttle) can
+        # stand. Any other check still fires.
+        return [e for e in super().check(**kwargs) if e.id != "admin.E013"]
+
+    @admin.display(description="Tools")
+    def tool_count(self, obj):
+        return obj.enabled_tools.count()
+
+    def get_form(self, request, obj=None, **kwargs):
+        if obj is None:
+            return McpTokenAddForm
+        return super().get_form(request, obj, **kwargs)
+
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        # Companion to the check() override above: stock
+        # formfield_for_manytomany refuses ANY through-M2M (returns None →
+        # the field silently vanishes from the form). For enabled_tools we
+        # build exactly what stock would build for an auto-through M2M in
+        # filter_horizontal — the FilteredSelectMultiple checkbox shuttle
+        # over the catalog — because the junction's only extra field is the
+        # auto enabled_at stamp and .set() round-trips it.
+        if db_field.name == "enabled_tools":
+            kwargs.setdefault(
+                "widget",
+                widgets.FilteredSelectMultiple(db_field.verbose_name, False),
+            )
+            return db_field.formfield(**kwargs)
+        return super().formfield_for_manytomany(db_field, request, **kwargs)
+
+    def get_fieldsets(self, request, obj=None):
+        if obj is None:
+            return self.add_fieldsets
+        return super().get_fieldsets(request, obj)
+
+    def get_changeform_initial_data(self, request):
+        # Pre-check the catalog's enabled_by_default rows (plan §3.2).
+        initial = super().get_changeform_initial_data(request)
+        initial.setdefault(
+            "enabled_tools",
+            list(
+                McpTool.objects.filter(enabled_by_default=True).values_list(
+                    "pk", flat=True
+                )
+            ),
+        )
+        return initial
+
+    def save_model(self, request, obj, form, change):
+        if change:
+            return super().save_model(request, obj, form, change)
+        # MINT — the PAIR atomically (contract §4): a NEW ApiKey under the
+        # service-account user + this McpToken, both raws shown exactly once.
+        # encrypt raises (fail-closed) BEFORE anything is created.
+        service_user = form.cleaned_data["service_user"]
+        raw_api_key = "pk_" + secrets.token_urlsafe(32)
+        raw_token = "mcp_" + secrets.token_urlsafe(32)
+        cipher = mcp_pairing.encrypt_paired_key(raw_api_key)
+        with transaction.atomic():
+            api_key = ApiKey.objects.create(
+                user=service_user,
+                prefix=raw_api_key[:8],
+                key_hash=ApiKey.hash_key(raw_api_key),
+                label=f"mcp-pairing: {obj.name or '(unnamed)'}",
+            )
+            obj.api_key = api_key
+            obj.prefix = raw_token[:8]
+            obj.key_hash = McpToken.hash_key(raw_token)
+            obj.created_by = request.user
+            obj.paired_key_secret = cipher
+            super().save_model(request, obj, form, change)
+        # The raws live ONLY on this in-memory object until response_add
+        # renders them into the single no-store response — never persisted,
+        # never logged.
+        obj._minted_raw_token = raw_token
+        obj._minted_raw_api_key = raw_api_key
+
+    def response_add(self, request, obj, post_url_continue=None):
+        raw_token = getattr(obj, "_minted_raw_token", None)
+        raw_api_key = getattr(obj, "_minted_raw_api_key", None)
+        if not (raw_token and raw_api_key):
+            return super().response_add(request, obj, post_url_continue)
+        context = {
+            **self.admin_site.each_context(request),
+            "title": "MCP token created",
+            "token": obj,
+            "raw_token": raw_token,
+            "raw_paired_key": raw_api_key,
+            "enabled_tools": list(
+                obj.enabled_tools.order_by("name").values_list("name", flat=True)
+            ),
+        }
+        response = render(
+            request, "admin/scraper/mctoken/created.html", context
+        )
+        response["Cache-Control"] = "no-store"
+        return response
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.action(description="Revoke selected (and their paired ApiKeys)")
+    def revoke_selected(self, request, queryset):
+        now = timezone.now()
+        tokens = keys = 0
+        for token in queryset.filter(revoked_at__isnull=True):
+            token.revoked_at = now
+            token.save(update_fields=["revoked_at"])
+            tokens += 1
+            paired = token.api_key
+            if paired is not None and paired.revoked_at is None:
+                paired.revoked_at = now
+                paired.save(update_fields=["revoked_at"])
+                keys += 1
+        self.message_user(
+            request,
+            f"Revoked {tokens} MCP token(s) and {keys} paired ApiKey(s) — "
+            "introspection reports active:false immediately.",
+        )
+
+
+@admin.register(McpToolCall)
+class McpToolCallAdmin(admin.ModelAdmin):
+    """The usage audit (plan §3.3) — fully read-only and append-only: rows
+    are written only by the service seam (W3), never from the admin."""
+
+    list_display = (
+        "created_at",
+        "token",
+        "tool",
+        "ok",
+        "error_class",
+        "latency_ms",
+        "call_id",
+    )
+    list_filter = ("ok", "tool", "error_class")
+    search_fields = ("tool", "call_id", "token__prefix")
+    raw_id_fields = ("token",)
+    date_hierarchy = "created_at"
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 # ── Date-reliability recompute (a66e33f data repair) ────────────────────────

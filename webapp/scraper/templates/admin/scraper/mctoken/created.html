@@ -1,0 +1,40 @@
+{% extends "admin/base_site.html" %}
+{# W2 (plan_django.md §3.2) — the ONE-TIME mint surface: both raw values are
+   shown exactly ONCE each, on this no-store response only. Every later
+   screen (object page, changelist, history) shows prefixes only. Shows the
+   two raws + prefixes + tool list — nothing else, no hostnames/URLs. #}
+{% block content %}
+<div style="max-width: 900px;">
+  <h1>MCP token created</h1>
+  <p style="background: #ffe9e9; border: 1px solid #ba2121; padding: 10px;">
+    <strong>These two values are shown ONCE and can never be recovered.</strong>
+    Store them now — every later screen shows prefixes only.
+  </p>
+
+  <h2>MCP token ({{ token.prefix }}&hellip;)</h2>
+  <p>Authenticate the MCP client with this bearer token.</p>
+  <p><code style="font-size: 1.1em; word-break: break-all;">{{ raw_token }}</code></p>
+  <p>
+    Name: {{ token.name|default:"&mdash;" }} &middot;
+    Expires: {{ token.expires_at|default:"never" }}
+  </p>
+
+  <h2>Paired partner API key ({{ token.api_key.prefix }}&hellip;)</h2>
+  <p>
+    Minted under service account <strong>{{ token.api_key.user.username }}</strong>.
+    The MCP service forwards this key upstream; it is never shown again.
+  </p>
+  <p><code style="font-size: 1.1em; word-break: break-all;">{{ raw_paired_key }}</code></p>
+
+  <h2>Enabled tools</h2>
+  {% if enabled_tools %}
+  <ul>
+    {% for tool_name in enabled_tools %}<li><code>{{ tool_name }}</code></li>{% endfor %}
+  </ul>
+  {% else %}
+  <p>No tools enabled — edit the token to select some.</p>
+  {% endif %}
+
+  <p><a href="{% url 'admin:scraper_mcptoken_changelist' %}">&larr; All MCP tokens</a></p>
+</div>
+{% endblock %}

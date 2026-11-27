@@ -66,6 +66,9 @@ services:
       # Model Credentials at-rest encryption (scraper.crypto) — Fernet key
       # from .env; without it the credentials UI is fail-closed disabled.
       MODEL_CONFIG_ENCRYPTION_KEY: ${MODEL_CONFIG_ENCRYPTION_KEY:-}
+      # MCP token pairing (scraper.mcp_pairing) — DEDICATED Fernet key for
+      # McpToken.paired_key_secret; without it the admin mint fails closed.
+      MCP_PAIRING_ENCRYPTION_KEY: ${MCP_PAIRING_ENCRYPTION_KEY:-}
       DEBUG: "True"
       DJANGO_SETTINGS_MODULE: config.settings
       SECRET_KEY: dev-secret-key-change-in-production
