@@ -1,0 +1,9 @@
+{% extends "admin/change_list.html" %}
+{# W-DOCS (guardian ledger Row 3): the amendment's "one admin link" — a #}
+{# template-ONLY override (auto-discovered at admin/scraper/mcptoken/, no #}
+{# admin.py change) so staff landing on the token list can reach the /mcp/ #}
+{# docs/ usage guide in one click. #}
+{% block object-tools-items %}
+  <li><a href="{% url 'mcp_docs' %}" class="addlink">MCP usage docs</a></li>
+  {{ block.super }}
+{% endblock %}

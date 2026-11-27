@@ -112,6 +112,10 @@ urlpatterns = [
     path("docs/sync_api", views.docs_sync_api, name="docs_sync_api"),
     path("docs/async_api", views.docs_async_api, name="docs_async_api"),
     path("docs/assets/<str:filename>", views._serve_doc_asset, name="docs_asset"),
+    # MCP usage guide (W-DOCS, guardian ledger Row 3) — login-required docs
+    # page; NOT the service seam (that lives under api/mcp/ below and is
+    # internal-only).
+    path("mcp/docs/", views.mcp_docs, name="mcp_docs"),
     path("learnt-skills/<slug:skill_name>/update/", views.learnt_skill_update, name="learnt_skill_update"),
     path("learnt-skills/<slug:skill_name>/delete/", views.learnt_skill_delete, name="learnt_skill_delete"),
     path("api/health/", views.health_api, name="health_api"),

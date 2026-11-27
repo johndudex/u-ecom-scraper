@@ -1,0 +1,328 @@
+{% extends "scraper/base.html" %}
+{# W-DOCS (guardian ledger Row 3, user amendment) — end-to-end MCP usage #}
+{# guide. Everything renders from real state: connection URL from settings #}
+{# (MCP_PUBLIC_URL via the view context), tool catalog from live McpTool #}
+{# rows. Snippets carry placeholder tokens ONLY; internal topology, seam #}
+{# paths, and secret names are deliberately absent (leakage test pins it). #}
+
+{% block page_title %}MCP Usage Guide · Scraper Console{% endblock %}
+
+{% block content %}
+<!-- mcp-docs-root / mcp-docs-root end bracket the markup THIS page owns —
+     the leakage test scans exactly this span (the shared app shell is
+     inherited chrome, not docs content). -->
+<div id="mcp-docs-root">
+<style>
+.docs-toc a { color: #94A3B8; transition: color 150ms; }
+.docs-toc a:hover { color: #22D3EE; }
+.docs-prose p { margin-bottom: 0.75rem; line-height: 1.6; }
+.docs-prose p:last-child { margin-bottom: 0; }
+.docs-prose code { color: #22D3EE; font-size: 0.8125rem; }
+.docs-snippet {
+    background: #0B0F17;
+    border: 1px solid #1E293B;
+    border-radius: 8px;
+    padding: 0.875rem 1rem;
+    overflow-x: auto;
+    font-family: 'JetBrains Mono', 'Consolas', monospace;
+    font-size: 0.75rem;
+    line-height: 1.7;
+    color: #CBD5E1;
+    white-space: pre;
+}
+.docs-snippet .cmt { color: #64748B; }
+.docs-step { display: flex; gap: 0.75rem; padding: 0.625rem 0; }
+.docs-step + .docs-step { border-top: 1px solid #1E293B; }
+.docs-step-num {
+    flex-shrink: 0; width: 22px; height: 22px; margin-top: 2px;
+    border-radius: 9999px; display: flex; align-items: center; justify-content: center;
+    background: rgba(34, 211, 238, 0.1); color: #22D3EE;
+    font-family: 'JetBrains Mono', monospace; font-size: 0.6875rem; font-weight: 600;
+}
+.docs-note {
+    border: 1px solid rgba(251, 191, 36, 0.3); background: rgba(251, 191, 36, 0.08);
+    color: #FBBF24; border-radius: 8px; padding: 0.625rem 0.875rem;
+    font-size: 0.8125rem; line-height: 1.5;
+}
+.docs-snippet-label {
+    font-size: 0.6875rem; font-weight: 600; letter-spacing: 0.05em;
+    text-transform: uppercase; color: #64748B; margin-bottom: 0.375rem;
+}
+.tool-row { border-bottom: 1px solid #1E293B; transition: background-color 150ms; }
+.tool-row:last-child { border-bottom: none; }
+.tool-row:hover { background: #1A2332; }
+.write-badge {
+    display: inline-block; margin-left: 0.5rem; padding: 1px 7px;
+    border-radius: 9999px; font-family: 'JetBrains Mono', monospace;
+    font-size: 0.5625rem; font-weight: 600; letter-spacing: 0.06em;
+    background: rgba(251, 191, 36, 0.1); color: #FBBF24;
+    vertical-align: 1px;
+}
+</style>
+
+<div class="mb-6">
+    <h1 class="text-xl-display font-bold text-ink">MCP Usage Guide</h1>
+    <p class="text-sm-body text-ink-secondary mt-1">
+        Connect any MCP client to this platform's scraping tools — mint a token, point a client at the server, and call tools. End to end.
+    </p>
+</div>
+
+<nav class="panel px-4 py-3 mb-6">
+    <span class="text-xs-label font-semibold uppercase tracking-wide text-ink-muted">On this page</span>
+    <div class="docs-toc flex flex-wrap gap-x-5 gap-y-1 mt-2 font-mono text-xs">
+        <a href="#overview">1 · What it is</a>
+        <a href="#admin-walkthrough">2 · Admin: mint a token</a>
+        <a href="#client-setup">3 · Client setup</a>
+        <a href="#tool-visibility">4 · Tool visibility &amp; limits</a>
+        <a href="#usage-troubleshooting">5 · Usage &amp; troubleshooting</a>
+    </div>
+</nav>
+
+
+{# ── 1 · Overview ───────────────────────────────────────────────────────── #}
+<section id="overview" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">1 · What the MCP server is</h2>
+        <span class="status-badge status-running">LIVE</span>
+    </div>
+    <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <p>
+            The MCP server is a separate service that exposes this platform's scraping
+            capabilities as
+            <a class="text-accent" href="https://modelcontextprotocol.io" target="_blank" rel="noopener">Model Context Protocol</a>
+            tools. Instead of writing code against an HTTP API, an MCP client (an AI
+            assistant, an IDE agent, any MCP-capable app) connects to the server and
+            calls the tools directly — check a site, create a scrape job, poll its
+            status, read its output.
+        </p>
+        <p>
+            The server speaks MCP over a <strong class="text-ink">streamable HTTP</strong>
+            endpoint: clients connect <strong class="text-ink">by URL</strong> — there is
+            nothing to install or wrap on the client side beyond the client's own MCP
+            support. Point the client at the connection URL below, authenticate with a
+            token, and the tool list appears.
+        </p>
+
+        <div class="docs-snippet-label">Connection URL</div>
+        <div class="docs-snippet mb-3">{{ mcp_public_url }}</div>
+        <p>
+            This is the connection URL for the current deployment (local development
+            shows the local endpoint; a production deployment shows its public one).
+            Every request authenticates with an MCP token as a Bearer credential —
+            <code>Authorization: Bearer &lt;token&gt;</code> — minted by an
+            administrator in the next section.
+        </p>
+        <p>
+            <strong class="text-ink">Protocol:</strong> the server serves the modern era
+            of MCP (JSON-RPC over HTTP with SSE-streamable responses). Protocol version
+            is negotiated automatically during the <code>initialize</code> handshake —
+            current clients need no manual version configuration.
+        </p>
+    </div>
+</section>
+
+
+{# ── 2 · Admin walkthrough ──────────────────────────────────────────────── #}
+<section id="admin-walkthrough" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">2 · Admin walkthrough: mint an MCP token</h2>
+        <a class="text-xs font-mono text-accent" href="{% url 'admin:scraper_mcptoken_changelist' %}">Open MCP tokens →</a>
+    </div>
+    <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <div class="docs-step">
+            <div class="docs-step-num">1</div>
+            <div>
+                <p class="mb-1"><strong class="text-ink">Open the add form.</strong>
+                In the <a class="text-accent" href="{% url 'admin:scraper_mcptoken_add' %}">Django admin → Scraper → MCP tokens</a>
+                screen, choose <em>Add MCP token</em>.</p>
+            </div>
+        </div>
+        <div class="docs-step">
+            <div class="docs-step-num">2</div>
+            <div>
+                <p class="mb-1"><strong class="text-ink">Fill the form.</strong></p>
+                <p class="mb-1">• <strong class="text-ink">Name</strong> — a label for your records (shown in the token list).</p>
+                <p class="mb-1">• <strong class="text-ink">Service-account user</strong> — the platform account whose data this token can reach. Active, non-superuser accounts only; superuser-owned tokens are refused at mint.</p>
+                <p class="mb-1">• <strong class="text-ink">Expires at</strong> — optional. Leave it blank for a token that never expires; set a date and the token stops working after it.</p>
+                <p>• <strong class="text-ink">Enabled tools</strong> — the two-pane shuttle. Move tools between the boxes to choose exactly which tools this token may call (adjustable later).</p>
+            </div>
+        </div>
+        <div class="docs-step">
+            <div class="docs-step-num">3</div>
+            <div>
+                <p class="mb-2"><strong class="text-ink">Save — and copy the one-time credentials.</strong>
+                The next screen shows two raw values: the <strong class="text-ink">MCP token</strong>
+                (the bearer credential your client uses) and a
+                <strong class="text-ink">paired partner API key</strong>.</p>
+                <div class="docs-note mb-2">
+                    These values are shown once, on that screen only, and can
+                    <strong>never be recovered</strong> — copy both into your secret
+                    store before leaving the page. Every later screen displays the
+                    token's prefix only.
+                </div>
+                <p>
+                    You do not need the paired key as a client: it is
+                    <strong class="text-ink">forwarded by the service</strong> when your
+                    tools run, and it is never shown again. Clients only ever send the
+                    MCP token.
+                </p>
+            </div>
+        </div>
+        <div class="docs-step">
+            <div class="docs-step-num">4</div>
+            <div>
+                <p><strong class="text-ink">Adjust tools later.</strong>
+                Open the token from the MCP tokens list (its prefix identifies it) and
+                use the same <strong class="text-ink">Enabled tools</strong> shuttle on
+                the change screen to enable or disable individual tools at any time.
+                Clients see the change on their next tool listing.</p>
+            </div>
+        </div>
+        <div class="docs-step">
+            <div class="docs-step-num">5</div>
+            <div>
+                <p><strong class="text-ink">Revoke when done.</strong>
+                From the MCP tokens list, select the token(s) and run the
+                <em>Revoke selected</em> action. A revoked token is inactive
+                immediately; revocation also disables its paired key. Tokens are
+                revoked, never deleted, so the usage history stays intact.</p>
+            </div>
+        </div>
+    </div>
+</section>
+
+
+{# ── 3 · Client setup ───────────────────────────────────────────────────── #}
+<section id="client-setup" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">3 · Client setup</h2>
+    </div>
+    <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <p>
+            All snippets use the connection URL above and the placeholder
+            <code>mcp_YOUR_TOKEN_HERE</code> — replace it with the raw MCP token from
+            the one-time mint screen. The token always travels in the
+            <code>Authorization: Bearer</code> header, never in the URL or body.
+        </p>
+
+        <div class="docs-snippet-label mt-3">Claude Desktop / Claude Code — config file</div>
+        <div class="docs-snippet mb-3">{
+  "mcpServers": {
+    "u-ecom-scraper": {
+      "type": "http",
+      "url": "{{ mcp_public_url }}",
+      "headers": {
+        "Authorization": "Bearer mcp_YOUR_TOKEN_HERE"
+      }
+    }
+  }
+}</div>
+
+        <div class="docs-snippet-label">Claude Code — one-liner</div>
+        <div class="docs-snippet mb-3">claude mcp add --transport http u-ecom-scraper {{ mcp_public_url }} \
+  --header "Authorization: Bearer mcp_YOUR_TOKEN_HERE"</div>
+
+        <div class="docs-snippet-label">Generic HTTP MCP client — initialize handshake sketch</div>
+        <div class="docs-snippet mb-3">curl -sS -X POST {{ mcp_public_url }} \
+  -H "Authorization: Bearer mcp_YOUR_TOKEN_HERE" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18",
+        "capabilities":{},
+        "clientInfo":{"name":"curl-example","version":"0.0.0"}
+      }}'</div>
+        <p>
+            A 200 response completes the handshake: send the
+            <code>notifications/initialized</code> notification, then
+            <code>tools/list</code> to see your token's tools and
+            <code>tools/call</code> to invoke one. MCP client libraries do all of
+            this for you — the sketch is for bespoke integrations.
+        </p>
+    </div>
+</section>
+
+
+{# ── 4 · Tool visibility & limits ───────────────────────────────────────── #}
+<section id="tool-visibility" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">4 · Tool visibility &amp; limits</h2>
+        <span class="font-mono text-xs text-ink-muted">{{ partner_tools|length }} active tools</span>
+    </div>
+    <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <p>
+            A client sees <strong class="text-ink">only the tools enabled on the token
+            it connects with</strong> — nothing else. A tool disabled for your token
+            and a tool that does not exist are <strong class="text-ink">indistinguishable</strong>
+            by design: the tool list reveals nothing about what was withheld.
+        </p>
+        <div class="docs-note mb-3">
+            <code>download_job_output</code> returns at most <strong>5 MB</strong> in
+            one shot; larger outputs are refused with an error pointing at
+            <code>get_job_output</code>, which pages through the full dataset
+            (up to 200 records per page). Use the paginated tool for large jobs.
+        </div>
+        <p>
+            The table below is the live catalog this deployment currently serves —
+            rendered from the platform's tool registry, so it always reflects what
+            a fully-enabled token can call.
+        </p>
+    </div>
+    <div class="overflow-x-auto border-t border-line-subtle">
+        <table class="w-full text-sm-body">
+            <thead>
+                <tr class="bg-raised text-left">
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary w-56">Tool</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">What it does</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for tool in partner_tools %}
+                <tr class="tool-row align-top">
+                    <td class="px-4 py-2.5 whitespace-nowrap"><code>{{ tool.name }}</code>{% if tool.is_mutating %}<span class="write-badge">WRITE</span>{% endif %}</td>
+                    <td class="px-4 py-2.5 text-ink-secondary leading-relaxed">{{ tool.description }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+
+{# ── 5 · Usage & troubleshooting ────────────────────────────────────────── #}
+<section id="usage-troubleshooting" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">5 · Usage &amp; troubleshooting</h2>
+    </div>
+    <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <p>
+            <strong class="text-ink">Where usage shows up.</strong>
+            Every tool call — including failed ones — is recorded in the usage audit.
+            Administrators view it in the Django admin under
+            <em>Scraper → MCP Tool Calls</em>: read-only by design, with per-call
+            status and latency. It stores no request or response content.
+        </p>
+        <p>
+            <strong class="text-ink">401 Unauthorized.</strong>
+            The token presented was unknown, revoked, or expired. Retrying the same
+            credential will not help — mint (or re-enable) a valid token and retry
+            with it. A 401 never means "the tool failed"; it means the token did.
+        </p>
+        <p>
+            <strong class="text-ink">Revoked or expired tokens.</strong>
+            Revocation and expiry take effect immediately — the token is inactive the
+            moment either applies, and calls presenting it are refused as
+            unauthorized. There is no grace period and no warning beforehand.
+        </p>
+        <p>
+            <strong class="text-ink">Protocol version expectations.</strong>
+            Current MCP clients negotiate the protocol version automatically during
+            <code>initialize</code>; no manual pinning is needed. If an old client
+            insists on a legacy revision, upgrade the client — the server serves the
+            modern streamable-HTTP era of the protocol.
+        </p>
+    </div>
+</section>
+</div>
+<!-- /mcp-docs-root -->
+{% endblock %}

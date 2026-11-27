@@ -549,6 +549,13 @@ RETENTION_DAYS_MCP_TOOL_CALLS = config(
 # service name, hyphenated Railway DNS overrides via env). Client-facing
 # connection URLs are the docs page's business, never this one.
 MCP_SERVICE_URL = config("MCP_SERVICE_URL", default="http://mcp_service:8003")
+# CLIENT-facing MCP connection URL (W-DOCS, guardian ledger Row 3): the URL
+# the /mcp/docs/ page tells users to paste into their MCP clients (streamable
+# HTTP + bearer token). Local dev truth = the compose-published port. DEPLOY
+# PARITY: prod overrides this to the public endpoint via env — it is NEVER
+# the internal MCP_SERVICE_URL above (that one is service-to-service only,
+# and the docs page must not name it).
+MCP_PUBLIC_URL = config("MCP_PUBLIC_URL", default="http://localhost:8003/mcp")
 # Scraper execution routing (browser_service-rework Step 3). Controls how
 # run_execution + the run_scraper tool dispatch a generated scraper:
 #   "auto" (default) — _needs_browser decides per-scraper (sniff imports).

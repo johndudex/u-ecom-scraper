@@ -29,7 +29,15 @@ from src.intake_url_list import coerced_seed_url, missing_url_list_reason
 from src.schema_validation import validate_user_schema
 
 from .forms import SiteForm
-from .models import Approval, JobListing, ProbeCache, ScrapeJob, SessionLog, Site
+from .models import (
+    Approval,
+    JobListing,
+    McpTool,
+    ProbeCache,
+    ScrapeJob,
+    SessionLog,
+    Site,
+)
 from .skills_summary import summarize_job_skills
 
 logger = logging.getLogger(__name__)
@@ -4574,3 +4582,28 @@ def docs_sync_api(request):
 def docs_async_api(request):
     """Partner event/callback spec (AsyncAPI 3.0). Logged-in users only."""
     return _serve_spec(request, "async")
+
+
+# ── MCP usage guide (W-DOCS, guardian ledger Row 3 user amendment) ────────────
+@login_required
+def mcp_docs(request):
+    """End-to-end MCP usage guide — what the server is, the token-admin
+    walkthrough, client connection snippets (placeholder tokens only), and
+    the live tool catalog.
+
+    Everything renders from real state: the connection URL comes from
+    settings.MCP_PUBLIC_URL (local dev default; prod overrides via env), and
+    the catalog enumerates live McpTool rows (source="partner",
+    is_active=True) — a deactivated or app-surface row stops rendering the
+    moment its DB state changes. Client-safe by construction: no internal
+    hosts, seam paths, or secret names (leakage pinned by
+    webapp/tests/test_mcp_docs_page.py).
+    """
+    partner_tools = McpTool.objects.filter(
+        source=McpTool.SOURCE_PARTNER, is_active=True
+    ).order_by("name")
+    return render(
+        request,
+        "scraper/mcp_docs.html",
+        {"mcp_public_url": settings.MCP_PUBLIC_URL, "partner_tools": partner_tools},
+    )
