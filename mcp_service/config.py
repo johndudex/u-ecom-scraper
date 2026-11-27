@@ -35,6 +35,13 @@ NEGATIVE_CACHE_TTL_CEILING_S = 5.0
 IP_BUCKET_RATE_PER_S = 20.0  # ~20 r/s per peer IP on the Starlette shell
 IP_BUCKET_BURST = 40  # burst 40 per peer IP
 
+# --- MCP-layer token rate limiting (arch §6 "Rate abuse"; W6) ----------------
+# ~30 r/s burst 60 PER MCP TOKEN, in-process (the paired ApiKey's own
+# upstream limiter is the second, separate layer). Kill switch below follows
+# the house convention: default ON, "0" disables.
+RATE_LIMIT_RPS = 30.0
+RATE_LIMIT_BURST = 60
+
 # --- MCP-layer caps (arch §3.3 table; binding decision 2) ---------------------
 # Every output surface is bounded: the byte cap lives on the download tool
 # (streaming-abort, over-cap -> ToolError pointing at get_job_output paging),
@@ -61,6 +68,9 @@ class Settings:
     negative_cache_ttl_s: float
     ip_bucket_rate_per_s: float
     ip_bucket_burst: int
+    rate_limit_enabled: bool
+    rate_limit_per_s: float
+    rate_limit_burst: int
     download_cap_bytes: int
     output_page_size_cap: int
     list_page_size_cap: int
@@ -125,6 +135,13 @@ def load_settings() -> Settings:
             "MCP_IP_BUCKET_RATE_PER_S", IP_BUCKET_RATE_PER_S
         ),
         ip_bucket_burst=_env_int("MCP_IP_BUCKET_BURST", IP_BUCKET_BURST),
+        # W6 token rate limiting: default ON; "0" disables (house kill-switch
+        # convention). Env may retune the numbers freely — the in-process
+        # bucket is a throttle, not a security ceiling (the contract §8
+        # ceilings above are the ones env may only LOWER).
+        rate_limit_enabled=os.environ.get("MCP_RATE_LIMIT", "1") != "0",
+        rate_limit_per_s=_env_float("MCP_RATE_LIMIT_RPS", RATE_LIMIT_RPS),
+        rate_limit_burst=_env_int("MCP_RATE_LIMIT_BURST", RATE_LIMIT_BURST),
         download_cap_bytes=_env_int("MCP_DOWNLOAD_CAP_BYTES", DOWNLOAD_CAP_BYTES),
         output_page_size_cap=_env_int("MCP_OUTPUT_PAGE_SIZE_CAP", OUTPUT_PAGE_SIZE_CAP),
         list_page_size_cap=_env_int("MCP_LIST_PAGE_SIZE_CAP", LIST_PAGE_SIZE_CAP),

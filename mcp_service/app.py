@@ -16,6 +16,9 @@ W5 additions: the 17-tool catalog (arch §3.3), per-token visibility (D3),
 and the usage audit middleware as the OUTERMOST FastMCP middleware (arch
 §5) — nothing can short-circuit a call out of the accounting.
 
+W6 addition: token-keyed rate limiting (arch §6 "Rate abuse") inserted
+INSIDE the usage middleware — rejections stay accounted.
+
 ``build_mcp_stack`` / ``assemble_shell`` are pure factories: the module-level
 singletons below are the REAL deployment assembly, and the W5 test harness
 builds the SAME stack over a stubbed seam through them (one assembly path,
@@ -68,14 +71,21 @@ def build_mcp_stack(
     verifier: DjangoTokenVerifier,
     upstream: UpstreamClient | None = None,
     usage_middleware: UsageAuditMiddleware | None = None,
+    rate_limit_middleware: Any = None,
 ) -> tuple[FastMCP, ASGIApp]:
-    """FastMCP instance + middleware chain + tool registration (W5).
+    """FastMCP instance + middleware chain + tool registration (W5/W6).
 
     Middleware order is the arch §5 chain, and ORDER IS LOAD-BEARING:
     UsageAuditMiddleware is added FIRST (outermost — it accounts every
-    call including the visibility layer's denials), ToolVisibilityMiddleware
-    second. Tool registration happens via ``tools.register_tools`` (17
-    tools, component ``auth=`` per-token visibility)."""
+    call including rate-limit rejections and the visibility layer's
+    denials), TokenRateLimitMiddleware second (arch §6: per-token ~30 r/s
+    burst 60, ``get_client_id`` = introspected token_id), then
+    ToolVisibilityMiddleware. ``rate_limit_middleware``: an explicit
+    instance wins (tests inject small buckets); ``None`` builds the
+    deployment default from config (honoring the MCP_RATE_LIMIT=0 kill
+    switch); ``False`` adds none at all. Tool registration happens via
+    ``tools.register_tools`` (17 tools, component ``auth=`` per-token
+    visibility)."""
     from .tools import register_tools
 
     mcp = FastMCP(
@@ -87,6 +97,20 @@ def build_mcp_stack(
     )
     if usage_middleware is not None:
         mcp.add_middleware(usage_middleware)  # 1st added = OUTERMOST (arch §5)
+    if rate_limit_middleware is None:
+        if config.settings.rate_limit_enabled:
+            from .rate_limit import TokenRateLimitMiddleware
+
+            rate_limit_middleware = TokenRateLimitMiddleware(
+                max_requests_per_second=config.settings.rate_limit_per_s,
+                burst_capacity=config.settings.rate_limit_burst,
+            )
+        else:
+            rate_limit_middleware = False  # kill switch (MCP_RATE_LIMIT=0)
+    if rate_limit_middleware is not False:
+        # 2nd added = INSIDE the usage middleware (arch §6): a rate-limit
+        # rejection still raises through the accounting hooks.
+        mcp.add_middleware(rate_limit_middleware)
     mcp.add_middleware(ToolVisibilityMiddleware())  # D3 byte-identity guard
     register_tools(mcp, upstream=upstream)
 

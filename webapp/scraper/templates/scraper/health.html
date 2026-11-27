@@ -144,6 +144,7 @@ const SERVICE_ICONS = {
     celery_worker: '<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3"/></svg>',
     celery_beat: '<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" stroke-linejoin="round" d="M12 7v5l3 3M12 7h.01"/></svg>',
     browser_service: '<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path stroke-linecap="round" stroke-linejoin="round" d="M2 12h20M12 2a15.3 15.3 0 014 10 15.3 15.3 0 014-10 15.3 15.3 0 01-4-10"/></svg>',
+    mcp_service: '<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><rect x="7" y="7" width="10" height="10" rx="2"/><path stroke-linecap="round" stroke-linejoin="round" d="M12 2v5M12 17v5M2 12h5M17 12h5"/></svg>',
     queue: '<svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 10h16M4 14h10M4 18h7"/></svg>',
 };
 
@@ -212,7 +213,7 @@ function doRefresh() {
         .then(function(services) {
             var grid = document.getElementById('health-grid');
             var html = '';
-            var order = ['django', 'postgres', 'redis', 'celery_worker', 'celery_beat', 'browser_service', 'queue', 'maintenance_lock'];
+            var order = ['django', 'postgres', 'redis', 'celery_worker', 'celery_beat', 'browser_service', 'mcp_service', 'queue', 'maintenance_lock'];
             order.forEach(function(name) {
                 if (services[name]) {
                     html += renderCard(name, services[name]);

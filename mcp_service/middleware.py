@@ -61,6 +61,14 @@ UPSTREAM_ERROR = "upstream_error"
 TIMEOUT = "timeout"
 INTERNAL = "internal"
 
+# W6: a token-rate-limit rejection is a client-visible failure of the call
+# with a known JSON-RPC code — the contract's vocabulary allows appending
+# the code ("a JSON-RPC code may be appended, the vocabulary is the
+# contract"), so the row says WHICH -32000 rejection it was rather than
+# collapsing into the catch-all "internal" (which would misread a policy
+# rejection as a server fault).
+RATE_LIMITED = "tool_error:-32000"
+
 LIST_TOOL_ROW_NAME = "__list__"
 
 MIRROR_LOGGER = "mcp.usage"
@@ -203,6 +211,13 @@ class UsageAuditMiddleware(Middleware):
         )
 
     def _classify_exception(self, name: str, exc: Exception) -> str:
+        from fastmcp.server.middleware.rate_limiting import RateLimitError
+
+        if isinstance(exc, RateLimitError):
+            # W6 token-bucket rejection (raised inside this middleware's
+            # scope by the rate limiter's on_request) — accounted, and
+            # distinctly classed (RATE_LIMITED above).
+            return RATE_LIMITED
         if isinstance(exc, ToolNotFoundError):
             # Both disabled-tool and unknown-name denials raise this; the
             # served-name test recovers WHICH (authz_denied vs tool_error).

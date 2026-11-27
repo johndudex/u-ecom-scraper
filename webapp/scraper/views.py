@@ -2844,6 +2844,36 @@ def _check_file_master():
         return {"status": "down", "latency_ms": ms, "detail": str(exc)[:80]}
 
 
+def _check_mcp_service():
+    """MCP service (FastMCP partner-API server) health — [W6] the dashboard row.
+
+    The service answers GET /health with 200 for BOTH ``ok`` and ``degraded``
+    (a django outage must not restart-loop its container), so the row's state
+    comes from the BODY: ok → up; degraded → the dashboard's warning state
+    (the MCP server is alive but its seam to this app is not); anything else
+    (unknown body state, non-200, connection failure) → down. Same shape as
+    the other service checks ({status, latency_ms, detail})."""
+    t0 = time.monotonic()
+    try:
+        service_url = getattr(settings, "MCP_SERVICE_URL", "http://mcp_service:8003")
+        resp = httpx.get(f"{service_url}/health", timeout=5)
+        ms = int((time.monotonic() - t0) * 1000)
+        if resp.status_code == 200:
+            data = resp.json()
+            body_status = data.get("status", "?")
+            if body_status == "ok":
+                return {"status": "up", "latency_ms": ms, "detail": "Ready"}
+            if body_status == "degraded":
+                return {"status": "degraded", "latency_ms": ms,
+                        "detail": "Degraded — upstream seam unreachable"}
+            return {"status": "down", "latency_ms": ms,
+                    "detail": f"unexpected body status: {str(body_status)[:80]}"}
+        return {"status": "down", "latency_ms": ms, "detail": f"HTTP {resp.status_code}"}
+    except Exception as exc:
+        ms = int((time.monotonic() - t0) * 1000)
+        return {"status": "down", "latency_ms": ms, "detail": str(exc)[:200]}
+
+
 # [wave-15 1.3] /health queue gauges. The stranded-PENDING floor itself is
 # tasks.PENDING_CLAIM_MINUTES (single source of truth — the same signature the
 # redispatch sweep recovers; the floor exists because the same-site serializer
@@ -3001,6 +3031,7 @@ def health_api(request):
         "celery_beat": _check_celery_beat,
         "browser_service": _check_browser_service,
         "file_master": _check_file_master,
+        "mcp_service": _check_mcp_service,
         "queue": _check_queue,
         "maintenance_lock": _check_maintenance_lock,
     }
@@ -3012,6 +3043,7 @@ def health_api(request):
         "celery_beat": "Celery Beat",
         "browser_service": "Browser Service",
         "file_master": "File Master",
+        "mcp_service": "MCP Service",
         "queue": "Task Queue",
         "maintenance_lock": "Maintenance Lock",
     }

@@ -214,9 +214,15 @@ async def test_server(
     retry_delays: tuple[float, ...] = (0.0, 0.0),
     flush_count: int = 10_000,
     flush_interval_s: float = 10_000.0,
+    rate_limit: Any = None,
 ):
     """The REAL mcp_service assembly (verifier, tools, middleware, shell) over
-    a stubbed django seam, served over real HTTP."""
+    a stubbed django seam, served over real HTTP.
+
+    ``rate_limit``: an explicit TokenRateLimitMiddleware wins (tests inject
+    small buckets); None (default) takes build_mcp_stack's config default
+    (~30 r/s burst 60 — far above anything a test here fires); False adds
+    none."""
     from starlette.applications import Starlette
 
     from mcp_service.app import assemble_shell, build_mcp_stack
@@ -243,7 +249,10 @@ async def test_server(
         flush_interval_s=flush_interval_s,
     )
     mcp, mcp_app = build_mcp_stack(
-        verifier=verifier, upstream=upstream, usage_middleware=usage
+        verifier=verifier,
+        upstream=upstream,
+        usage_middleware=usage,
+        rate_limit_middleware=rate_limit,
     )
     shell = assemble_shell(
         mcp_app, verifier=verifier, upstream=upstream, usage_middleware=usage
