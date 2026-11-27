@@ -69,3 +69,22 @@ def assert_no_internal_markers(text: str, context: str) -> None:
         assert marker not in lowered, (
             f"{context}: internal marker {marker!r} leaked into a client-visible body: {text!r}"
         )
+
+
+async def list_registered_tools(server):
+    """Enumerate a server's registered tools WITHOUT per-token auth filtering.
+
+    ``list_tools(run_middleware=False)`` still applies component ``auth=``
+    checks, and outside an HTTP request there is no access token in scope —
+    every auth-gated tool would filter to nothing. The framework's own
+    documented skip path is the STDIO transport ("STDIO trusts the local
+    execution environment"), so the enumeration briefly sets the transport
+    contextvar — local, in-process, exactly the trusted-environment case
+    that flag exists for."""
+    from fastmcp.server.context import _current_transport
+
+    token = _current_transport.set("stdio")
+    try:
+        return list(await server.list_tools(run_middleware=False))
+    finally:
+        _current_transport.reset(token)

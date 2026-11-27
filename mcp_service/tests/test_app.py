@@ -117,23 +117,37 @@ async def test_internal_catalog_wrong_secret_is_identical_403() -> None:
     assert wrong.content == missing.content  # same bytes — no guess oracle
 
 
-async def test_internal_catalog_right_secret_serves_empty_catalog() -> None:
+async def test_internal_catalog_right_secret_serves_catalog() -> None:
+    # Supersedes W4's empty-catalog scope guard: the served catalog is the
+    # 17-tool reconciliation set now that W5 registers the tools.
+    from mcp_service.tools import CATALOG_META
+
     async with live_client() as client:
         resp = await client.get(
             "/internal/catalog", headers={"X-MCP-Service-Secret": seam_secret()}
         )
     assert resp.status_code == 200
-    assert resp.json() == {"tools": []}  # empty until W5 registers the 17 tools
+    body = resp.json()
+    assert set(body) == {"tools"}
+    assert len(body["tools"]) == 17
+    assert {t["name"] for t in body["tools"]} == set(CATALOG_META)
+    for entry in body["tools"]:
+        assert set(entry) == {"name", "mutating", "cost_hint"}
 
 
-# --- W4 scope guard: no tools registered yet -------------------------------
+# --- W5 catalog pins (supersede W4's no-tools-yet scope guard) ---------------
 
 
-async def test_no_tools_registered_yet() -> None:
+async def test_seventeen_tools_registered() -> None:
+    # W5 registers the 17-tool catalog (arch §3.3). The DERIVATION against
+    # spec+urlconf lives in test_catalog_d1.py; this pins the live instance.
     from mcp_service import app as app_module
+    from mcp_service.tests.helpers import list_registered_tools
+    from mcp_service.tools import CATALOG_META
 
-    tools = await app_module.mcp.list_tools(run_middleware=False)
-    assert list(tools) == []  # W5 owns tool registration; W4 ships none
+    tools = await list_registered_tools(app_module.mcp)
+    assert {t.name for t in tools} == set(CATALOG_META)
+    assert len(tools) == 17
 
 
 # --- IP token bucket: outermost, pre-auth flood is bounded ------------------

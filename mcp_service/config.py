@@ -35,6 +35,16 @@ NEGATIVE_CACHE_TTL_CEILING_S = 5.0
 IP_BUCKET_RATE_PER_S = 20.0  # ~20 r/s per peer IP on the Starlette shell
 IP_BUCKET_BURST = 40  # burst 40 per peer IP
 
+# --- MCP-layer caps (arch §3.3 table; binding decision 2) ---------------------
+# Every output surface is bounded: the byte cap lives on the download tool
+# (streaming-abort, over-cap -> ToolError pointing at get_job_output paging),
+# the row cap on get_job_output, the list cap on list_jobs/list_extractors.
+
+DOWNLOAD_CAP_BYTES = 5 * 1024 * 1024  # 5 MB hard byte cap (binding decision 2)
+OUTPUT_PAGE_SIZE_CAP = 200  # get_job_output row cap at the MCP layer
+LIST_PAGE_SIZE_CAP = 100  # list_jobs / list_extractors row cap
+SCRAPER_CODE_CAP_BYTES = 64 * 1024  # get_job_scraper_code truncation cap
+
 # Health probe bearer — a fixed JUNK token; /health's upstream check expects
 # the seam to answer 200 {"active": false} for it. Never a real credential.
 HEALTH_PROBE_TOKEN = "health-probe-not-a-real-token"
@@ -51,6 +61,11 @@ class Settings:
     negative_cache_ttl_s: float
     ip_bucket_rate_per_s: float
     ip_bucket_burst: int
+    download_cap_bytes: int
+    output_page_size_cap: int
+    list_page_size_cap: int
+    scraper_code_cap_bytes: int
+    usage_flush_eager: bool
 
 
 def _env_float(name: str, default: float) -> float:
@@ -110,6 +125,16 @@ def load_settings() -> Settings:
             "MCP_IP_BUCKET_RATE_PER_S", IP_BUCKET_RATE_PER_S
         ),
         ip_bucket_burst=_env_int("MCP_IP_BUCKET_BURST", IP_BUCKET_BURST),
+        download_cap_bytes=_env_int("MCP_DOWNLOAD_CAP_BYTES", DOWNLOAD_CAP_BYTES),
+        output_page_size_cap=_env_int("MCP_OUTPUT_PAGE_SIZE_CAP", OUTPUT_PAGE_SIZE_CAP),
+        list_page_size_cap=_env_int("MCP_LIST_PAGE_SIZE_CAP", LIST_PAGE_SIZE_CAP),
+        scraper_code_cap_bytes=_env_int(
+            "MCP_SCRAPER_CODE_CAP_BYTES", SCRAPER_CODE_CAP_BYTES
+        ),
+        # Contract §5: the e2e sets MCP_USAGE_FLUSH=eager so
+        # rows_created == calls_made holds at check time. NOT a kill switch —
+        # it is a flush-mode override, default buffered.
+        usage_flush_eager=os.environ.get("MCP_USAGE_FLUSH", "") == "eager",
     )
 
 
