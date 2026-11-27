@@ -3,6 +3,7 @@ from urllib.parse import urlparse
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.validators import RegexValidator
 from django.db import models
 
 
@@ -715,6 +716,243 @@ class EventOutbox(models.Model):
 
     def __str__(self):
         return f"{self.event_id} job#{self.job_id} {self.event_type} ({self.state})"
+
+
+# ── MCP server surface (scratch/mcp/plan_django.md §1) ──────────────────────
+# Four flat entities backing the MCP tool-server build: the tool catalog, the
+# token (mirrors ApiKey's hash-at-rest idiom above), the explicit enablement
+# M2M, and the append-only usage audit. The FastMCP service itself lives in
+# its own container (scratch/mcp/plan_architecture.md) and reaches these
+# tables ONLY over the HTTP seam — nothing here knows about the service.
+
+
+class McpTool(models.Model):
+    """One MCP tool the service serves — the catalog (user requirement 1.2).
+
+    Seeded from the frozen snapshot in ``scraper/mcp_catalog.py`` (17 partner
+    rows, migration 0056 / seed_mcp_tools) plus optional app-surface extras.
+    ``description`` is CLIENT-VISIBLE: hand-vetted only — never generated
+    from view docstrings — and must carry no internal URLs, hostnames, or
+    implementation names (D6 leak scan). ``is_active`` is the GLOBAL kill
+    switch: introspection filters on it, so an operator can revoke a leaky
+    tool from EVERY token instantly, and re-seeding never touches it.
+    """
+
+    SOURCE_PARTNER = "partner"
+    SOURCE_APP = "app"
+    SOURCE_CHOICES = [
+        (SOURCE_PARTNER, "Partner API route"),
+        (SOURCE_APP, "App surface (optional)"),
+    ]
+
+    name = models.CharField(
+        max_length=64,
+        unique=True,
+        validators=[
+            RegexValidator(
+                regex=r"^[a-zA-Z0-9_-]{1,64}$",
+                message="Tool names must be MCP-spec legal: [a-zA-Z0-9_-] only.",
+            )
+        ],
+        help_text="Client-visible snake_case name, e.g. check_site.",
+    )
+    operation_id = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="camelCase spec operationId when one exists (checkSite); "
+        "blank for app-surface rows. Provenance anchor for the D1 "
+        "derivation test.",
+    )
+    route = models.CharField(
+        max_length=200,
+        db_index=True,
+        help_text='Django route pattern verbatim, e.g. jobs/<int:job_id>/cancel. '
+        "Anchors the row against scraper/api/urls.py. Indexed, NOT unique — "
+        "dual-method routes (jobs, extractors/<str:slug>) legitimately carry "
+        "a read AND a write tool row (plan §2); name is the unique key.",
+    )
+    description = models.TextField(
+        help_text="Client-visible — never include internal URLs, hostnames, "
+        "or implementation names (leak scan)."
+    )
+    is_mutating = models.BooleanField(
+        default=False, help_text="Feeds readOnlyHint/destructiveHint at the service."
+    )
+    enabled_by_default = models.BooleanField(
+        default=False,
+        help_text="Pre-checks new tokens' enablement in the admin add form.",
+    )
+    is_active = models.BooleanField(
+        default=True,
+        help_text="GLOBAL kill switch — introspection filters on it; the seed "
+        "command never touches it.",
+    )
+    source = models.CharField(
+        max_length=12, choices=SOURCE_CHOICES, default=SOURCE_PARTNER
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("source", "name")
+        verbose_name = "MCP Tool"
+
+    def __str__(self):
+        return f"{self.name} ({self.route})"
+
+
+class McpToken(models.Model):
+    """An MCP-server token — mirrors :class:`ApiKey` (hash at rest, prefix
+    display-only, raw shown exactly once at mint and never recoverable).
+
+    ``raw = "mcp_" + secrets.token_urlsafe(32)``, ``prefix = raw[:8]`` (the
+    ``mcp_`` prefixing keeps presentations distinct from ``pk_`` ApiKeys, and
+    the separate hash table means a cross-presentation never resolves).
+    Lookups ALWAYS go through :meth:`hash_key` — the prefix never
+    authenticates. Paired REQUIRED-at-mint with an :class:`ApiKey` whose raw
+    value is stored Fernet-encrypted in ``paired_key_secret`` under the
+    DEDICATED ``MCP_PAIRING_ENCRYPTION_KEY`` — the service forwards that key
+    upstream as ``X-API-Key``, so tenancy comes from the pairing, never from
+    anything the client forwards.
+    """
+
+    name = models.CharField(max_length=100, blank=True, default="")
+    prefix = models.CharField(max_length=8, db_index=True)
+    key_hash = models.CharField(max_length=64, unique=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="mcp_tokens",
+        help_text="Staff audit trail only.",
+    )
+    # Column nullable for migration elasticity; the admin form + save_model
+    # (W2) enforce the required pairing at mint. PROTECT, not SET_NULL —
+    # silently stripping tenancy from live tokens is worse than blocking.
+    api_key = models.ForeignKey(
+        ApiKey,
+        null=True,
+        on_delete=models.PROTECT,
+        related_name="mcp_tokens",
+        help_text="REQUIRED at mint. The paired partner key used for "
+        "upstream /api/v1/* calls.",
+    )
+    paired_key_secret = models.TextField(
+        help_text="Fernet-encrypted RAW paired ApiKey value (dedicated "
+        "MCP_PAIRING_ENCRYPTION_KEY). Never serialized, never logged, never "
+        "in the admin — decrypts only for the introspect response."
+    )
+    expires_at = models.DateTimeField(
+        null=True, blank=True, help_text="Optional expiry (default: none)."
+    )
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    last_used_at = models.DateTimeField(
+        null=True, blank=True, help_text="Throttled stamp (300s) on introspection."
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    enabled_tools = models.ManyToManyField(
+        McpTool,
+        through="McpTokenTool",
+        blank=True,
+        related_name="tokens",
+        help_text="Per-token tool enablement (requirement 1.2).",
+    )
+
+    class Meta:
+        verbose_name = "MCP Token"
+
+    def __str__(self):
+        # Never the raw — prefix + label only.
+        return f"{self.prefix}… {self.name}"
+
+    @staticmethod
+    def hash_key(raw: str) -> str:
+        import hashlib
+
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @property
+    def is_active(self) -> bool:
+        from django.utils import timezone
+
+        return self.revoked_at is None and (
+            self.expires_at is None or self.expires_at > timezone.now()
+        )
+
+
+class McpTokenTool(models.Model):
+    """Explicit through for :attr:`McpToken.enabled_tools` — a real, auditable
+    row per (token, tool) enablement rather than an implicit junction."""
+
+    token = models.ForeignKey(McpToken, on_delete=models.CASCADE)
+    tool = models.ForeignKey(
+        McpTool,
+        on_delete=models.CASCADE,
+        help_text="Catalog row deleted → its enablement rows go with it.",
+    )
+    enabled_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ("token", "tool")
+        verbose_name = "token↔tool enablement"
+
+    def __str__(self):
+        return f"{self.token.prefix}… → {self.tool.name}"
+
+
+class McpToolCall(models.Model):
+    """Usage audit — one row per tools/call INCLUDING failures (user
+    requirement 1.3 / D4: failing calls counted).
+
+    PIN (plan §1.4): NO payload fields — no args, no result, no response
+    body. The exact field-name set is pinned by
+    ``webapp/tests/test_mcp_models_admin.py`` so no future "helpful" payload
+    column can creep in. ``token`` is PROTECT — usage history blocks token
+    deletion; revoke is the lifecycle. ``tool`` is deliberately NOT a FK:
+    renamed/removed catalog rows and calls to unknown names must still
+    record.
+    """
+
+    token = models.ForeignKey(
+        McpToken, on_delete=models.PROTECT, related_name="tool_calls"
+    )
+    tool = models.CharField(
+        max_length=64,
+        db_index=True,
+        help_text="Tool NAME snapshot at call time (not a FK). '__list__' is "
+        "a first-class value — a tools/list row.",
+    )
+    ok = models.BooleanField()
+    error_class = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Coarse vocabulary: tool_error | authz_denied | "
+        "upstream_error | timeout | internal. Staff-only, never "
+        "client-visible.",
+    )
+    latency_ms = models.IntegerField(null=True, blank=True)
+    call_id = models.CharField(
+        max_length=128,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="JSON-RPC / request id for audit correlation.",
+    )
+    created_at = models.DateTimeField(
+        auto_now_add=True, db_index=True, help_text="Server timestamp only."
+    )
+
+    class Meta:
+        indexes = [
+            models.Index(fields=("token", "-created_at")),
+            models.Index(fields=("tool", "-created_at")),
+        ]
+        verbose_name = "MCP Tool Call"
+
+    def __str__(self):
+        return f"{self.tool}({'ok' if self.ok else 'error'}) token#{self.token_id}"
 
 
 class ProbeCache(models.Model):
