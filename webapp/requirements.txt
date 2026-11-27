@@ -9,7 +9,7 @@ psycopg2-binary>=2.9,<3.0
 gunicorn>=23.0,<24.0
 uvicorn[standard]>=0.32,<1.0
 python-decouple>=3.8,<4.0
-ruff>=0.9,<1.0
+ruff>=0.9,<0.17  # lint gate tool must not drift mid-certification: the 2026-11-27 image rebuild resolved 0.17.6, whose newly-stabilized UP017/UP041/UP042 fired 25 hits on certified code; <0.17 restores the exact gate every wave certified with (house kombu-pin precedent)
 pytest>=8.3,<9.0
 pytest-django>=4.9,<5.0
 pytest-celery>=1.0,<2.0
@@ -17,6 +17,7 @@ model-bakery>=1.4,<2.0
 langgraph>=1.2,<2.0
 langchain>=1.0,<2.0
 langchain-openai>=1.1,<2.0
+openai<3.51  # transitive of langchain-openai, pinned after the 2026-11-27 image rebuild resolved 3.60.0: its exception constructors iterate request.headers, breaking 15 Mock-based test_llm_provider tests (TypeError: argument of type 'Mock' is not iterable); 3.50.0 is the tested-green ceiling
 langgraph-checkpoint-postgres>=3.1,<4.0
 mcp>=1.0,<2.0
 headroom-ai[langchain]>=0.30,<1.0

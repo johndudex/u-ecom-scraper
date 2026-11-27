@@ -1,0 +1,8 @@
+# Mirror of the repo-root ruff.toml policy, in-package so the container's
+# `ruff check /app/mcp_service/` enforces the SAME set the house gate uses
+# (the repo root config is deliberately not COPYd into this lean image).
+# Note: EXE002-style findings do not apply here — on the WSL/DrvFs mount every
+# file carries the executable bit regardless of content.
+
+[lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]

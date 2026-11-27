@@ -1,0 +1,12 @@
+# mcp_service — lean, ISOLATED dependency set (arch plan §8). NOTHING from
+# webapp/requirements.txt may appear here: fastmcp 4.2.6 requires mcp>=2.3,<3.0
+# while the django image pins mcp>=1.0,<2.0 (Playwright MCP client) — the two
+# are unsatisfiable in one environment, which is why this service has its own
+# image. `pip check` in the Docker build fails loudly on any drift.
+fastmcp==4.2.6              # metapackage -> fastmcp-slim[client,server] (pulls mcp 2.x + starlette>=1.0.1)
+uvicorn[standard]>=0.32,<1.0
+httpx>=0.28,<1.0
+pytest>=8.3,<9.0            # test-time only; fine in-image (gate topology D7)
+pytest-asyncio>=0.24        # async test cases (verifier fail-closed matrix + endpoint suite)
+pyyaml>=6,<7                # W5's D1 catalog-derivation test reads /spec/sync_api.yaml (critique H2)
+ruff>=0.9,<0.17             # in-container lint (the code is COPYd into the image, never mounted); <0.17 mirrors webapp's pin — 0.17.6's newly-stabilized UP rules fired on certified code in the sister image

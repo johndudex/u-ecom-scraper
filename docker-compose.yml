@@ -400,6 +400,51 @@ services:
     restart: unless-stopped
     mem_limit: 256m
 
+  mcp_service:
+    # FastMCP 4.2.6 MCP server for the partner API (scratch/mcp/ — W4
+    # skeleton: shell + DjangoTokenVerifier + /health + /internal/catalog;
+    # tools/usage arrive in W5). Own image, deliberately: fastmcp needs
+    # mcp>=2.3,<3.0 while the django image pins mcp>=1.0,<2.0 (Playwright
+    # MCP) — unsatisfiable together, so NOTHING from webapp enters this
+    # image and this container imports nothing from webapp. HTTP seam only:
+    # introspect + usage under /api/mcp/*, tool calls via /api/v1/*.
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: mcp_service/Dockerfile
+    environment:
+      MCP_SERVICE_PORT: "8003"
+      DJANGO_BASE_URL: http://django:8000
+      # Required with NO default (contract §1 — the ${VAR:-default} shape is
+      # banned). Same .env value django reads; config.py also refuses the
+      # historical dev string unless MCP_DEV=1.
+      MCP_SERVICE_SECRET: ${MCP_SERVICE_SECRET:?required - set MCP_SERVICE_SECRET in .env (same value as django)}
+    ports:
+      - "8003:8003"
+    volumes:
+      # Local-only read-only mounts for W5's D1 catalog-derivation test
+      # (derive expected tools from spec + urlconf at run time — no
+      # hardcoded name list that can drift). Not needed in a prod image.
+      - ./docs/specs:/spec:ro
+      - ./webapp/scraper/api/urls.py:/urls.py:ro
+    depends_on:
+      # service_started, NOT service_healthy: the designed behavior when
+      # django is down is serve /health + fail-closed 401s — blocking start
+      # on django health would deadlock compose up during migrations.
+      django:
+        condition: service_started
+    healthcheck:
+      # 200 for BOTH ok and degraded — a django outage must not restart-loop
+      # this container (arch §1.1).
+      test: ["CMD", "curl", "-sf", "http://localhost:8003/health"]
+      interval: 15s
+      retries: 3
+      timeout: 5s
+      start_period: 45s
+    restart: unless-stopped
+    mem_limit: 256m
+    init: true
+
 volumes:
   pgdata:
   redisdata:

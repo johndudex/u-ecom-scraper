@@ -22,6 +22,8 @@ webapp/workspace/
 webapp/downloaded_files/
 webapp/.pytest_cache/
 webapp/.ruff_cache/
+mcp_service/.pytest_cache/
+mcp_service/.ruff_cache/
 app/workspace/
 downloaded_files/
 scrapers/playground-*/
