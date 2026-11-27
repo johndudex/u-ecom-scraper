@@ -69,6 +69,11 @@ services:
       # MCP token pairing (scraper.mcp_pairing) — DEDICATED Fernet key for
       # McpToken.paired_key_secret; without it the admin mint fails closed.
       MCP_PAIRING_ENCRYPTION_KEY: ${MCP_PAIRING_ENCRYPTION_KEY:-}
+      # MCP service seam auth (scraper.api.mcp_seam) — shared secret with the
+      # mcp_service container (X-MCP-Service-Secret). Deploy parity: W4's
+      # container reads the SAME var from the same .env; the seam fails
+      # closed when it is unset, so a fresh env must carry it.
+      MCP_SERVICE_SECRET: ${MCP_SERVICE_SECRET:-}
       DEBUG: "True"
       DJANGO_SETTINGS_MODULE: config.settings
       SECRET_KEY: dev-secret-key-change-in-production

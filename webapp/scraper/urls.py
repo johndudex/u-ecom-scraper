@@ -143,3 +143,18 @@ urlpatterns = [
 from django.urls import include  # noqa: E402
 
 urlpatterns += [path("api/v1/", include("scraper.api.urls"))]
+
+# MCP service seam (scratch/mcp/plan_contract.md §2, W3) — the mcp_service
+# container's ONLY entry into Django (token introspection + usage write-back).
+# Mounted HERE in the app urlconf on purpose: scraper/api/urls.py is the
+# PARTNER urlconf (guardian MUST-NOT — no behavior change to the existing
+# partner HTTP API or its auth). Trailing slash ALWAYS, both sides byte-pin
+# the exact strings: APPEND_SLASH would 301 a slash-less POST with the body
+# dropped — the total-outage-looks-like-bad-token class. X-MCP-Service-Secret
+# auth + internal-only source guard live in the views (api/mcp_seam.py).
+from .api import mcp_seam  # noqa: E402
+
+urlpatterns += [
+    path("api/mcp/introspect/", mcp_seam.introspect, name="mcp_introspect"),
+    path("api/mcp/usage/", mcp_seam.usage, name="mcp_usage"),
+]

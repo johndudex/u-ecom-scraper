@@ -94,7 +94,7 @@ from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from scraper.models import ScrapeJob, SessionLog, Step, ToolCallLog
+from scraper.models import McpToolCall, ScrapeJob, SessionLog, Step, ToolCallLog
 
 logger = logging.getLogger(__name__)
 
@@ -585,6 +585,16 @@ def _dry_run_report(
                 [[_thread_id(i) for i in diet_ids]],
             )
             report["diet_checkpoint_threads"] = cur.fetchone()[0]
+    # [MCP W3] Preview the McpToolCall window too — the operator's preview
+    # is the report they read before arming the sweep (same job-independent
+    # date window as the live purge; see _purge_mcp_tool_calls).
+    mcp_days = int(getattr(settings, "RETENTION_DAYS_MCP_TOOL_CALLS", 90) or 0)
+    mcp_cutoff = now - timezone.timedelta(days=mcp_days) if mcp_days > 0 else None
+    report["mcp_tool_calls_expired"] = (
+        McpToolCall.objects.filter(created_at__lt=mcp_cutoff).count()
+        if mcp_cutoff
+        else 0
+    )
     return report
 
 
@@ -672,6 +682,10 @@ def purge_retention(
         )
 
     report["django_sessions_purged"] = _clear_django_sessions(now)
+    # [MCP W3] The McpToolCall window rides the same sweep (controller
+    # ruling §4.6) — job-independent, so it sits beside the sessions fold
+    # and NOT inside the job-batching cursor loop above.
+    report["mcp_tool_calls_purged"] = _purge_mcp_tool_calls(now)
     # [checkpoint-diet] Delete terminal-completed state BEFORE the reclaim —
     # the diet's fresh deletes are the dead tuples the bloat bar needs to see
     # (autovacuum otherwise races the beat and the vacuum skips as no_bloat).
@@ -693,6 +707,29 @@ def _clear_django_sessions(now) -> int:
     except ImportError:  # sessions app not installed
         return 0
     total, _ = Session.objects.filter(expire_date__lt=now).delete()
+    return total
+
+
+def _purge_mcp_tool_calls(now) -> int:
+    """[MCP W3] Age out McpToolCall rows past RETENTION_DAYS_MCP_TOOL_CALLS
+    (plan_django.md §4.6 — controller ruling, default 90d).
+
+    Job-INDEPENDENT by construction: the usage audit anchors on nothing but
+    its own created_at (server-side only, contract §5), so this sweep must
+    NOT ride the job-batching cursor above — a plain date window is the
+    whole selector. The McpToken rows themselves are never touched
+    (revoked-not-deleted: which token made which call stays answerable via
+    prefix references in the staff views for as long as the token lives).
+    """
+    days = int(getattr(settings, "RETENTION_DAYS_MCP_TOOL_CALLS", 90) or 0)
+    if days <= 0:
+        return 0
+    cutoff = now - timezone.timedelta(days=days)
+    total, _ = McpToolCall.objects.filter(created_at__lt=cutoff).delete()
+    if total:
+        logger.info(
+            "retention: purged %d McpToolCall row(s) older than %dd", total, days
+        )
     return total
 
 

@@ -516,6 +516,34 @@ BROWSER_SERVICE_URL = config("BROWSER_SERVICE_URL", default="http://browser_serv
 # must ride the env wherever the mint/introspect run (compose django env
 # carries it, mirroring MODEL_CONFIG_ENCRYPTION_KEY; Railway parity likewise).
 MCP_PAIRING_ENCRYPTION_KEY = config("MCP_PAIRING_ENCRYPTION_KEY", default="")
+# MCP service seam auth (scratch/mcp/plan_contract.md §1, W3) — the shared
+# secret the mcp_service container presents as X-MCP-Service-Secret on every
+# seam request (introspect + usage). Compared constant-time and FAIL-CLOSED
+# on empty: an unset secret never compares equal, so the seam 403s
+# everything rather than silently accepting. NOT Authorization: Bearer —
+# the seam secret must stay unconfusable with an MCP bearer token. DEPLOY
+# PARITY: the SAME value must ride the env on django AND mcp_service (the
+# MODEL_CONFIG_ENCRYPTION_KEY lesson; compose django env carries it below,
+# W4's container gets it from the same var).
+MCP_SERVICE_SECRET = config("MCP_SERVICE_SECRET", default="")
+# Internal-only seam guard (contract §1, security B2 #4): a request is
+# refused with the same generic 403 unless REMOTE_ADDR falls in one of
+# these networks (compose networks live in the RFC1918 ranges; the
+# loopbacks cover local/test runs). Parsed to ip_network objects in
+# scraper/api/mcp_seam.py — REMOTE_ADDR only, never X-Forwarded-For
+# (client-supplied = spoofable). These routes must never be exposed by the
+# public Django host.
+MCP_SEAM_ALLOWED_CIDRS = config(
+    "MCP_SEAM_ALLOWED_CIDRS",
+    default="172.16.0.0/12,192.168.0.0/16,10.0.0.0/8,127.0.0.1/32,::1/128",
+)
+# McpToolCall retention window in days (contract §0.3 controller ruling,
+# W3): the usage audit purges past this age from purge_retention — no new
+# celery task, no new beat entry; the existing periodic purge owns it.
+# Token rows themselves are retained forever (revoked-not-deleted).
+RETENTION_DAYS_MCP_TOOL_CALLS = config(
+    "RETENTION_DAYS_MCP_TOOL_CALLS", default=90, cast=int
+)
 # Where Django reaches the MCP service container (admin resync_catalog's
 # server-side served-catalog fetch — BROWSER_SERVICE_URL pattern: compose
 # service name, hyphenated Railway DNS overrides via env). Client-facing
