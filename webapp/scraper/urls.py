@@ -162,3 +162,13 @@ urlpatterns += [
     path("api/mcp/introspect/", mcp_seam.introspect, name="mcp_introspect"),
     path("api/mcp/usage/", mcp_seam.usage, name="mcp_usage"),
 ]
+
+# MCP admin plane (scratch/mcp_admin_api/plan.md §3, W2) — the operator-key
+# REST surface for MCP management (/api/mcp/admin/*): token mint/list/patch/
+# revoke, the tool catalog + kill switch, resync, usage and audit reads.
+# Mounted HERE in the app urlconf for the same reason as the seam above:
+# scraper/api/urls.py is the PARTNER urlconf (guardian MUST-NOT — no behavior
+# change to the existing partner HTTP API or its auth). Bearer operator-key
+# auth (opk_…, api/mcp_admin.py) — no session fallback, csrf_exempt is
+# correct for header auth. Trailing slash ALWAYS (same APPEND_SLASH lesson).
+urlpatterns += [path("api/mcp/admin/", include("scraper.api.mcp_admin"))]
