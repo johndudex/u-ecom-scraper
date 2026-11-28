@@ -698,6 +698,226 @@ class McpToolCallAdmin(admin.ModelAdmin):
         return False
 
 
+# ── MCP admin plane (scratch/mcp_admin_api/plan.md §1, W1) ───────────────────
+# The operator-key mint surface (W0 decision 8: Django admin add form ONLY —
+# no API path and no management command creates operator keys; an operator
+# key can never mint another). The raw opk_ exists in exactly ONE place
+# after mint: the single no-store response_add — never persisted (only the
+# SHA-256 hash is), never logged.
+from html import escape as _html_escape  # noqa: E402
+
+from django.core.exceptions import ValidationError  # noqa: E402
+from django.http import HttpResponse  # noqa: E402
+
+from .models import McpAdminAudit, OperatorKey  # noqa: E402
+
+# Max ACTIVE (unrevoked) operator keys per owner — the /intake/tokens
+# MAX_ACTIVE_KEYS precedent (plan §1.1). Revoked keys don't count: revoke
+# frees a slot. Enforced in the add-form clean AND re-checked inside the
+# save transaction (best-effort race closure, security F8).
+MAX_OPERATOR_KEYS_PER_OWNER = 3
+
+
+class OperatorKeyAddForm(forms.ModelForm):
+    """The operator-key mint form. Validation (plan §1.1): ``scope=self``
+    refuses superuser owners (a self-scope key owned by a superuser could
+    only ever mint-refuse — refuse it at the source); ``scope=staff``
+    requires ``owner.is_staff``; at most 3 ACTIVE keys per owner."""
+
+    class Meta:
+        model = OperatorKey
+        fields = ("owner", "scope", "name")
+
+    def clean(self):
+        cleaned = super().clean()
+        owner = cleaned.get("owner")
+        scope = cleaned.get("scope") or OperatorKey.SCOPE_SELF
+        if owner is not None:
+            if scope == OperatorKey.SCOPE_SELF and owner.is_superuser:
+                raise forms.ValidationError(
+                    "Self-scope operator keys cannot belong to superusers — "
+                    "such a key could only ever mint-refuse; refuse it at "
+                    "the source."
+                )
+            if scope == OperatorKey.SCOPE_STAFF and not owner.is_staff:
+                raise forms.ValidationError(
+                    "Staff-scope operator keys require an owner with "
+                    "is_staff."
+                )
+            active = OperatorKey.objects.filter(
+                owner=owner, revoked_at__isnull=True
+            ).count()
+            if active >= MAX_OPERATOR_KEYS_PER_OWNER:
+                raise forms.ValidationError(
+                    f"Owner already has the maximum of "
+                    f"{MAX_OPERATOR_KEYS_PER_OWNER} active operator keys "
+                    "(revoke one first — a revoked key frees its slot)."
+                )
+        return cleaned
+
+
+@admin.register(OperatorKey)
+class OperatorKeyAdmin(admin.ModelAdmin):
+    """Mint + lifecycle for operator keys — a lean copy of the McpTokenAdmin
+    mint pattern (admin.py:599-647): raws live ONLY on the in-memory object
+    until response_add renders them into the single no-store response.
+    Deletion is OFF — revoke is the lifecycle."""
+
+    list_display = (
+        "prefix",
+        "name",
+        "owner",
+        "scope",
+        "created_at",
+        "last_used_at",
+        "revoked_at",
+        "is_active",
+    )
+    search_fields = ("prefix", "name", "owner__username")
+    list_filter = ("scope", "revoked_at")
+    # Change surface: name only — scope/owner edits would silently change
+    # the key's authority; the minted facts are read-only forever.
+    readonly_fields = (
+        "owner",
+        "scope",
+        "prefix",
+        "created_by",
+        "created_at",
+        "last_used_at",
+        "revoked_at",
+    )
+    actions = ("revoke_selected",)
+    fieldsets = (
+        (None, {"fields": ("name",)}),
+        (
+            "Minted (read-only)",
+            {
+                "fields": (
+                    "owner",
+                    "scope",
+                    "prefix",
+                    "created_by",
+                    "created_at",
+                    "last_used_at",
+                    "revoked_at",
+                )
+            },
+        ),
+    )
+    add_fieldsets = ((None, {"fields": ("owner", "scope", "name")}),)
+
+    @admin.display(boolean=True, description="Active")
+    def is_active(self, obj):
+        return obj.revoked_at is None
+
+    def get_readonly_fields(self, request, obj=None):
+        # The add form supplies owner/scope/name; readonly applies to the
+        # change surface only.
+        if obj is None:
+            return ()
+        return self.readonly_fields
+
+    def get_form(self, request, obj=None, **kwargs):
+        if obj is None:
+            return OperatorKeyAddForm
+        return super().get_form(request, obj, **kwargs)
+
+    def get_fieldsets(self, request, obj=None):
+        if obj is None:
+            return self.add_fieldsets
+        return super().get_fieldsets(request, obj)
+
+    def save_model(self, request, obj, form, change):
+        if change:
+            return super().save_model(request, obj, form, change)
+        # MINT — plan §1.1: raw format "opk_" + token_urlsafe(32), prefix
+        # raw[:8]; the row stores ONLY the hash. The cap is re-checked
+        # INSIDE the transaction (best-effort race closure, security F8):
+        # select_for_update on the owner row serializes two concurrent
+        # staff adds, then the count check runs. A lost race raises and the
+        # transaction rolls back — the guarantee is that no 4th active key
+        # ever lands, not a graceful second render of that vanishing case.
+        raw = "opk_" + secrets.token_urlsafe(32)
+        with transaction.atomic():
+            get_user_model().objects.select_for_update().get(pk=obj.owner_id)
+            active = OperatorKey.objects.filter(
+                owner=obj.owner, revoked_at__isnull=True
+            ).count()
+            if active >= MAX_OPERATOR_KEYS_PER_OWNER:
+                raise ValidationError(
+                    f"Owner already has the maximum of "
+                    f"{MAX_OPERATOR_KEYS_PER_OWNER} active operator keys."
+                )
+            obj.prefix = raw[:8]
+            obj.key_hash = OperatorKey.hash_key(raw)
+            obj.created_by = request.user
+            super().save_model(request, obj, form, change)
+        # The raw lives ONLY on this in-memory object until response_add
+        # renders it into the single no-store response — never persisted,
+        # never logged.
+        obj._minted_raw = raw
+
+    def response_add(self, request, obj, post_url_continue=None):
+        raw = getattr(obj, "_minted_raw", None)
+        if not raw:
+            return super().response_add(request, obj, post_url_continue)
+        body = (
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<title>Operator key created</title></head>"
+            "<body style=\"font-family: sans-serif; max-width: 46rem; "
+            "margin: 2rem auto;\">"
+            "<h1>Operator key created</h1>"
+            "<p><strong>Copy the raw key now.</strong> It is shown ONCE and "
+            "can never be recovered — the row stores only a SHA-256 "
+            "hash.</p>"
+            f"<p><code style=\"font-size: 1.1em;\">{raw}</code></p>"
+            f"<p>Prefix for later reference: <code>{obj.prefix}</code> — "
+            f"scope <code>{obj.scope}</code>, owner "
+            f"<code>{_html_escape(obj.owner.username)}</code>.</p>"
+            "<p>Use it as <code>Authorization: Bearer &lt;key&gt;</code> on "
+            "the /api/mcp/admin/* endpoints.</p>"
+            "<p><a href=\"../\">Back to the list</a></p></body></html>"
+        )
+        response = HttpResponse(body)
+        response["Cache-Control"] = "no-store"
+        return response
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.action(description="Revoke selected operator keys")
+    def revoke_selected(self, request, queryset):
+        count = queryset.filter(revoked_at__isnull=True).update(
+            revoked_at=timezone.now()
+        )
+        self.message_user(
+            request,
+            f"Revoked {count} operator key(s) — the admin API refuses them "
+            "immediately.",
+        )
+
+
+@admin.register(McpAdminAudit)
+class McpAdminAuditAdmin(admin.ModelAdmin):
+    """The admin-plane audit (plan §1.2) — fully read-only and append-only,
+    like McpToolCallAdmin: rows are written only by the admin API (W2),
+    never from the admin. Reads are never audited."""
+
+    list_display = ("created_at", "actor", "operator_prefix", "action", "target")
+    list_filter = ("action",)
+    search_fields = ("operator_prefix", "target")
+    date_hierarchy = "created_at"
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
 # ── Date-reliability recompute (a66e33f data repair) ────────────────────────
 from django.contrib import admin as _admin  # noqa: E402
 from django.http import HttpResponseRedirect  # noqa: E402

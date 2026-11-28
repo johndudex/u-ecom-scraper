@@ -94,7 +94,14 @@ from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from scraper.models import McpToolCall, ScrapeJob, SessionLog, Step, ToolCallLog
+from scraper.models import (
+    McpAdminAudit,
+    McpToolCall,
+    ScrapeJob,
+    SessionLog,
+    Step,
+    ToolCallLog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -595,6 +602,18 @@ def _dry_run_report(
         if mcp_cutoff
         else 0
     )
+    # [mcp-admin W1] Preview the McpAdminAudit window too — same shape as
+    # the McpToolCall preview above (RETENTION_DAYS_MCP_ADMIN_AUDIT,
+    # user-ratified 365d default; see _purge_mcp_admin_audit).
+    audit_days = int(getattr(settings, "RETENTION_DAYS_MCP_ADMIN_AUDIT", 365) or 0)
+    audit_cutoff = (
+        now - timezone.timedelta(days=audit_days) if audit_days > 0 else None
+    )
+    report["mcp_admin_audit_expired"] = (
+        McpAdminAudit.objects.filter(created_at__lt=audit_cutoff).count()
+        if audit_cutoff
+        else 0
+    )
     return report
 
 
@@ -686,6 +705,9 @@ def purge_retention(
     # ruling §4.6) — job-independent, so it sits beside the sessions fold
     # and NOT inside the job-batching cursor loop above.
     report["mcp_tool_calls_purged"] = _purge_mcp_tool_calls(now)
+    # [mcp-admin W1] The McpAdminAudit window rides the same sweep, same
+    # job-independent shape as the McpToolCall fold above.
+    report["mcp_admin_audit_purged"] = _purge_mcp_admin_audit(now)
     # [checkpoint-diet] Delete terminal-completed state BEFORE the reclaim —
     # the diet's fresh deletes are the dead tuples the bloat bar needs to see
     # (autovacuum otherwise races the beat and the vacuum skips as no_bloat).
@@ -729,6 +751,30 @@ def _purge_mcp_tool_calls(now) -> int:
     if total:
         logger.info(
             "retention: purged %d McpToolCall row(s) older than %dd", total, days
+        )
+    return total
+
+
+def _purge_mcp_admin_audit(now) -> int:
+    """[mcp-admin W1] Age out McpAdminAudit rows past
+    RETENTION_DAYS_MCP_ADMIN_AUDIT (plan §1.2 — user-ratified 365d default:
+    the admin-plane audit outlives the 90d usage window; days <= 0 disables,
+    same guard as _purge_mcp_tool_calls).
+
+    Job-INDEPENDENT by construction — a plain created_at date window is the
+    whole selector, exactly like the McpToolCall sweep. The OperatorKey rows
+    themselves are never touched (revoked-not-deleted).
+    """
+    days = int(getattr(settings, "RETENTION_DAYS_MCP_ADMIN_AUDIT", 365) or 0)
+    if days <= 0:
+        return 0
+    cutoff = now - timezone.timedelta(days=days)
+    total, _ = McpAdminAudit.objects.filter(created_at__lt=cutoff).delete()
+    if total:
+        logger.info(
+            "retention: purged %d McpAdminAudit row(s) older than %dd",
+            total,
+            days,
         )
     return total
 

@@ -558,6 +558,12 @@ MCP_SEAM_ALLOWED_CIDRS = config(
 RETENTION_DAYS_MCP_TOOL_CALLS = config(
     "RETENTION_DAYS_MCP_TOOL_CALLS", default=90, cast=int
 )
+# McpAdminAudit retention window (admin-API plan §1.2) — user-ratified 365d
+# (Round 2): the admin-plane audit outlives the 90d usage window. days <= 0
+# disables, same guard; rides the same purge_retention sweep.
+RETENTION_DAYS_MCP_ADMIN_AUDIT = config(
+    "RETENTION_DAYS_MCP_ADMIN_AUDIT", default=365, cast=int
+)
 # Where Django reaches the MCP service container (admin resync_catalog's
 # server-side served-catalog fetch — BROWSER_SERVICE_URL pattern: compose
 # service name, hyphenated Railway DNS overrides via env). Client-facing

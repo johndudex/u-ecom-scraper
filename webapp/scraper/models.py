@@ -955,6 +955,162 @@ class McpToolCall(models.Model):
         return f"{self.tool}({'ok' if self.ok else 'error'}) token#{self.token_id}"
 
 
+# ── MCP admin plane (scratch/mcp_admin_api/plan.md §1, W1) ────────────────────
+# The operator-key credential + the append-only admin audit. The admin plane
+# mounts at /api/mcp/admin/* (W2); these two models are its data half.
+
+
+class OperatorKey(models.Model):
+    """A bearer operator key for the MCP admin plane — mirrors
+    :class:`ApiKey` (hash at rest, prefix display-only, raw shown exactly once
+    at the Django-admin mint and never recoverable).
+
+    ``raw = "opk_" + secrets.token_urlsafe(32)``, ``prefix = raw[:8]`` (the
+    ``opk_`` prefixing keeps presentations distinct from ``pk_`` ApiKeys and
+    ``mcp_`` tokens, and the separate hash table means a cross-presentation
+    never resolves). Lookups ALWAYS go through :meth:`hash_key` — the prefix
+    never authenticates.
+
+    Bootstrap is the Django admin add form ONLY (W0 decision 8): no API path
+    and no management command creates operator keys, and an operator key can
+    never mint another — the privilege-escalation guard. Scope model (§2.3):
+    ``self`` = self-service plane (own tokens/service users only; refuses
+    superuser owners — a self-scope key owned by a superuser could only ever
+    mint-refuse, so it is refused at the source); ``staff`` = global MCP
+    management powers (requires ``owner.is_staff`` at every call).
+    """
+
+    SCOPE_SELF = "self"
+    SCOPE_STAFF = "staff"
+    SCOPE_CHOICES = [
+        (SCOPE_SELF, "Self-scope (own tokens / service users only)"),
+        (SCOPE_STAFF, "Staff-scope (global MCP management)"),
+    ]
+
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="operator_keys",
+        help_text="The authenticated principal this key resolves to.",
+    )
+    name = models.CharField(max_length=100, blank=True, default="")
+    prefix = models.CharField(
+        max_length=8,
+        db_index=True,
+        help_text="Display-only (first 8 chars). NEVER authenticates — "
+        "lookups go through the hash.",
+    )
+    key_hash = models.CharField(max_length=64, unique=True)
+    scope = models.CharField(
+        max_length=8,
+        choices=SCOPE_CHOICES,
+        default=SCOPE_SELF,
+        help_text="§2.3 matrix: self = self-service plane, staff = global "
+        "management powers.",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="operator_keys_created",
+        help_text="Staff audit trail only (admin mint surface stamps it).",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_used_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Throttled stamp (300s) on the auth path.",
+    )
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = "Operator Key"
+
+    def __str__(self):
+        # Never the raw — prefix + owner only.
+        return f"{self.prefix}… ({self.owner.username})"
+
+    @staticmethod
+    def hash_key(raw: str) -> str:
+        import hashlib
+
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class McpAdminAudit(models.Model):
+    """Append-only who/what/when for the MCP admin plane (W0 decision 4).
+
+    PIN: READS are NEVER audited (list/get endpoints leave no row) and
+    ``detail`` NEVER carries raw credential material — ``mcp_``/``pk_``/
+    ``opk_`` shapes are regex-swept out of every write path and pinned by
+    tests (plan §1.2 / D8-as-amended). ``action`` is the closed vocabulary
+    below; ``target`` names the object as ``<model>:<id|name>`` (e.g.
+    ``mcp_token:42``, ``operator_key:7``). Both FKs are SET_NULL so audit
+    survives user/key deletion.
+    """
+
+    ACTION_MINT_TOKEN = "mint_token"
+    ACTION_PATCH_TOKEN = "patch_token"
+    ACTION_REVOKE_TOKEN = "revoke_token"
+    ACTION_PATCH_TOOL = "patch_tool"
+    ACTION_DEACTIVATE_TOOL = "deactivate_tool"
+    ACTION_ACTIVATE_TOOL = "activate_tool"
+    ACTION_RESYNC_CATALOG = "resync_catalog"
+    ACTION_CHOICES = [
+        (ACTION_MINT_TOKEN, "Mint MCP token pair"),
+        (ACTION_PATCH_TOKEN, "Patch MCP token"),
+        (ACTION_REVOKE_TOKEN, "Revoke MCP token (and paired ApiKey)"),
+        (ACTION_PATCH_TOOL, "Patch catalog tool row"),
+        (ACTION_DEACTIVATE_TOOL, "Deactivate tool (global kill switch)"),
+        (ACTION_ACTIVATE_TOOL, "Activate tool"),
+        (ACTION_RESYNC_CATALOG, "Resync tool catalog from snapshot"),
+    ]
+
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="mcp_admin_actions",
+        help_text="The operator key's owner at call time.",
+    )
+    operator_key = models.ForeignKey(
+        OperatorKey,
+        null=True,
+        on_delete=models.SET_NULL,
+        related_name="audit_rows",
+        help_text="SET_NULL: audit survives key revocation/deactivation.",
+    )
+    operator_prefix = models.CharField(
+        max_length=8,
+        blank=True,
+        default="",
+        help_text="Readable snapshot after the FK nulls.",
+    )
+    action = models.CharField(max_length=64, choices=ACTION_CHOICES)
+    target = models.CharField(
+        max_length=128, help_text="e.g. mcp_token:42, mcp_tool:get_job_output."
+    )
+    detail = models.TextField(
+        blank=True,
+        default="",
+        help_text="Short sanitized summary. NEVER raws (mcp_/pk_/opk_ "
+        "shapes are swept out at write time).",
+    )
+    created_at = models.DateTimeField(
+        auto_now_add=True,
+        db_index=True,
+        help_text="Server time only. The created_at index is the field-level "
+        "db_index (McpToolCall idiom); (actor, -created_at) is a Meta index.",
+    )
+
+    class Meta:
+        indexes = [models.Index(fields=("actor", "-created_at"))]
+        verbose_name = "MCP Admin Audit"
+
+    def __str__(self):
+        return f"{self.action} {self.target} ({self.operator_prefix}…)"
+
+
 class ProbeCache(models.Model):
     domain = models.CharField(max_length=253, unique=True, db_index=True)
     method = models.CharField(max_length=50)
