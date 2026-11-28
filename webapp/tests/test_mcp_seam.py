@@ -29,6 +29,7 @@ from datetime import timedelta
 from urllib.parse import urlencode
 
 from cryptography.fernet import Fernet
+from django.conf import settings as django_settings
 from django.contrib.auth import get_user_model
 from django.db import connection
 from django.test import TestCase, override_settings
@@ -268,6 +269,94 @@ class TestSeamAuthFailClosed(SeamTestCase):
         self.assertEqual(outside.status_code, 403)
         self.assertEqual(outside.content, forbidden)
         self.assertEqual(outside.content, missing.content)
+
+
+@override_settings(
+    MCP_SERVICE_SECRET=SEAM_SECRET,
+    MCP_PAIRING_ENCRYPTION_KEY=TEST_PAIRING_KEY,
+)
+class TestSourceGuardIpv6Mesh(TestCase):
+    """[deploy 2026-11-28, prod+staging outage] Railway's private mesh is
+    IPv6-ONLY (WireGuard; docs: "We don't support IPv4 private networking") —
+    service-to-service traffic arrives from ULA addresses (fc00::/7), never
+    RFC1918 v4. The DEFAULT CIDR list (NO MCP_SEAM_ALLOWED_CIDRS override
+    here, unlike SeamTestCase) must therefore admit ULA + link-local sources;
+    public IPv6 stays refused. Discriminator: junk token from an ADMITTED
+    source → 200 {"active": false}; from a refused source → 403 forbidden."""
+
+    def _probe(self, remote):
+        return self.client.post(
+            INTROSPECT_URL,
+            data=urlencode({"token": "x"}),
+            content_type="application/x-www-form-urlencoded",
+            headers={"X-MCP-Service-Secret": SEAM_SECRET},
+            REMOTE_ADDR=remote,
+        )
+
+    def test_default_allows_railway_ula_mesh_source(self):
+        # fd… lives inside fc00::/7 (ULA) — the space the WireGuard mesh
+        # assigns. Before the fix every Railway mesh call 403'd here, which
+        # read as a secret mismatch and degraded /health on both envs.
+        resp = self._probe("fd5a:1c4:203:2f1::1234")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b'{"active": false}')
+
+    def test_default_allows_link_local(self):
+        resp = self._probe("fe80::1")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_default_still_refuses_public_ipv6(self):
+        resp = self._probe("2600:1f18:abcd::42")
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.content, b'{"error": "forbidden"}')
+
+    def test_default_allows_cgnat_and_v4_link_local(self):
+        # Railway's mesh edge NATs v6 mesh traffic to v4 delivery (this
+        # project's django binds gunicorn 0.0.0.0 and still answers
+        # .internal curls) — the NAT'd peer presents as CGNAT/link-local.
+        for remote in ("100.64.7.7", "169.254.3.4"):
+            resp = self._probe(remote)
+            self.assertEqual(resp.status_code, 200, remote)
+            self.assertEqual(resp.content, b'{"active": false}')
+
+    def test_v4_mapped_private_source_matches_v4_ranges(self):
+        # A platform presenting the peer as a v4-mapped v6 address
+        # (::ffff:10.1.2.3) must still match the RFC1918 entries — stock
+        # ipaddress does NOT cross-match mapped addresses into v4 networks.
+        resp = self._probe("::ffff:10.1.2.3")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b'{"active": false}')
+
+    def test_v4_mapped_public_source_still_refused(self):
+        # The unwrap must not smuggle PUBLIC v4 through as "v6".
+        resp = self._probe("::ffff:203.0.113.7")
+        self.assertEqual(resp.status_code, 403)
+
+    def test_rfc1918_v4_still_allowed_untouched(self):
+        resp = self._probe("172.18.0.9")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_override_still_narrows_out_ula(self):
+        # An operator-supplied narrow list keeps refusing ULA — the default
+        # widening never overrides an explicit setting.
+        with self.settings(MCP_SEAM_ALLOWED_CIDRS="127.0.0.1/32,::1/128"):
+            resp = self._probe("fd5a:1c4::10")
+            self.assertEqual(resp.status_code, 403)
+
+    def test_settings_default_pins_ipv6_ula_ranges(self):
+        # Pin the shipped default so the Railway mesh class can't regress:
+        # every unroutable range, both families, nothing public.
+        raw = str(django_settings.MCP_SEAM_ALLOWED_CIDRS)
+        for net in (
+            "fc00::/7",
+            "fe80::/10",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "10.0.0.0/8",
+        ):
+            self.assertIn(net, raw)
 
 
 class TestIntrospectKillSwitch(SeamTestCase):

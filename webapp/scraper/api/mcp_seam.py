@@ -80,6 +80,15 @@ def _source_allowed(request: HttpRequest) -> bool:
         addr = ipaddress.ip_address(remote)
     except ValueError:
         return False
+    # v4-mapped v6 (::ffff:10.1.2.3) must match the v4 private entries —
+    # stock ipaddress never cross-matches a mapped address into a v4
+    # network, which silently denied peers behind v6-forwarding platforms
+    # [deploy 2026-11-28]. Unwrapping is safe: the underlying v4 still has
+    # to clear the SAME private ranges, so public v4 stays refused.
+    if addr.version == 6:
+        mapped = addr.ipv4_mapped  # None for native v6 (mesh ULA etc.)
+        if mapped is not None:
+            addr = mapped
     allowed = _allowed_networks(
         str(getattr(settings, "MCP_SEAM_ALLOWED_CIDRS", "") or "")
     )

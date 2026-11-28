@@ -533,9 +533,23 @@ MCP_SERVICE_SECRET = config("MCP_SERVICE_SECRET", default="")
 # scraper/api/mcp_seam.py — REMOTE_ADDR only, never X-Forwarded-For
 # (client-supplied = spoofable). These routes must never be exposed by the
 # public Django host.
+# [deploy 2026-11-28, prod+staging outage] Railway's private mesh is
+# IPv6-ONLY at the wire (WireGuard; docs: "We don't support IPv4 private
+# networking") — but Railway's mesh EDGE NATs it to v4 delivery: this
+# project's django binds gunicorn 0.0.0.0 and still answers .internal
+# curls. Either way the peer address is NOT RFC1918 — native ULA (fc00::/7)
+# on v6 delivery, or CGNAT/link-local (RFC 6598 100.64/10, 169.254/16) on
+# NAT'd v4 — and the v4-private-only default refused ALL of them, so every
+# introspection 403'd and /health read degraded on BOTH envs while looking
+# exactly like a secret mismatch. The default now admits EVERY unroutable
+# range (RFC1918 + RFC6598 + ULA + both link-locals + both loopbacks) and
+# nothing public — the guard's private-only meaning is unchanged.
 MCP_SEAM_ALLOWED_CIDRS = config(
     "MCP_SEAM_ALLOWED_CIDRS",
-    default="172.16.0.0/12,192.168.0.0/16,10.0.0.0/8,127.0.0.1/32,::1/128",
+    default=(
+        "172.16.0.0/12,192.168.0.0/16,10.0.0.0/8,100.64.0.0/10,"
+        "169.254.0.0/16,127.0.0.1/32,::1/128,fc00::/7,fe80::/10"
+    ),
 )
 # McpToolCall retention window in days (contract §0.3 controller ruling,
 # W3): the usage audit purges past this age from purge_retention — no new
