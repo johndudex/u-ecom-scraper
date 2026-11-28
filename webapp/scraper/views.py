@@ -4631,11 +4631,17 @@ def mcp_docs(request):
     hosts, seam paths, or secret names (leakage pinned by
     webapp/tests/test_mcp_docs_page.py).
     """
+    from .api.mcp_admin import admin_endpoint_table
+
     partner_tools = McpTool.objects.filter(
         source=McpTool.SOURCE_PARTNER, is_active=True
     ).order_by("name")
     return render(
         request,
         "scraper/mcp_docs.html",
-        {"mcp_public_url": settings.MCP_PUBLIC_URL, "partner_tools": partner_tools},
+        {
+            "mcp_public_url": settings.MCP_PUBLIC_URL,
+            "partner_tools": partner_tools,
+            "admin_endpoints": admin_endpoint_table(),
+        },
     )

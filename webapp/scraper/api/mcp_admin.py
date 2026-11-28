@@ -259,6 +259,11 @@ def operator_view(methods, scope_required=None, superuser=False):
                 )
                 return JsonResponse(e.body(), status=500)
 
+        # W3: record the verb list on the OUTERMOST wrapper so the module's
+        # own urlconf can carry it — admin_endpoint_table() (docs drift pin,
+        # plan §5.2) derives METHODS from callback.require_methods, and this
+        # Django (5.2) does NOT stamp that attribute itself (verified).
+        wrapped.require_methods = [m.upper() for m in methods]
         return wrapped
 
     return decorator
@@ -1165,6 +1170,12 @@ def _tokens_collection(request: HttpRequest):
     return token_list(request)
 
 
+# W3: dual-method dispatchers stamp their verb list for
+# admin_endpoint_table() — Django 5.2's require_http_methods stamps nothing
+# (see operator_view).
+_tokens_collection.require_methods = ["GET", "POST"]
+
+
 @csrf_exempt
 @require_http_methods(["GET", "PATCH"])
 def _token_item(request: HttpRequest, token_id: int):
@@ -1173,12 +1184,18 @@ def _token_item(request: HttpRequest, token_id: int):
     return _token_detail(request, token_id)
 
 
+_token_item.require_methods = ["GET", "PATCH"]
+
+
 @csrf_exempt
 @require_http_methods(["GET", "PATCH"])
 def _tool_item(request: HttpRequest, tool_id: int):
     if request.method == "PATCH":
         return tool_patch(request, tool_id)
     return _tool_detail(request, tool_id)
+
+
+_tool_item.require_methods = ["GET", "PATCH"]
 
 
 @operator_view(["GET"])
@@ -1219,4 +1236,99 @@ urlpatterns = [
     path("usage/", usage_list, name="api_mcp_admin_usage"),
     path("audit/", audit_list, name="api_mcp_admin_audit"),
 ]
+
+
+# ── W3: the urlconf-derived docs endpoint table (plan §5.2, consistency F9) ──
+
+# The /mcp/docs/ endpoint table renders from the module's OWN urlpatterns —
+# PATHS from the url patterns composed with the mount prefix, METHODS from
+# callback.require_methods (stamped at definition — Django 5.2's
+# require_http_methods stamps nothing), scope + description from this dict
+# which RAISES on any named route lacking an entry: a route can never
+# silently render blank. Descriptions are client-safe (no internals).
+ADMIN_ENDPOINT_MOUNT_PREFIX = "/api/mcp/admin"
+
+_ADMIN_ROUTE_META = {
+    "api_mcp_admin_tokens": (
+        "self | staff",
+        "List paired MCP tokens (own for self scope; every token for staff), "
+        "or mint a new pair.",
+    ),
+    "api_mcp_admin_token_item": (
+        "self | staff",
+        "Fetch one token, or update its name, expiry, and enabled tools.",
+    ),
+    "api_mcp_admin_token_revoke": (
+        "self | staff",
+        "Revoke a token AND its paired partner key (idempotent, immediate, "
+        "frees a mint slot).",
+    ),
+    "api_mcp_admin_tools": (
+        "self | staff",
+        "List catalog tools — reduced fields on self scope.",
+    ),
+    "api_mcp_admin_tool_item": (
+        "self | staff",
+        "Fetch one tool, or update its fields (updates are staff-only).",
+    ),
+    "api_mcp_admin_tool_deactivate": (
+        "staff",
+        "Globally hide one tool from every token's tool list (the kill "
+        "switch).",
+    ),
+    "api_mcp_admin_tool_activate": (
+        "staff",
+        "Restore a deactivated tool globally.",
+    ),
+    "api_mcp_admin_tools_resync": (
+        "staff + superuser",
+        "Re-derive the tool catalog and compare it with the served list.",
+    ),
+    "api_mcp_admin_usage": (
+        "self | staff",
+        "Read tool-call usage rows (own tokens only on self scope).",
+    ),
+    "api_mcp_admin_audit": (
+        "staff",
+        "Read the append-only management audit trail.",
+    ),
+}
+
+
+def admin_endpoint_table() -> list[dict]:
+    """The admin-plane endpoint table for /mcp/docs/ section 6 — built from
+    THIS module's urlpatterns (provenance closed: the page and the drift
+    test share this one code path, no rotting hand-maintained list).
+
+    Raises KeyError when a named route lacks a scope/description entry or
+    a callback lacks its require_methods stamp — fail-closed by design.
+    """
+    from ..mcp_catalog import normalize_route
+
+    rows = []
+    for pattern in urlpatterns:
+        name = pattern.name
+        if name not in _ADMIN_ROUTE_META:
+            raise KeyError(
+                f"admin_endpoint_table: route {name!r} has no "
+                "scope/description entry — add one (a route must never "
+                "render blank)."
+            )
+        methods = getattr(pattern.callback, "require_methods", None)
+        if not methods:
+            raise KeyError(
+                f"admin_endpoint_table: callback for {name!r} carries no "
+                "require_methods stamp."
+            )
+        scope, description = _ADMIN_ROUTE_META[name]
+        rows.append(
+            {
+                "path": ADMIN_ENDPOINT_MOUNT_PREFIX
+                + normalize_route(str(pattern.pattern)),
+                "methods": ", ".join(methods),
+                "scope": scope,
+                "description": description,
+            }
+        )
+    return rows
 

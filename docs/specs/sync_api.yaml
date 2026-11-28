@@ -117,6 +117,12 @@ info:
     requests: {sustained_per_second: 10, burst: 30, scope: per key, enforced: true}
     field_discovery: {per_minute: 6, concurrent_per_key: 1, scope: per key, enforced: true, over_limit_status: 429, note: POST /api/v1/discover-fields only — one browser render + one LLM pass per call, ~45s wall-clock ceiling}
     event_streams: {concurrent_total: 1, scope: global (all partners share the sync tier's worker budget), enforced: true, over_limit_status: 503, note: raise PARTNER_STREAM_BUDGET or deploy the Phase-12 gateway when a partner needs concurrent streams}
+    admin_plane:
+      global: {sustained_per_second: 10, burst: 30, scope: per operator key, enforced: true, note: "every /api/mcp/admin/* request — same limiter shape as the partner plane; the bucket is namespaced on the operator key's hash so admin and partner budgets never collide"}
+      mint: {per_minute: 6, concurrent_per_key: 1, lock_ttl_seconds: 10, scope: per operator key, enforced: true, over_limit_status: 429, note: "POST /api/mcp/admin/tokens/ only. The concurrency lock's TTL exceeds the request budget, so a lock never outlives its request; over-budget takes release-the-slot semantics (a queued retry is never blocked by a lock held by nobody)."}
+      resync: {per_minute: 2, concurrent_per_key: 1, lock_ttl_seconds: 30, scope: per operator key, enforced: true, over_limit_status: 429, note: "POST /api/mcp/admin/tools/resync only — the seed and the served-tools fetch are heavy; same release-on-over-budget semantics as mint."}
+      pre_auth: "the limiter sits AFTER operator-key resolution (house order): 401/403 floods are unthrottled BY DESIGN and leave no audit trace — a refused attempt costs one SHA-256 hash lookup, and detection of credential-guessing campaigns belongs to platform access logs, not this API."
+      fail_open: "inherits the fail_open caveat above — if the rate-limit store is unreachable the admin budgets fail open too; the append-only audit log (not 429s) remains the accountability record for minted pairs."
     response: {status: 429, retry_after_header: seconds}
     not_yet_enforced: |
       creates-per-hour and ws-token-per-minute are DESIGN CEILINGS
@@ -170,6 +176,16 @@ tags:
       key's ScrapeJobs). PATCH is a strict allowlist; archive/unarchive is the
       removal path — there is NO DELETE by design (hard delete stays a
       superuser UI action).
+  - name: mcp-admin
+    description: |
+      Operator-plane management surface for MCP access — the REST parity of
+      the Django admin's MCP screens, under `/api/mcp/admin/*`. NOT part of
+      the partner contract and NEVER exposed as MCP tools: every operation
+      here is marked `x-admin-plane: true`, which EXCLUDES it from the MCP
+      tool-catalog derivation (scraper/mcp_catalog.py skips marked operations
+      before disposition and route matching and reports them under
+      `admin_plane_operations`). Auth is the OperatorKey bearer credential
+      (`OperatorKeyAuth`), never the partner API key.
 
 paths:
   # ─────────────────────────────────────────────────────────────────────────
@@ -1829,6 +1845,774 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  # ─────────────────────────────────────────────────────────────────────────
+  # MCP ADMIN PLANE (/api/mcp/admin/*) — the operator management surface
+  # (REST parity of the Django admin's MCP screens; tag `mcp-admin`).
+  #
+  # NOT part of the partner contract and NEVER exposed as MCP tools: every
+  # operation below carries `x-admin-plane: true` — the marker that EXCLUDES
+  # it from the MCP tool-catalog derivation (scraper/mcp_catalog.py skips
+  # marked operations before disposition and route matching and lists them
+  # under `admin_plane_operations`) — and overrides the global security with
+  # OperatorKeyAuth (Bearer `opk_…`; the partner API key is never accepted
+  # on these routes). Path shapes are the REGISTERED urlconf shapes exactly
+  # (scraper/api/mcp_admin.py): collections and item paths carry a trailing
+  # slash; the four ACTION routes (…/revoke, …/deactivate, …/activate,
+  # tools/resync) deliberately do NOT.
+  # ─────────────────────────────────────────────────────────────────────────
+  /api/mcp/admin/tokens/:
+    post:
+      tags: [mcp-admin]
+      operationId: mintMcpToken
+      x-admin-plane: true
+      summary: Mint a paired MCP token + partner key (non-idempotent)
+      description: |
+        The admin mint mechanic behind bearer auth. ONE transaction creates
+        the paired partner API key, the MCP token, its enabled-tool rows,
+        and the audit row — any failure rolls back all four (no partial
+        pair, no unaudited mint). If this deployment has no pairing
+        encryption key, the mint refuses 503 `pairing_not_configured` BEFORE
+        creating anything.
+
+        Scope rules on `service_user`: REQUIRED for staff-scope operator
+        keys (an active non-superuser user id; omitting it is 422) and
+        FORBIDDEN for self-scope keys — the mint is forced to the
+        operator's own service user, and naming anyone else is a 403.
+
+        NON-IDEMPOTENT (deliberate, documented): a retry after a timeout
+        mints a SECOND live pair — both stay live until revoked. At most 3
+        ACTIVE pairs per service user (revoked pairs do not count; revoke
+        frees a slot); the 4th mint is 409 `token_limit_reached` with zero
+        rows created. Budget: 6/min + 1 concurrent per operator key
+        (concurrency lock TTL 10s).
+      security:
+        - OperatorKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MintTokenRequest"
+            examples:
+              selfScope:
+                summary: Self scope — service_user forbidden (forced).
+                value: {name: "claude-desktop", expires_at: null}
+              staffScope:
+                summary: Staff scope — service_user REQUIRED.
+                value:
+                  name: "ci-automation"
+                  service_user: 42
+                  enabled_tools: ["check_site", "list_jobs"]
+      responses:
+        "201":
+          description: |
+            Minted. The raw credential(s) appear HERE AND ONLY HERE: the
+            response is `Cache-Control: no-store`, the raws are never
+            re-displayed and never recoverable (only SHA-256 hashes are
+            stored). `raw_paired_key` rides along ONLY on staff-scope mints
+            (a self-scope client never receives the paired partner key — it
+            is forwarded by the MCP service when tools run).
+          headers:
+            Cache-Control:
+              description: Always `no-store` on this response.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MintResponse"
+        "401":
+          description: Missing/unknown operator key. ONE deterministic body — missing, malformed, and unknown credentials (including a partner API key or an MCP token presented as Bearer, even the paired key of a LIVE token) are byte-identical; no oracle.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Refused operator key (revoked, inactive owner, scope mismatch), or a self-scope mint naming a foreign `service_user`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: "`token_limit_reached` — the service user already holds 3 active pairs."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: "token_limit_reached"
+                message: "Active token limit reached for this service user."
+                details: {limit: 3}
+        "422":
+          description: "`validation_failed` — staff mint without `service_user`, nonexistent/superuser/inactive `service_user`, an unparseable `expires_at`, or unknown `enabled_tools` names (offenders in `details.unknown_tools`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Over the global per-key budget (10 rps/burst 30) or the mint budget (6/min + 1 concurrent). `Retry-After` present.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          description: "`pairing_not_configured` — mint refused before any row existed (this deployment has no pairing encryption key)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    get:
+      tags: [mcp-admin]
+      operationId: listMcpTokens
+      x-admin-plane: true
+      summary: List MCP tokens (own for self scope; all for staff)
+      description: |
+        The token changelist behind bearer auth. Rows NEVER include the
+        stored hashes or the encrypted pairing secret; user references are
+        integer ids, never usernames. `created_by` appears in staff rows
+        ONLY — no staff-identity disclosure to self-scope clients.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/pageSize"
+        - name: include_revoked
+          in: query
+          description: "false = active pairs only (default true — revoked history stays visible)."
+          schema:
+            type: boolean
+            default: true
+        - name: q
+          in: query
+          description: Substring over prefix+name; staff scope ALSO matches the minting username.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Paginated token rows (house list envelope).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenList"
+        "401":
+          description: Missing/unknown operator key (see mintMcpToken's 401 — same deterministic body on every admin route).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Refused operator key (revoked / inactive owner / scope mismatch).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/tokens/{token_id}/:
+    get:
+      tags: [mcp-admin]
+      operationId: getMcpToken
+      x-admin-plane: true
+      summary: Fetch one MCP token (detail row + enabled tool names)
+      description: |
+        Out-of-scope token ids (nonexistent OR another tenant's) are 404
+        with a body byte-equal to the nonexistent case — no cross-tenant
+        oracle.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/tokenId"
+      responses:
+        "200":
+          description: Token detail (list row + `enabled_tools` names).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenDetail"
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such token for this caller (foreign ids indistinguishable from missing).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: "not_found"
+                message: "Token 999 does not exist"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      tags: [mcp-admin]
+      operationId: patchMcpToken
+      x-admin-plane: true
+      summary: Update a token (name, expiry, enabled tools)
+      description: |
+        Strict allowlist of `{name, expires_at, enabled_tools}`; unknown
+        TOP-LEVEL keys are silently IGNORED (nothing applied for them),
+        unknown `enabled_tools` NAMES are still 422 with the offender list.
+        `enabled_tools` has replace semantics through the per-token
+        enablement table (fresh enablement stamps); a client's next tool
+        listing reflects the change immediately (no cache).
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/tokenId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TokenPatch"
+      responses:
+        "200":
+          description: Updated token detail.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenDetail"
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such token for this caller.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: "`validation_failed` — bad `name`/`expires_at`, or unknown tool names."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/tokens/{token_id}/revoke:
+    post:
+      tags: [mcp-admin]
+      operationId: revokeMcpToken
+      x-admin-plane: true
+      summary: Revoke a token AND its paired partner key (idempotent)
+      description: |
+        The lifecycle end — there is NO DELETE route anywhere on this plane
+        (parity with the admin's no-delete policy; revoke keeps history
+        intact). Paired revoke: the MCP token AND its paired partner API
+        key are both revoked; idempotent 200 on an already-revoked pair;
+        takes effect with zero grace (the next introspection collapses);
+        frees the mint-cap slot for the service user.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/tokenId"
+      responses:
+        "200":
+          description: Revocation result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, revoked, paired_api_key_revoked]
+                properties:
+                  id:
+                    type: integer
+                  revoked:
+                    type: boolean
+                    description: Always true on 200 (idempotent).
+                  paired_api_key_revoked:
+                    type: boolean
+                    description: Whether the paired partner key is (now) revoked.
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such token for this caller.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/tools/:
+    get:
+      tags: [mcp-admin]
+      operationId: listMcpTools
+      x-admin-plane: true
+      summary: List catalog tools (reduced field set for self scope)
+      description: |
+        The tool changelist behind bearer auth. Staff rows carry the full
+        field set (id, name, operation_id, route, description, is_mutating,
+        enabled_by_default, is_active, source, created_at, updated_at);
+        self rows carry `{name, description, is_mutating,
+        enabled_by_default, is_active}` ONLY — routing internals stay
+        staff-side (a self-scope `q` matches names only, and the `source`
+        filter is refused outright with 422 on that scope: hidden fields
+        must not be recoverable through search or filters).
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/pageSize"
+        - name: q
+          in: query
+          description: Staff — substring over name/route/operation_id; self — name only.
+          schema:
+            type: string
+        - name: source
+          in: query
+          description: "Staff only (partner | app); REFUSED (422) on self scope."
+          schema:
+            type: string
+            enum: [partner, app]
+        - name: is_mutating
+          in: query
+          schema: {type: boolean}
+        - name: enabled_by_default
+          in: query
+          schema: {type: boolean}
+        - name: is_active
+          in: query
+          schema: {type: boolean}
+      responses:
+        "200":
+          description: Paginated tool rows (house list envelope).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ToolList"
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: "`validation_failed` — e.g. `source` sent on a self-scope key."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/tools/{tool_id}/:
+    get:
+      tags: [mcp-admin]
+      operationId: getMcpTool
+      x-admin-plane: true
+      summary: Fetch one catalog tool (scope-dependent field set)
+      description: Same scope-dependent field rules as listMcpTools.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/toolId"
+      responses:
+        "200":
+          description: Tool detail.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ToolRow"
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such tool.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      tags: [mcp-admin]
+      operationId: patchMcpTool
+      x-admin-plane: true
+      summary: Update one tool (staff only)
+      description: |
+        Strict allowlist `{name, operation_id, route, description,
+        is_mutating, enabled_by_default, source}`; unknown top-level keys
+        silently ignored. Names must be unique and MCP-spec legal;
+        `description` is CLIENT-VISIBLE, so scheme-bearing/hostname-like
+        strings are refused here (a deliberate tightening over the admin
+        form, which relies on hand-vetting). Audited with a before/after
+        summary.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/toolId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToolPatch"
+      responses:
+        "200":
+          description: Updated tool detail (staff field set).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ToolRow"
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Self-scope key on a staff-only endpoint, or refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such tool.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: "`validation_failed` — illegal/duplicate name, bad field types, or a scheme-bearing description."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/tools/{tool_id}/deactivate:
+    post:
+      tags: [mcp-admin]
+      operationId: deactivateMcpTool
+      x-admin-plane: true
+      summary: Globally hide one tool (the kill switch; staff only)
+      description: |
+        GLOBAL effect: the tool vanishes from EVERY token's tool listing
+        immediately — not just the caller's. Audited.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/toolId"
+      responses:
+        "200":
+          description: Tool state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, is_active]
+                properties:
+                  id:
+                    type: integer
+                  is_active:
+                    type: boolean
+                    description: false here.
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Self-scope key on a staff-only endpoint, or refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such tool.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/tools/{tool_id}/activate:
+    post:
+      tags: [mcp-admin]
+      operationId: activateMcpTool
+      x-admin-plane: true
+      summary: Restore a deactivated tool globally (staff only)
+      description: The inverse of deactivateMcpTool — the tool reappears for every token whose enablement includes it. Audited.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/toolId"
+      responses:
+        "200":
+          description: Tool state (is_active true).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, is_active]
+                properties:
+                  id:
+                    type: integer
+                  is_active:
+                    type: boolean
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Self-scope key on a staff-only endpoint, or refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such tool.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/tools/resync:
+    post:
+      tags: [mcp-admin]
+      operationId: resyncMcpCatalog
+      x-admin-plane: true
+      summary: Re-derive the tool catalog and compare with the served list (staff + superuser)
+      description: |
+        Re-runs the catalog seed (the same derivation the drift tests pin)
+        then best-effort fetches the served tool list and reports the
+        drift shape (served_only / db_only). The service fetch never blocks
+        the call and never 5xxs on an unreachable service — the response
+        carries `checked: false` plus a note instead. Budget: 2/min + 1
+        concurrent per operator key (lock TTL 30s).
+      security:
+        - OperatorKeyAuth: []
+      responses:
+        "200":
+          description: Seed report + served-vs-db drift shape.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seed_report, service]
+                properties:
+                  seed_report:
+                    type: string
+                  service:
+                    type: object
+                    required: [checked, note, served_only, db_only]
+                    properties:
+                      checked:
+                        type: boolean
+                        description: false = the served list could not be fetched (see note).
+                      note:
+                        type: string
+                      served_only:
+                        type: array
+                        items: {type: string}
+                      db_only:
+                        type: array
+                        items: {type: string}
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Non-superuser staff key (superuser parity with the admin action), self-scope key, or refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Over the resync budget (2/min + 1 concurrent). `Retry-After` present.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/usage/:
+    get:
+      tags: [mcp-admin]
+      operationId: listMcpUsage
+      x-admin-plane: true
+      summary: Read tool-call usage rows (own tokens for self scope)
+      description: |
+        Read-only mirror of the usage audit: closed field set, no request
+        or response content exists to leak. Self scope sees rows for its
+        OWN tokens only — filtering by a foreign `token_id` yields an
+        EMPTY page (same envelope), never rows and never a 404. The
+        internal `__list__` pseudo-call rows are first-class here.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/pageSize"
+        - name: ok
+          in: query
+          schema: {type: boolean}
+        - name: tool
+          in: query
+          schema: {type: string}
+        - name: error_class
+          in: query
+          schema: {type: string}
+        - name: token_id
+          in: query
+          description: Filter by token id (foreign ids on self scope = empty page).
+          schema: {type: integer}
+        - name: call_id
+          in: query
+          description: EXACT match on the indexed correlation id.
+          schema: {type: string}
+      responses:
+        "200":
+          description: Paginated usage rows (house list envelope).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UsageList"
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/mcp/admin/audit/:
+    get:
+      tags: [mcp-admin]
+      operationId: listMcpAudit
+      x-admin-plane: true
+      summary: Read the management audit trail (staff only)
+      description: |
+        Append-only who/what/when for every MUTATING admin-plane call
+        (reads are never audited). No write routes exist for these rows.
+        Retention rides the platform's audit-retention window.
+      security:
+        - OperatorKeyAuth: []
+      parameters:
+        - $ref: "#/components/parameters/page"
+        - $ref: "#/components/parameters/pageSize"
+        - name: action
+          in: query
+          description: "Closed vocabulary: mint_token, patch_token, revoke_token, patch_tool, deactivate_tool, activate_tool, resync_catalog."
+          schema: {type: string}
+        - name: actor
+          in: query
+          description: Actor user id.
+          schema: {type: integer}
+      responses:
+        "200":
+          description: Paginated audit rows (house list envelope).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditList"
+        "401":
+          description: Missing/unknown operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Self-scope key on a staff-only endpoint, or refused operator key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
 # ───────────────────────────────────────────────────────────────────────────
 # COMPONENTS
 # ───────────────────────────────────────────────────────────────────────────
@@ -1855,6 +2639,56 @@ components:
           views.py:34-39, would otherwise expose every tenant's jobs to an
           admin-owned key). API views must scope by the key's user only
           (`_get_job`, views.py:34-39).
+
+    OperatorKeyAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opk_…
+      description: |
+        Operator key for the MCP ADMIN PLANE (`/api/mcp/admin/*` only) — the
+        REST parity surface for the Django admin's MCP management screens.
+        A DIFFERENT credential class from everything else in this file; it
+        overrides the global ApiKeyAuth per-operation on the `mcp-admin`
+        tagged routes and is never valid anywhere else.
+
+        - Raw format `opk_…` (`opk_` + 43 urlsafe characters). Send it as
+          `Authorization: Bearer opk_…` on every admin-plane request. It is
+          NOT the `mcp_` client token MCP clients connect with, and NOT a
+          partner API key — the partner API-key header is never consulted on
+          these routes. REFUSAL GUARANTEE: partner API keys and MCP tokens
+          presented as the Bearer credential are rejected with the SAME 401
+          bytes as garbage (hash-miss, no oracle) — including the paired
+          partner key of a LIVE MCP token. A partner credential is never an
+          operator credential.
+        - Bootstrap (deliberate): operator keys are minted ONLY in the
+          Django admin (Operator keys → Add), shown exactly ONCE on the
+          mint screen — that response is `Cache-Control: no-store` and the
+          raw is never re-displayable and never recoverable (only its
+          SHA-256 hash is stored). NO API endpoint and NO management
+          command creates an operator key, and an operator key can never
+          mint another operator key (no privilege escalation path).
+        - Scope model: `self` — external/service accounts; manage ONLY the
+          tokens, reduced tool fields, and usage of the operator's OWN
+          user; a self-scope mint is forced to the operator's own service
+          user and its response carries ONLY the raw `mcp_` token (the
+          paired partner key is forwarded by the MCP service and is never
+          shown to self clients). `staff` — internal staff/automation;
+          every token, full tool fields, the kill switch, resync
+          (superuser-gated), and the audit trail; a staff mint must name an
+          active non-superuser `service_user` and gets BOTH raws. Tenancy
+          is PER-USER on both scopes: an "own" object is one whose paired
+          API key belongs to the operator's user — the same boundary as the
+          partner plane.
+        - MINT semantics (see mintMcpToken): the mint response carries raw
+          credentials exactly once (`no-store`, never re-displayable,
+          never recoverable); mint is NON-IDEMPOTENT — a retry after a
+          timeout mints a SECOND live pair (cleanup = revoke); each service
+          user may hold at most 3 ACTIVE pairs — the 4th mint is refused
+          409 `token_limit_reached` (revoke frees a slot).
+        - Revoked operator keys, inactive owner accounts, and keys whose
+          scope no longer matches their owner (staff key whose owner lost
+          staff access; self key owned by a superuser) are refused 403
+          immediately, no grace period.
 
   parameters:
     jobId:
@@ -1894,6 +2728,23 @@ components:
         minimum: 1
         maximum: 500
         default: 100
+    # MCP admin plane (x-admin-plane) path params — same shape as jobId.
+    tokenId:
+      name: token_id
+      in: path
+      required: true
+      description: Numeric MCP token id (the `id` returned by mintMcpToken / listMcpTokens).
+      schema:
+        type: integer
+        minimum: 1
+    toolId:
+      name: tool_id
+      in: path
+      required: true
+      description: Numeric catalog tool id (the `id` in staff-scope tool rows).
+      schema:
+        type: integer
+        minimum: 1
 
   responses:
     RateLimited:
@@ -2105,6 +2956,15 @@ components:
               `schema_text` is not valid JSON text)
             - Callbacks: `invalid_callback_url`, `callback_already_active`
             - Limits: `rate_limited`
+            - MCP admin plane (/api/mcp/admin/* only): `token_limit_reached`
+              (409 — the per-service-user active-pair cap of 3 was hit;
+              revoke frees a slot) and `pairing_not_configured` (503 — mint
+              refused before any row existed because the deployment has no
+              pairing encryption key). `pairing_not_configured` is a NEW
+              code, chosen over reusing `not_ready` deliberately: the
+              partner-plane `not_ready` vocabulary means resource
+              availability, and an admin-plane deployment misconfiguration
+              must not be confusable with it (precision over reuse).
             - Field discovery (POST /api/v1/discover-fields only):
               `invalid_url`, `homepage_url`, `blocked_host`, `site_blocked`,
               `discovery_unavailable`, `discovery_timeout`
@@ -2573,6 +3433,318 @@ components:
           type: integer
         total_pages:
           type: integer
+
+    # ── MCP admin plane (x-admin-plane) — house list envelope, admin rows ──
+    TokenList:
+      type: object
+      required: [tokens, page, page_size, total_items, total_pages]
+      properties:
+        tokens:
+          type: array
+          items:
+            $ref: "#/components/schemas/TokenRow"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total_items:
+          type: integer
+        total_pages:
+          type: integer
+
+    TokenRow:
+      type: object
+      description: |
+        One MCP token as the admin changelist shows it. NEVER includes the
+        stored hash or the encrypted pairing secret; user references are
+        integer ids. `created_by` appears in STAFF-scope rows only —
+        omitted entirely from self-scope rows.
+      required: [id, prefix, name, service_user, tool_count, created_at, expires_at, last_used_at, revoked_at, is_active]
+      properties:
+        id:
+          type: integer
+        prefix:
+          type: string
+          description: Display prefix (mcp_XXXX…) — the only identifier any later screen shows.
+        name:
+          type: string
+        service_user:
+          type: integer
+          description: The paired API key's owning user id (the tenancy anchor).
+        tool_count:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+        last_used_at:
+          type: [string, "null"]
+          format: date-time
+        revoked_at:
+          type: [string, "null"]
+          format: date-time
+          description: Non-null = revoked (inactive immediately, zero grace).
+        is_active:
+          type: boolean
+        created_by:
+          type: integer
+          description: Minting operator's user id — STAFF-SCOPE ROWS ONLY.
+
+    TokenDetail:
+      description: TokenRow plus the enabled tool names.
+      allOf:
+        - $ref: "#/components/schemas/TokenRow"
+        - type: object
+          required: [enabled_tools]
+          properties:
+            enabled_tools:
+              type: array
+              items: { type: string }
+
+    MintTokenRequest:
+      type: object
+      description: |
+        Mint body. `service_user` is REQUIRED for staff-scope operator keys
+        and FORBIDDEN for self-scope keys (the mint is forced to the
+        operator's own user — supplying any other id is a 403, not a silent
+        ignore: the field selects the tenant).
+      properties:
+        name:
+          type: string
+          maxLength: 100
+          description: Optional display label.
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+          description: Optional expiry; null/omitted = never expires.
+        enabled_tools:
+          type: array
+          items: { type: string }
+          description: Tool NAMES to enable. Omitted = the enabled_by_default set. Unknown names are 422 with the offender list in `details.unknown_tools`.
+        service_user:
+          type: integer
+          description: "Staff scope ONLY (REQUIRED): the active non-superuser user id the pair is minted under. Self scope: forbidden (forced)."
+
+    MintResponse:
+      type: object
+      description: |
+        The ONLY response on this plane that ever carries a raw credential.
+        `Cache-Control: no-store`; raws are shown exactly once and are
+        never re-displayable or recoverable. `raw_paired_key` is present
+        ONLY on staff-scope mints — a self-scope client receives ONLY the
+        raw MCP token (the paired partner key is forwarded by the MCP
+        service when tools run).
+      required: [id, prefix, name, service_user, expires_at, enabled_tools, raw_token, note]
+      properties:
+        id:
+          type: integer
+        prefix:
+          type: string
+        name:
+          type: string
+        service_user:
+          type: integer
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+        enabled_tools:
+          type: array
+          items: { type: string }
+        raw_token:
+          type: string
+          description: The raw `mcp_…` bearer credential — copy it NOW; it is never shown again.
+        raw_paired_key:
+          type: string
+          description: The raw paired partner key (`pk_…`) — staff-scope mints ONLY.
+        note:
+          type: string
+          description: One-time-storage warning; self-scope notes add that the paired key is forwarded by the service.
+
+    TokenPatch:
+      type: object
+      description: |
+        Strict allowlist. Unknown TOP-LEVEL keys are silently IGNORED
+        (nothing applied for them); unknown `enabled_tools` NAMES are still
+        422. `enabled_tools` replaces the whole enablement set.
+      properties:
+        name:
+          type: string
+          maxLength: 100
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+        enabled_tools:
+          type: array
+          items: { type: string }
+
+    ToolList:
+      type: object
+      required: [tools, page, page_size, total_items, total_pages]
+      properties:
+        tools:
+          type: array
+          items:
+            $ref: "#/components/schemas/ToolRow"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total_items:
+          type: integer
+        total_pages:
+          type: integer
+
+    ToolRow:
+      type: object
+      description: |
+        Staff-scope field set. Self-scope rows carry ONLY
+        `{name, description, is_mutating, enabled_by_default, is_active}`
+        — the routing internals (operation_id, route, source, ids,
+        timestamps) stay staff-side.
+      required: [id, name, operation_id, route, description, is_mutating, enabled_by_default, is_active, source, created_at, updated_at]
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+          description: MCP-spec-legal tool name ([a-zA-Z0-9_-], max 64).
+        operation_id:
+          type: string
+        route:
+          type: string
+          description: The partner urlconf pattern this tool serves (staff diagnostic field).
+        description:
+          type: string
+          description: CLIENT-VISIBLE — scheme/hostname strings are refused at write time.
+        is_mutating:
+          type: boolean
+        enabled_by_default:
+          type: boolean
+        is_active:
+          type: boolean
+          description: false = globally hidden (the kill switch), independent of per-token enablement.
+        source:
+          type: string
+          enum: [partner, app]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ToolPatch:
+      type: object
+      description: Strict allowlist; unknown top-level keys silently ignored. Staff scope only.
+      properties:
+        name:
+          type: string
+          description: Must stay unique and MCP-spec legal.
+        operation_id:
+          type: string
+          maxLength: 64
+        route:
+          type: string
+          maxLength: 200
+        description:
+          type: string
+          description: Client-visible; scheme-bearing/hostname-like strings are refused (422).
+        is_mutating:
+          type: boolean
+        enabled_by_default:
+          type: boolean
+        source:
+          type: string
+          enum: [partner, app]
+
+    UsageList:
+      type: object
+      required: [calls, page, page_size, total_items, total_pages]
+      properties:
+        calls:
+          type: array
+          items:
+            $ref: "#/components/schemas/UsageRow"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total_items:
+          type: integer
+        total_pages:
+          type: integer
+
+    UsageRow:
+      type: object
+      description: |
+        One recorded tool call — a closed field set (no request/response
+        content exists to leak). Self scope sees only its own tokens' rows.
+      required: [created_at, token_id, token_prefix, tool, ok, error_class, latency_ms, call_id]
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        token_id:
+          type: integer
+        token_prefix:
+          type: string
+        tool:
+          type: string
+        ok:
+          type: boolean
+        error_class:
+          type: [string, "null"]
+        latency_ms:
+          type: integer
+        call_id:
+          type: [string, "null"]
+          description: Correlation id (exact-match filter key).
+
+    AuditList:
+      type: object
+      required: [audit_rows, page, page_size, total_items, total_pages]
+      properties:
+        audit_rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditRow"
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total_items:
+          type: integer
+        total_pages:
+          type: integer
+
+    AuditRow:
+      type: object
+      description: |
+        One append-only management-action record (reads are never audited;
+        no raw credential shape can appear in `detail` — swept at write
+        time). Staff scope only.
+      required: [created_at, actor, operator_prefix, action, target, detail]
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        actor:
+          type: [integer, "null"]
+          description: The operator key's owner (user id) at call time.
+        operator_prefix:
+          type: string
+          description: Readable snapshot of the acting key (survives key revocation).
+        action:
+          type: string
+          enum: [mint_token, patch_token, revoke_token, patch_tool, deactivate_tool, activate_tool, resync_catalog]
+        target:
+          type: string
+          description: e.g. "mcp_token:42", "mcp_tool:get_job_output", "mcp_catalog".
+        detail:
+          type: string
+          description: Short sanitized summary.
 
     # ── Artifacts ──────────────────────────────────────────────────────────
     OutputKey:

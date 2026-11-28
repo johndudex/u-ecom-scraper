@@ -75,6 +75,7 @@
         <a href="#client-setup">3 · Client setup</a>
         <a href="#tool-visibility">4 · Tool visibility &amp; limits</a>
         <a href="#usage-troubleshooting">5 · Usage &amp; troubleshooting</a>
+        <a href="#admin-api">6 · Managing access via the admin API</a>
     </div>
 </nav>
 
@@ -188,6 +189,11 @@
                 revoked, never deleted, so the usage history stays intact.</p>
             </div>
         </div>
+        <p class="mt-3">
+            Prefer a script over the admin screens? The same lifecycle is
+            available over HTTP with an operator key — see
+            <a class="text-accent" href="#admin-api">section&nbsp;6</a>.
+        </p>
     </div>
 </section>
 
@@ -321,6 +327,96 @@
             insists on a legacy revision, upgrade the client — the server serves the
             modern streamable-HTTP era of the protocol.
         </p>
+    </div>
+</section>
+
+
+{# ── 6 · Managing access via the admin API ──────────────────────────────── #}
+{# W3 (scratch/mcp_admin_api/plan.md §5.2): the endpoint table renders from #}
+{# # the urlconf via admin_endpoint_table() — paths and methods are the     #}
+{# # registered routes, never a hand-maintained list (drift-pinned).        #}
+<section id="admin-api" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">6 · Managing access via the admin API</h2>
+    </div>
+    <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <p>
+            Every management step above — minting, listing, adjusting tools,
+            revoking — is also callable over HTTP by an operator holding an
+            <strong class="text-ink">operator key</strong>: a dedicated
+            credential for a management surface under
+            <code>/api/mcp/admin/</code> that mirrors the Django admin
+            screens, for scripts and automation.
+        </p>
+        <div class="docs-note mb-3">
+            <strong>Not the client credential.</strong> An operator key is
+            neither the <code>mcp_</code> token a client connects with nor
+            the partner API-key header used by direct HTTP API callers —
+            those credentials are never accepted here. It authorizes
+            management actions only, on the endpoints below.
+        </div>
+        <div class="docs-snippet-label">Authorization header</div>
+        <div class="docs-snippet mb-3">Authorization: Bearer opk_YOUR_OPERATOR_KEY_HERE</div>
+        <p>
+            Operator keys are <strong class="text-ink">minted in the Django
+            admin only</strong> (Operator keys → Add). The raw key is shown
+            exactly once on the mint screen — that response is never stored
+            and never re-displayable, and the key cannot be recovered
+            afterwards. No API endpoint and no command can create one.
+        </p>
+        <p>
+            <strong class="text-ink">Two scopes.</strong>
+            <code>self</code> — for external service accounts: manage your
+            own tokens, list tools with reduced fields, read your own usage
+            rows. <code>staff</code> — for internal staff and automation:
+            manage every token, full tool fields, the global kill switch,
+            catalog resync (superuser), and the audit trail.
+        </p>
+        <p>
+            Minting over this API follows the admin rules with two notes
+            worth knowing before you script it:
+        </p>
+        <p>
+            • A <code>self</code>-scope mint receives <strong class="text-ink">only
+            the raw <code>mcp_</code> token</strong> — the paired partner key
+            is forwarded by the service when tools run, so clients never
+            need it. A <code>staff</code>-scope mint receives both raws.
+            Either way the response is one-time: the raws are shown exactly
+            once and can never be recovered.
+        </p>
+        <p>
+            • Mint is <strong class="text-ink">not idempotent</strong> — a
+            retry after a timeout creates a second live pair (cleanup is
+            revoke), and each service user may hold at most
+            <strong class="text-ink">3 active pairs</strong>; a fourth mint
+            is refused until one is revoked.
+        </p>
+        <p>
+            The table below is the full surface — rendered from the
+            platform's route registry, so it always matches what is served.
+        </p>
+    </div>
+    <div class="overflow-x-auto border-t border-line-subtle">
+        <table class="w-full text-sm-body">
+            <thead>
+                <tr class="bg-raised text-left">
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Method</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Endpoint</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Scope</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">What it does</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for entry in admin_endpoints %}
+                <tr class="tool-row align-top">
+                    <td class="px-4 py-2.5 whitespace-nowrap font-mono text-xs">{{ entry.methods }}</td>
+                    <td class="px-4 py-2.5 whitespace-nowrap"><code>{{ entry.path }}</code></td>
+                    <td class="px-4 py-2.5 whitespace-nowrap font-mono text-xs">{{ entry.scope }}</td>
+                    <td class="px-4 py-2.5 text-ink-secondary leading-relaxed">{{ entry.description }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
     </div>
 </section>
 </div>

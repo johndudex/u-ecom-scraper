@@ -441,7 +441,12 @@ def _load_spec_document():
 
 
 def _spec_operations(document):
-    """Yield (path, method, operationId, summary) for every spec operation."""
+    """Yield (path, method, operationId, summary, admin_plane) per operation.
+
+    ``admin_plane`` is the operation-level ``x-admin-plane`` flag (the MCP
+    admin management surface, /api/mcp/admin/* — plan §4 W3): marked
+    operations are management endpoints, NEVER MCP tools.
+    """
     for path, path_item in (document.get("paths") or {}).items():
         if not isinstance(path_item, dict):
             continue
@@ -453,6 +458,7 @@ def _spec_operations(document):
                     method,
                     operation["operationId"],
                     operation.get("summary") or "",
+                    bool(operation.get("x-admin-plane")),
                 )
 
 
@@ -471,12 +477,19 @@ def derive_partner_tools() -> dict:
         {"rows": [{name, operation_id, route, method, spec_summary}],
          "dispositioned_operations": [operationId, ...],
          "dispositioned_routes": [route, ...],
+         "admin_plane_operations": [operationId, ...],
          "drift": {"spec_operations_without_route": [...],
                    "routes_without_rows": [...]}}
 
     Identity fields only — the vetted presentation fields (description,
     is_mutating, enabled_by_default, caps) live on the SNAPSHOT, which the
     CI test pins against this derivation.
+
+    Operations marked ``x-admin-plane`` in the spec (the /api/mcp/admin/*
+    management surface) are skipped BEFORE disposition and route matching
+    and collected into ``admin_plane_operations`` — visible, never silent.
+    They are excluded from both drift lists by construction: they are not
+    partner API and can never seed an MCP tool.
     """
     # Lazy imports: the urlconf pulls views → tasks → celery; tests and the
     # seed command pay it, migrations never do.
@@ -491,10 +504,14 @@ def derive_partner_tools() -> dict:
     rows = []
     skipped_operations = []
     unrouted_operations = []
+    admin_plane_operations = []
     covered_routes = set()
-    for path, method, operation_id, summary in _spec_operations(
+    for path, method, operation_id, summary, admin_plane in _spec_operations(
         _load_spec_document()
     ):
+        if admin_plane:
+            admin_plane_operations.append(operation_id)
+            continue
         if operation_id in dispositioned_operations:
             skipped_operations.append(operation_id)
             continue
@@ -529,6 +546,7 @@ def derive_partner_tools() -> dict:
         "rows": sorted(rows, key=lambda r: r["name"]),
         "dispositioned_operations": sorted(skipped_operations),
         "dispositioned_routes": effective_dispositioned_routes,
+        "admin_plane_operations": sorted(admin_plane_operations),
         "drift": {
             "spec_operations_without_route": sorted(set(unrouted_operations)),
             "routes_without_rows": sorted(routes_without_rows),
