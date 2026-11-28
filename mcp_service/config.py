@@ -95,8 +95,13 @@ def _env_int(name: str, default: int) -> int:
 
 
 def load_settings() -> Settings:
-    secret = os.environ.get("MCP_SERVICE_SECRET", "")
-    dev_mode = os.environ.get("MCP_DEV", "") == "1"
+    # [deploy 2026-11-28, prod+staging outage] A leading space in a Railway
+    # variable box produced base_url ' http://…:8000' — httpx rejects the
+    # invalid URL, verify_token fail-closes to None, /health reports
+    # degraded. EVERY string env read strips whitespace so a stray space in
+    # any operator UI can never break the seam again.
+    secret = os.environ.get("MCP_SERVICE_SECRET", "").strip()
+    dev_mode = os.environ.get("MCP_DEV", "").strip() == "1"
 
     if not secret:
         raise SystemExit(
@@ -111,7 +116,7 @@ def load_settings() -> Settings:
             "explicitly allow local development."
         )
 
-    base_url = os.environ.get("DJANGO_BASE_URL", "http://django:8000").rstrip("/")
+    base_url = os.environ.get("DJANGO_BASE_URL", "http://django:8000").strip().rstrip("/")
 
     return Settings(
         service_port=_env_int("MCP_SERVICE_PORT", 8003),

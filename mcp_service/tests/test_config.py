@@ -32,8 +32,25 @@ def test_real_env_loads() -> None:
     assert settings.service_secret != config.DEV_SECRET_SENTINEL
     assert settings.django_base_url == os.environ.get(
         "DJANGO_BASE_URL", "http://django:8000"
-    )
+    ).strip().rstrip("/")
     assert settings.service_port == int(os.environ.get("MCP_SERVICE_PORT", "8003"))
+
+
+def test_env_whitespace_is_stripped() -> None:
+    """[deploy 2026-11-28, prod+staging outage] A leading space in a Railway
+    variable box made base_url ' http://…:8000' — httpx rejects the invalid
+    URL, verify_token fail-closes to None, /health reports degraded. Every
+    introspection failed while every manual curl (typed cleanly) worked.
+    String env reads MUST strip whitespace so a stray space can never break
+    the seam again."""
+    from mcp_service.tests.helpers import seam_secret as _ss
+
+    settings = reload_config_with({
+        "DJANGO_BASE_URL": "  http://django:8000/  ",
+        "MCP_SERVICE_SECRET": f"  {_ss()}  ",
+    })
+    assert settings.django_base_url == "http://django:8000"
+    assert settings.service_secret == _ss()
 
 
 def test_contract_bounds_hold() -> None:
