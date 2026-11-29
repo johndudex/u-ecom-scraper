@@ -170,7 +170,9 @@ class TestMcpDocsSections(TestCase):
         self.assertContains(resp, "claude mcp add -s user --transport http")
         self.assertContains(resp, "claude mcp list")
         self.assertContains(resp, "/mcp")
-        self.assertContains(resp, "claude mcp remove u-ecom-scraper")
+        # [critique pass supersession] remove now carries -s user to target
+        # the same scope the add used.
+        self.assertContains(resp, "claude mcp remove -s user u-ecom-scraper")
         self.assertContains(resp, "-s user")
 
     def test_tool_visibility_section_content(self):
@@ -236,6 +238,26 @@ class TestMcpDocsSections(TestCase):
         self.assertContains(resp, "In plain words")
         self.assertContains(resp, "Three mistakes everyone makes once")
         self.assertContains(resp, "As a user you do nothing")
+
+    def test_critique_pass_fixes(self):
+        resp = self.client.get(reverse("mcp_docs"))
+        # Dual-critique pass (beginner + accuracy): quickstart in TOC with
+        # install/start bridge + job-duration expectation; §2 names the
+        # enabled_skills field + starter set; WRITE legend; §5 honest cost
+        # semantics (convention not gate + the real mitigation) and both
+        # 409s named; §3 generic-client relabel + Desktop file path + SSE
+        # note; §7 rollout hedge.
+        self.assertContains(resp, 'href="#quickstart">Start here')
+        self.assertContains(resp, "install it from that link and run")
+        self.assertContains(resp, "roughly ten minutes to an hour")
+        self.assertContains(resp, "Enabled skills")
+        self.assertContains(resp, "safe starter set")
+        self.assertContains(resp, "changes things or spends credits")
+        self.assertContains(resp, "convention, not a hard gate")
+        self.assertContains(resp, "without <code>create_job</code>")
+        self.assertContains(resp, "duplicate_running_job")
+        self.assertContains(resp, "claude_desktop_config.json")
+        self.assertContains(resp, "SSE-framed")
 
     def test_second_pass_clarity_fixes(self):
         resp = self.client.get(reverse("mcp_docs"))

@@ -70,6 +70,7 @@
 <nav class="panel px-4 py-3 mb-6">
     <span class="text-xs-label font-semibold uppercase tracking-wide text-ink-muted">On this page</span>
     <div class="docs-toc flex flex-wrap gap-x-5 gap-y-1 mt-2 font-mono text-xs">
+        <a href="#quickstart">Start here · Quickstart</a>
         <a href="#overview">1 · What it is</a>
         <a href="#admin-walkthrough">2 · Admin: mint a token</a>
         <a href="#client-setup">3 · Client setup</a>
@@ -101,8 +102,10 @@
             <div class="docs-step-num">2</div>
             <div>
                 <p><strong class="text-ink">Connect your AI app once.</strong>
-                If you use Claude Code, run this in your terminal with your token
-                pasted in (other apps:
+                Easiest is <a class="text-accent" href="https://claude.com/claude-code" target="_blank" rel="noopener">Claude Code</a>
+                — if you don't have it, install it from that link and run
+                <code>claude</code> once to log in. Then run this in your
+                terminal with your token pasted in (other apps:
                 <a class="text-accent" href="#client-setup">section&nbsp;3</a>):</p>
                 <div class="docs-snippet mt-2 mb-2">claude mcp add -s user --transport http u-ecom-scraper {{ mcp_public_url }} \
   --header "Authorization: Bearer mcp_YOUR_TOKEN_HERE"</div>
@@ -112,7 +115,14 @@
             <div class="docs-step-num">3</div>
             <div>
                 <p><strong class="text-ink">Just ask — in normal English.</strong>
-                No commands, no code. Try:</p>
+                Start Claude Code by typing <code>claude</code>, then talk to
+                it like a person. No commands, no code. Try:</p>
+                <div class="docs-note mb-2">
+                    A scrape is a <strong>job</strong> that runs in the
+                    background for roughly ten minutes to an hour — nothing
+                    is broken while you wait. Ask "is my job done yet?" any
+                    time.
+                </div>
                 <p class="mb-1">• "Check if we've scraped example.com before"</p>
                 <p class="mb-1">• "Scrape these two product pages: …"</p>
                 <p>• "Is my job done yet? Show me what it found."</p>
@@ -196,9 +206,10 @@
             <div>
                 <p class="mb-1"><strong class="text-ink">Fill the form.</strong></p>
                 <p class="mb-1">• <strong class="text-ink">Name</strong> — a label for your records (shown in the token list).</p>
-                <p class="mb-1">• <strong class="text-ink">Service-account user</strong> — the platform account whose data this token can reach. Active, non-superuser accounts only; superuser-owned tokens are refused at mint.</p>
+                <p class="mb-1">• <strong class="text-ink">Service-account user</strong> — the platform account whose data this token can reach: the token sees that account's jobs and nothing else. Pick the account that owns the client's data (unsure? ask the platform owner); active, non-superuser accounts only.</p>
                 <p class="mb-1">• <strong class="text-ink">Expires at</strong> — optional. Leave it blank for a token that never expires; set a date and the token stops working after it.</p>
-                <p>• <strong class="text-ink">Enabled tools</strong> — the two-pane shuttle. Move tools between the boxes to choose exactly which tools this token may call (adjustable later).</p>
+                <p>• <strong class="text-ink">Enabled tools</strong> — the two-pane shuttle. A safe starter set: every read-only tool plus <code>create_job</code> if this user will start scrapes; leave the writing tools off for read-only clients (see <a class="text-accent" href="#tool-visibility">section&nbsp;4</a> for what each does — <span class="write-badge">WRITE</span> marks the ones that change things or spend credits).</p>
+                <p>• <strong class="text-ink">Enabled skills</strong> — the usage guides the token's users can load (section&nbsp;7). Leave the default (all) unless you want a minimal token.</p>
             </div>
         </div>
         <div class="docs-step">
@@ -273,7 +284,7 @@
             no terminal needed.
         </p>
 
-        <div class="docs-snippet-label mt-3">Claude Desktop / Claude Code — config file</div>
+        <div class="docs-snippet-label mt-3">Any MCP-capable app — config file (Claude Desktop, Cursor, VS Code, …)</div>
         <div class="docs-snippet mb-3">{
   "mcpServers": {
     "u-ecom-scraper": {
@@ -285,6 +296,12 @@
     }
   }
 }</div>
+        <p class="text-xs-body text-ink-muted mt-1 mb-0">
+            Claude Desktop: paste into <code>claude_desktop_config.json</code>
+            (Settings → Developer → Edit Config), then quit and reopen the
+            app. Other apps: their MCP/connectors settings take the same
+            URL + header pair.
+        </p>
 
         <div class="docs-snippet-label">Claude Code — one-liner</div>
         <div class="docs-snippet mb-3">claude mcp add -s user --transport http u-ecom-scraper {{ mcp_public_url }} \
@@ -311,7 +328,7 @@
         </p>
         <p>
             <strong>4 · Rotate.</strong> A stored header cannot be edited in
-            place — <code>claude mcp remove u-ecom-scraper</code>, then re-run
+            place — <code>claude mcp remove -s user u-ecom-scraper</code>, then re-run
             the add one-liner with the new raw token. Do this whenever a token
             is revoked or expires.
         </p>
@@ -330,8 +347,12 @@
             A 200 response completes the handshake: send the
             <code>notifications/initialized</code> notification, then
             <code>tools/list</code> to see your token's tools and
-            <code>tools/call</code> to invoke one. MCP client libraries do all of
-            this for you — the sketch is for bespoke integrations.
+            <code>tools/call</code> to invoke one. Two quirks worth knowing:
+            responses may arrive SSE-framed (an <code>event:</code>/<code>data:</code>
+            wrapper — strip it before JSON-parsing), and no session header
+            is needed — the server is stateless, one request is one call.
+            MCP client libraries do all of this for you — the sketch is for
+            bespoke integrations.
         </p>
     </div>
 </section>
@@ -341,7 +362,7 @@
 <section id="tool-visibility" class="panel mb-6">
     <div class="panel-header">
         <h2 class="text-md-heading font-semibold text-ink">4 · Tool visibility &amp; limits</h2>
-        <span class="font-mono text-xs text-ink-muted">{{ partner_tools|length }} active tools</span>
+        <span class="font-mono text-xs text-ink-muted">{{ partner_tools|length }} active tools · <span class="write-badge">WRITE</span> = changes things or spends credits</span>
     </div>
     <div class="p-4 docs-prose text-sm-body text-ink-secondary">
         <p>
@@ -360,9 +381,10 @@
             The table below is the live catalog this deployment currently serves —
             rendered from the platform's tool registry, so it always reflects what
             a fully-enabled token can call. If a tool you expected is missing
-            from your list, it is disabled on your token: ask your
-            administrator to enable it (section&nbsp;2, step&nbsp;4) — the
-            list updates on your next connection.
+            from your list, it is either disabled on your token (ask your
+            administrator — section&nbsp;2, step&nbsp;4) or temporarily
+            switched off platform-wide (your administrator can also see
+            that) — the list updates on your next connection.
         </p>
     </div>
     <div class="overflow-x-auto border-t border-line-subtle">
@@ -401,11 +423,16 @@
         </p>
         <p>
             <strong class="text-ink">What it costs.</strong>
-            Listing jobs, checking status, and reading output are free. Only
-            <em>running</em> a job uses platform credits — your assistant
-            will confirm with you before creating one. If something stays
-            broken, note the job id: it is the one number your administrator
-            needs to help you.
+            Listing jobs, checking status, and reading output are free.
+            Two actions use platform credits: <em>running a job</em> and the
+            optional <em>field-discovery</em> call. Assistants are
+            instructed to confirm before creating a job — that is a
+            convention, not a hard gate: if you are connecting an automated
+            client you do not fully trust, have its token minted
+            <strong class="text-ink">without <code>create_job</code>
+            enabled</strong> and it cannot spend anything. If something
+            stays broken, note the job id: it is the one number your
+            administrator needs to help you.
         </p>
         <p>
             <strong class="text-ink">Three mistakes everyone makes once.</strong>
@@ -413,9 +440,11 @@
             never be shown again; revoke and mint a new one. (2) Waiting for a
             status called "completed" — the success state is called
             <code>scraper_ready</code> (see below). (3) Resending a create
-            request on an error — read the message first: the two common
-            refusals mean different things, and one of them must never be
-            forced past without checking.
+            request on an error — read the message first:
+            <code>duplicate_running_job</code> means one is already running
+            (force never helps — poll the existing job instead), while
+            <code>site_already_processed</code> means it was scraped before
+            (force works, but only resend it deliberately).
         </p>
         <p>
             <strong class="text-ink">Job states.</strong>
@@ -538,8 +567,8 @@
                 {% for entry in admin_endpoints %}
                 <tr class="tool-row align-top">
                     <td class="px-4 py-2.5 whitespace-nowrap font-mono text-xs">{{ entry.methods }}</td>
-                    <td class="px-4 py-2.5 whitespace-nowrap"><code>{{ entry.path }}</code></td>
-                    <td class="px-4 py-2.5 whitespace-nowrap font-mono text-xs">{{ entry.scope }}</td>
+                    <td class="px-4 py-2.5 text-xs"><code class="break-all">{{ entry.path }}</code></td>
+                    <td class="px-4 py-2.5 font-mono text-xs">{{ entry.scope }}</td>
                     <td class="px-4 py-2.5 text-ink-secondary leading-relaxed">{{ entry.description }}</td>
                 </tr>
                 {% endfor %}
@@ -607,8 +636,9 @@
             public beta on the client side. In Claude Code it requires
             v2.1.331 or later with <code>/login</code> on a Pro, Max, or
             Ultra plan (on by default), or a Team/Enterprise plan once an
-            admin enables it; API-key logins do not receive them, and the
-            current beta requires one of the newer models. Other clients
+            admin enables it; API-key logins do not receive them yet (a rolling
+            rollout — check your client's release notes), and the current
+            beta requires one of the newer models. Other clients
             degrade gracefully as described above. Note that skills from
             servers you add yourself are not scanned by the client vendor —
             review what you connect to.
