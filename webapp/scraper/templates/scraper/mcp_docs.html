@@ -228,6 +228,32 @@
         <div class="docs-snippet mb-3">claude mcp add --transport http u-ecom-scraper {{ mcp_public_url }} \
   --header "Authorization: Bearer mcp_YOUR_TOKEN_HERE"</div>
 
+        <div class="docs-snippet-label mt-3">Claude Code — the full workflow</div>
+        <p class="mt-2">
+            <strong>1 · Add.</strong> Run the one-liner above in your terminal
+            from the project you want it in. Append <code>-s user</code> to
+            share the server across every project on your machine; by default
+            it is added to the current project only.
+        </p>
+        <p>
+            <strong>2 · Verify.</strong> Run <code>claude mcp list</code>, or
+            type <code>/mcp</code> inside a Claude Code session — the server
+            should report as connected. The tool list you see is exactly your
+            token's enabled tools, nothing more.
+        </p>
+        <p>
+            <strong>3 · Use it conversationally.</strong> Claude Code calls
+            the tools for you — just ask in plain language:
+            “list my three most recent jobs”, “scrape these two product URLs
+            on this site”, “fetch page 1 of the output for job 2085”.
+        </p>
+        <p>
+            <strong>4 · Rotate.</strong> A stored header cannot be edited in
+            place — <code>claude mcp remove u-ecom-scraper</code>, then re-run
+            the add one-liner with the new raw token. Do this whenever a token
+            is revoked or expires.
+        </p>
+
         <div class="docs-snippet-label">Generic HTTP MCP client — initialize handshake sketch</div>
         <div class="docs-snippet mb-3">curl -sS -X POST {{ mcp_public_url }} \
   -H "Authorization: Bearer mcp_YOUR_TOKEN_HERE" \
@@ -307,6 +333,19 @@
             Administrators view it in the Django admin under
             <em>Scraper → MCP Tool Calls</em>: read-only by design, with per-call
             status and latency. It stores no request or response content.
+        </p>
+        <p>
+            <strong class="text-ink">Job states.</strong>
+            Job-facing tools report the platform's three-state projection:
+            <code>inprogress</code> while queued, running, awaiting approval,
+            or transiently parked; <code>scraper_ready</code> the moment the
+            job <strong class="text-ink">completed successfully</strong> —
+            the scraper and its output are ready to fetch; <code>failed</code>
+            for every failure class (with a <code>failure</code> object
+            carrying the code). Poll until you see
+            <code>scraper_ready</code> or <code>failed</code>; the same
+            response includes <code>completed_at</code> and the precise
+            <code>internal_status</code> lifecycle value.
         </p>
         <p>
             <strong class="text-ink">401 Unauthorized.</strong>

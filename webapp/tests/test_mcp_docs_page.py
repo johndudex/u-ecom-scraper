@@ -14,6 +14,7 @@ amendment:
   5. an "MCP usage docs" link exists from the MCP token admin changelist.
   6. snippets carry PLACEHOLDER tokens only — never a real raw-token shape.
 """
+
 import re
 
 from django.conf import settings
@@ -97,6 +98,7 @@ def _docs_content(body: str) -> str:
     end = body.index(_CONTENT_END)
     return body[start:end]
 
+
 # The mint idiom's raw shape ("mcp_" + 43 urlsafe chars) — no real-looking
 # raw may ever ship inside a docs snippet.
 _RAW_MCP_RE = re.compile(r"\bmcp_[A-Za-z0-9_-]{43}\b")
@@ -157,6 +159,17 @@ class TestMcpDocsSections(TestCase):
         self.assertContains(resp, f"Bearer {TOKEN_PLACEHOLDER}")
         self.assertContains(resp, "initialize")
 
+    def test_claude_code_workflow_section_content(self):
+        resp = self.client.get(reverse("mcp_docs"))
+        # The add → verify → use → rotate loop for Claude Code clients
+        # (full workflow beyond the one-liner; real-client validated
+        # 2026-11-29). Rotation = remove + re-add (headers not editable).
+        self.assertContains(resp, "claude mcp add --transport http")
+        self.assertContains(resp, "claude mcp list")
+        self.assertContains(resp, "/mcp")
+        self.assertContains(resp, "claude mcp remove u-ecom-scraper")
+        self.assertContains(resp, "-s user")
+
     def test_tool_visibility_section_content(self):
         resp = self.client.get(reverse("mcp_docs"))
         # 2d — per-token visibility: disabled == nonexistent (by design) +
@@ -174,6 +187,18 @@ class TestMcpDocsSections(TestCase):
         self.assertContains(resp, "401")
         self.assertContains(resp, "read-only")
         self.assertContains(resp, "immediately")
+
+    def test_job_state_projection_documented(self):
+        resp = self.client.get(reverse("mcp_docs"))
+        # The 3-state partner projection (api/state.py): scraper_ready IS
+        # success — a client polling for "completed" would hang forever.
+        # Verified live 2026-11-29 (job 2085: state=scraper_ready with
+        # completed_at + internal_status=completed in the same payload).
+        self.assertContains(resp, "Job states")
+        self.assertContains(resp, "scraper_ready")
+        self.assertContains(resp, "inprogress")
+        self.assertContains(resp, "internal_status")
+        self.assertContains(resp, "completed_at")
 
     def test_connection_url_renders_from_setting(self):
         # Real state, not a hardcoded lie: the URL comes from
@@ -198,11 +223,15 @@ class TestMcpDocsCatalogFromDb(TestCase):
 
     def test_app_surface_and_deactivated_rows_do_not_render(self):
         McpTool.objects.create(
-            name="ci_app_tool", route="ci/app", description="CI app tool",
+            name="ci_app_tool",
+            route="ci/app",
+            description="CI app tool",
             source=McpTool.SOURCE_APP,
         )
         McpTool.objects.create(
-            name="ci_stale_tool", route="ci/stale", description="CI stale tool",
+            name="ci_stale_tool",
+            route="ci/stale",
+            description="CI stale tool",
             is_active=False,
         )
         resp = self.client.get(reverse("mcp_docs"))
