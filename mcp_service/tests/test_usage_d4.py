@@ -266,3 +266,139 @@ async def test_batches_never_exceed_the_seam_cap() -> None:
         pass
     assert [len(batch) for batch in posts] == [500, 100]
     assert sum(len(b) for b in posts) == 600
+
+
+# ── [mcp-skills W3] Skills/resources traffic — same rows, same closed set ─────
+# Additions only (contract §5 amendment 2026-11-29): skills/list →
+# __skills_list__; skills/get + resources/read of skill:// → skill:<name>
+# (URI collapsed to the skill segment); resources/list → __resources_list__.
+# resources/templates/list and notifications stay UNACCOUNTED (the named
+# disposition — asserted, not silent). Denial classes: served-but-hidden →
+# authz_denied; fabricated → tool_error (the SERVED_SKILLS mirror of the
+# CATALOG_META lookup in _classify_exception).
+
+_PV = "2026-07-28"
+
+
+def _skills_meta() -> dict:
+    return {
+        "_meta": {
+            "io.modelcontextprotocol/protocolVersion": _PV,
+            "io.modelcontextprotocol/clientCapabilities": {
+                "extensions": {"io.modelcontextprotocol/skills": {}}
+            },
+        }
+    }
+
+
+def _skill_tokens() -> dict:
+    from mcp_service.skills_provider import SERVED_SKILLS
+
+    return {
+        h.TOK_A: h.active_body(
+            42, ["get_job_status"], enabled_skills=sorted(SERVED_SKILLS)
+        ),
+        h.TOK_B: h.active_body(
+            43, ["get_job_status"], enabled_skills=["scraper-output-retrieval"]
+        ),
+    }
+
+
+async def _skill_rpc(client, msg_id, method, params, token):
+    return await client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json, text/event-stream",
+            "Mcp-Method": method,
+            "MCP-Protocol-Version": _PV,
+            "Mcp-Name": params.get("uri", ""),
+        },
+    )
+
+
+async def test_skills_traffic_rows_mirror_first() -> None:
+    hidden_uri = "skill://scraper-new-site-playbook/SKILL.md"
+    fab_uri = "skill://scraper-fabricated-x/SKILL.md"
+    async with h.test_server(_skill_tokens(), eager=True) as server:
+        async with server.client() as client:
+            await _skill_rpc(client, 1, "skills/list", _skills_meta(), h.TOK_A)
+            await _skill_rpc(
+                client, 2, "skills/get",
+                dict(_skills_meta(), uri=hidden_uri), h.TOK_A,
+            )
+            await _skill_rpc(
+                client, 3, "skills/get",
+                dict(_skills_meta(), uri=hidden_uri), h.TOK_B,
+            )
+            await _skill_rpc(
+                client, 4, "skills/get",
+                dict(_skills_meta(), uri=fab_uri), h.TOK_B,
+            )
+            await _skill_rpc(
+                client, 5, "resources/read",
+                dict(_skills_meta(), uri=hidden_uri), h.TOK_A,
+            )
+            await _skill_rpc(
+                client, 6, "resources/read",
+                dict(_skills_meta(), uri=hidden_uri), h.TOK_B,
+            )
+            await _skill_rpc(
+                client, 7, "resources/read",
+                dict(_skills_meta(), uri=fab_uri), h.TOK_B,
+            )
+            await _skill_rpc(client, 8, "resources/list", _skills_meta(), h.TOK_B)
+
+        rows = server.harness.usage_rows()
+        by_token = {(r["token_id"], r["tool"]): r for r in rows}
+        assert (42, "__skills_list__") in by_token
+        assert (42, "skill:scraper-new-site-playbook") in by_token
+        assert (43, "__resources_list__") in by_token
+        # Exactly ONE row per request — 8 requests, 8 rows, no double count
+        # with the generic on_request hook that fires for all of them.
+        assert len(rows) == 8, rows
+        # Denial classes: served-but-hidden → authz_denied; fabricated →
+        # tool_error (both the skills/get and resources/read paths).
+        assert by_token[(43, "skill:scraper-new-site-playbook")]["error_class"] == "authz_denied"
+        assert by_token[(43, "skill:scraper-fabricated-x")]["error_class"] == "tool_error"
+        assert by_token[(43, "skill:scraper-new-site-playbook")]["ok"] is False
+        assert by_token[(42, "skill:scraper-new-site-playbook")]["ok"] is True
+        # URI collapsed to the skill segment on the read path:
+        for row in rows:
+            assert "/" not in row["tool"], row
+        # Closed field set unchanged for the new row classes:
+        for row in rows:
+            assert set(row) == ROW_FIELDS, row
+
+
+async def test_templates_list_and_initialize_unaccounted() -> None:
+    async with h.test_server(_skill_tokens(), eager=True) as server:
+        async with server.client() as client:
+            await _skill_rpc(
+                client, 1, "resources/templates/list", _skills_meta(), h.TOK_A
+            )
+            await _skill_rpc(
+                client, 2, "resources/templates/list", _skills_meta(), h.TOK_A
+            )
+        rows = server.harness.usage_rows()
+        assert rows == [], rows  # the NAMED disposition, asserted not silent
+
+
+async def test_skills_rows_in_mirror_log_lines() -> None:
+    capture = _LogCapture()
+    logger = logging.getLogger("mcp.usage")
+    logger.addHandler(capture)
+    try:
+        async with h.test_server(_skill_tokens(), _status_handler, eager=True) as server:
+            async with server.client() as client:
+                await _skill_rpc(client, 1, "skills/list", _skills_meta(), h.TOK_A)
+    finally:
+        logger.removeHandler(capture)
+    mirror = [
+        json.loads(line)
+        for line in capture.records
+        if line.startswith("{") and "__skills_list__" in line
+    ]
+    assert mirror, capture.records
+    assert set(mirror[0]) == MIRROR_FIELDS

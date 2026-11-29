@@ -71,6 +71,23 @@ RATE_LIMITED = "tool_error:-32000"
 
 LIST_TOOL_ROW_NAME = "__list__"
 
+# [mcp-skills W3, contract §5 amendment] Skills/resources row sentinels:
+# skills/list → __skills_list__; skills/get and resources/read of a
+# skill:// URI → skill:<name> (the URI collapsed to the skill segment —
+# attribution at skill granularity, and the longest value,
+# "skill:scraper-troubleshooting-and-errors", fits tool's 64 chars);
+# resources/list → __resources_list__ (this wave makes it non-empty for the
+# first time — it is the enumeration channel any resources-capable client
+# can walk, so leaving it unaccounted would be an operator blind spot
+# bounded only by the token bucket).
+SKILLS_LIST_ROW_NAME = "__skills_list__"
+RESOURCES_LIST_ROW_NAME = "__resources_list__"
+SKILL_URI_PREFIX = "skill://"
+# The two extension methods accounted via the generic on_request hook
+# (FastMCP has no skills/*-specific hooks): STRICTLY keyed so nothing else
+# double-counts and initialize stays unaccounted (named disposition).
+SKILLS_METHODS = frozenset({"skills/list", "skills/get"})
+
 MIRROR_LOGGER = "mcp.usage"
 
 _logger = logging.getLogger(MIRROR_LOGGER)
@@ -169,6 +186,84 @@ class UsageAuditMiddleware(Middleware):
         await self._record_call(LIST_TOOL_ROW_NAME, started, "", context)
         return tools
 
+    # --- [mcp-skills W3] skills/resources hooks (contract §5 amendment) ------
+
+    async def on_request(self, context: MiddlewareContext, call_next):
+        """Account ``skills/list`` + ``skills/get`` via method dispatch.
+
+        ``on_request`` fires for EVERY post-auth request (initialize
+        included — the rate limiter rides the same property), so the
+        dispatch is STRICTLY keyed on the two extension method names:
+        everything else passes through untouched (tools/call, tools/list,
+        resources/* are accounted by their own specific hooks — keying here
+        would double-count; initialize and resources/templates/list stay
+        unaccounted, the named dispositions).
+        """
+        # Extension methods (skills/*) arrive as UNTYPED params dicts — not
+        # in the SDK's typed request union — with the method name on the
+        # CONTEXT (context.method); typed core models also carry .method.
+        # Read both shapes.
+        method = getattr(context, "method", None) or _message_field(
+            context.message, "method"
+        )
+        if method not in SKILLS_METHODS:
+            return await call_next(context)
+        if method == "skills/list":
+            row_name = SKILLS_LIST_ROW_NAME
+            skill_name = ""
+        else:  # skills/get — the row names the SKILL, not the raw URI.
+            skill_name = _skill_name_from_uri(
+                _message_field(context.message, "uri")
+            )
+            row_name = f"skill:{skill_name}" if skill_name else SKILLS_LIST_ROW_NAME
+        started = time.monotonic()
+        try:
+            result = await call_next(context)
+        except Exception as exc:
+            await self._record_call(
+                row_name, started, self._classify_skill_exception(skill_name, exc), context
+            )
+            raise
+        await self._record_call(row_name, started, "", context)
+        return result
+
+    async def on_read_resource(self, context: MiddlewareContext, call_next):
+        """Account ``resources/read`` of ``skill://`` URIs at skill
+        granularity (URI collapsed to the skill segment). Non-skill
+        resources pass through unaccounted — this server serves none today;
+        if one ever appears it joins the templates/list disposition class
+        until accounted deliberately."""
+        uri = str(getattr(context.message, "uri", "") or "")
+        if not uri.startswith(SKILL_URI_PREFIX):
+            return await call_next(context)
+        skill_name = _skill_name_from_uri(uri)
+        row_name = f"skill:{skill_name}" if skill_name else SKILLS_LIST_ROW_NAME
+        started = time.monotonic()
+        try:
+            result = await call_next(context)
+        except Exception as exc:
+            await self._record_call(
+                row_name, started, self._classify_skill_exception(skill_name, exc), context
+            )
+            raise
+        await self._record_call(row_name, started, "", context)
+        return result
+
+    async def on_list_resources(self, context: MiddlewareContext, call_next):
+        started = time.monotonic()
+        try:
+            resources = await call_next(context)
+        except Exception as exc:
+            await self._record_call(
+                RESOURCES_LIST_ROW_NAME,
+                started,
+                self._classify_exception(RESOURCES_LIST_ROW_NAME, exc),
+                context,
+            )
+            raise
+        await self._record_call(RESOURCES_LIST_ROW_NAME, started, "", context)
+        return resources
+
     # --- recording --------------------------------------------------------------
 
     async def record(self, row: dict[str, Any]) -> None:
@@ -235,6 +330,29 @@ class UsageAuditMiddleware(Middleware):
         if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
             return TIMEOUT
         return INTERNAL
+
+    def _classify_skill_exception(self, skill_name: str, exc: Exception) -> str:
+        """The _classify_exception CATALOG_META idiom, SERVED_SKILLS edition
+        (plan §4): on the skills surface the framework raises ONE error
+        shape for not-found (provider-omission: hidden and fabricated are
+        the same path), so the class is recovered from the NAME — a denial
+        for a served name is hidden-from-this-token (authz_denied), anything
+        else is fabricated (tool_error). Rate-limit rejections keep their
+        own class; timeouts on a served name classify as TIMEOUT (the
+        served-name rule applies to DENIALS, i.e. not-found errors)."""
+        from fastmcp.server.middleware.rate_limiting import RateLimitError
+
+        if isinstance(exc, RateLimitError):
+            return RATE_LIMITED
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError, UpstreamTimeoutError)):
+            return TIMEOUT
+        from .skills_provider import SERVED_SKILLS
+
+        if skill_name in SERVED_SKILLS:
+            not_found_shape = getattr(exc, "code", None)
+            if not_found_shape is None or int(not_found_shape) == -32602:
+                return AUTHZ_DENIED
+        return TOOL_ERROR
 
     # --- flushing -----------------------------------------------------------------
 
@@ -310,6 +428,23 @@ class UsageAuditMiddleware(Middleware):
             len(batch),
             reason,
         )
+
+
+def _message_field(message: object, field: str):
+    """Read ``field`` off a request message that is EITHER a typed SDK model
+    (core methods) or a plain dict (extension methods — skills/* are not in
+    the typed union). None when absent."""
+    if isinstance(message, dict):
+        return message.get(field)
+    return getattr(message, field, None)
+
+
+def _skill_name_from_uri(uri: object) -> str:
+    """``skill://<name>/SKILL.md`` → ``<name>`` (empty when malformed)."""
+    text = str(uri or "")
+    if not text.startswith(SKILL_URI_PREFIX):
+        return ""
+    return text[len(SKILL_URI_PREFIX) :].split("/", 1)[0]
 
 
 def _call_id(context: MiddlewareContext | None) -> str:
