@@ -73,6 +73,16 @@ def derive_expected_tool_names() -> set[str]:
             operation_id = operation["operationId"]
             if operation_id in DISPOSITIONED_OPERATION_IDS:
                 continue
+            # [repair 2026-11-29, mcp-skills W2 — PRE-EXISTING break, not a
+            # skills supersession] cd06801 added the 13 x-admin-plane
+            # management operations to the spec and decoupled the django-side
+            # derivation (webapp/scraper/mcp_catalog.py) but never this
+            # service-side twin; no service suite ran between that wave and
+            # this one, so the mount-derived derivation started failing the
+            # moment any rebuild ran it. Same idiom as the django side:
+            # admin-plane operations are management endpoints, NEVER tools.
+            if operation.get("x-admin-plane"):
+                continue
             if _normalize_spec_path(path) not in route_shapes:
                 unrouted.append(operation_id)
                 continue
