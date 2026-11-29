@@ -145,6 +145,12 @@ class DjangoTokenVerifier(TokenVerifier):
                 claims={
                     "token_id": body["token_id"],
                     "enabled_tools": list(body.get("enabled_tools") or []),
+                    # [mcp-skills W2, contract §3 amendment] 7th key, mapped
+                    # verbatim like enabled_tools; absent on pre-amendment
+                    # seam bodies -> [] -> provider fail-closed (deploy-skew
+                    # safe in BOTH directions: an old service simply ignores
+                    # the extra key).
+                    "enabled_skills": list(body.get("enabled_skills") or []),
                     "upstream_api_key": body.get("upstream_api_key"),
                     "expires_at": body.get("expires_at"),
                 },

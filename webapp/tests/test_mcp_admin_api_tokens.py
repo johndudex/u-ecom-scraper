@@ -258,11 +258,14 @@ class TestMint(_AdminPlaneCase):
         body = resp.json()
         # Decision 5: self body carries ONLY the mcp_ raw — no pk_-shaped
         # string anywhere in the body, and no raw_paired_key key.
+        # [SUPERSESSION mcp-skills W2, flagged in
+        # scratch/mcp_skills/guardian_ledger.md] mint 8 -> 9 keys: the body
+        # gains `enabled_skills` (mint-parity echo, consistency F7).
         self.assertEqual(
             set(body),
             {
                 "id", "prefix", "name", "service_user", "expires_at",
-                "enabled_tools", "raw_token", "note",
+                "enabled_tools", "enabled_skills", "raw_token", "note",
             },
         )
         self.assertEqual(body["service_user"], owner.pk, "user FORCED to owner")
@@ -731,9 +734,13 @@ class TestTokensListDetail(_AdminPlaneCase):
         resp = self._get(f"{TOKENS_URL}{self.t_own.pk}/", self.raw_self)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
+        # [SUPERSESSION mcp-skills W2, flagged in
+        # scratch/mcp_skills/guardian_ledger.md] detail key set gains
+        # `enabled_skills` (token_patch returns this builder, so PATCH of
+        # skills must echo it — consistency F1/F7).
         self.assertEqual(
             set(body),
-            _ROW_KEYS_SELF | {"enabled_tools"},
+            _ROW_KEYS_SELF | {"enabled_tools", "enabled_skills"},
             "self detail omits created_by too",
         )
         self.assertEqual(

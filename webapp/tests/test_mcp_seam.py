@@ -7,7 +7,8 @@ and test 32 fails until ``purge_retention`` carries the McpToolCall sweep.
 
 Wire shapes are pinned against ``scratch/mcp/plan_contract.md`` (NORMATIVE):
 §1 (``X-MCP-Service-Secret``, fail-closed empty, 403-not-401, source guard),
-§3 (always-200 introspect, byte-identical inactive, exact six-key response),
+§3 (always-200 introspect, byte-identical inactive, exact seven-key response
+— [SUPERSESSION mcp-skills W2] six before the dated §3 amendment),
 §5 (usage batch envelope, closed row field set, 500-row cap), §7 (status
 table).
 
@@ -136,8 +137,11 @@ class TestIntrospectShape(SeamTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp["Content-Type"], "application/json")
         body = resp.json()
-        # Key set EXACTLY the contract §3 six keys — no `tools`, no `scope`,
+        # Key set EXACTLY the contract §3 keys — no `tools`, no `scope`,
         # no `revoked` (an oracle on an inactive body).
+        # [SUPERSESSION mcp-skills W2, flagged in
+        # scratch/mcp_skills/guardian_ledger.md] six -> SEVEN keys: the
+        # dated §3 amendment adds `enabled_skills` (sorted ∩ manifest).
         self.assertEqual(
             set(body),
             {
@@ -145,6 +149,7 @@ class TestIntrospectShape(SeamTestCase):
                 "token_id",
                 "client_id",
                 "enabled_tools",
+                "enabled_skills",
                 "upstream_api_key",
                 "expires_at",
             },

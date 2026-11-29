@@ -35,6 +35,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from ..mcp_pairing import InvalidToken, PairingKeyNotConfigured, decrypt_paired_secret
+from ..mcp_skills import SKILLS_MANIFEST
 from ..models import McpToken, McpToolCall
 
 SEAM_SECRET_HEADER = "X-MCP-Service-Secret"
@@ -202,6 +203,15 @@ def introspect(request: HttpRequest) -> JsonResponse:
                 token.enabled_tools.filter(is_active=True).values_list(
                     "name", flat=True
                 )
+            ),
+            # [mcp-skills W2, contract §3 amendment] 7th key: sorted ∩
+            # frozen manifest — stale names drop silently (the same
+            # degradation stale enabled_tools names have service-side).
+            # The service maps it verbatim into claims; the provider
+            # intersects again with the served filesystem. Absent on
+            # pre-amendment bodies -> [] -> zero skills (fail-closed).
+            "enabled_skills": sorted(
+                set(token.enabled_skills or []) & set(SKILLS_MANIFEST)
             ),
             "upstream_api_key": upstream_api_key,
             "expires_at": _iso_utc(token.expires_at) if token.expires_at else None,

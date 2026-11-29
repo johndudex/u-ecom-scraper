@@ -6,6 +6,8 @@ from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models
 
+from .mcp_skills import full_skill_set
+
 
 def _site_type_choices():
     try:
@@ -857,6 +859,21 @@ class McpToken(models.Model):
         blank=True,
         related_name="tokens",
         help_text="Per-token tool enablement (requirement 1.2).",
+    )
+    # [mcp-skills W2, W0 decision 1 (b1)] Per-token skill visibility. The
+    # served truth is the mcp_service FILESYSTEM (other container) — this is
+    # the claim source the seam intersects with the frozen manifest
+    # (scraper.mcp_skills). JSONField, not a through-model: 5 static names
+    # need no seed/resync apparatus (plan §2 b2 rejection). Default-ON:
+    # migration 0058's AddField applied the full set to EVERY row
+    # deliberately — revoked rows carry it INERT (revoked is terminal), an
+    # expired-then-extended token reactivates FULL (the decided posture).
+    enabled_skills = models.JSONField(
+        default=full_skill_set,
+        blank=True,
+        help_text="Skill names enabled for this token (validated against "
+        "the frozen SKILLS_MANIFEST; stale names degrade to invisible at "
+        "the service-side intersection, never an error).",
     )
 
     class Meta:

@@ -39,13 +39,29 @@ INTROSPECT_PATH = "/api/mcp/introspect/"
 USAGE_PATH = "/api/mcp/usage/"
 
 
-def active_body(token_id: int, enabled_tools: list[str]) -> dict[str, Any]:
-    """Contract §3 active body, canned per token."""
+def active_body(
+    token_id: int,
+    enabled_tools: list[str],
+    enabled_skills: list[str] | None = None,
+) -> dict[str, Any]:
+    """Contract §3 active body, canned per token.
+
+    [SUPERSESSION mcp-skills W2, flagged in scratch/mcp_skills/guardian_ledger.md]
+    ``enabled_skills`` (7th key, contract §3 amendment): optional, defaults to
+    the FULL served set — mirroring the django-side default-ON mint posture,
+    so pre-skills fixtures keep behaving exactly as before the claim existed
+    (the service maps only named keys and ignored it before the amendment).
+    """
+    if enabled_skills is None:
+        from mcp_service.skills_provider import SERVED_SKILLS
+
+        enabled_skills = sorted(SERVED_SKILLS)
     return {
         "active": True,
         "token_id": token_id,
         "client_id": f"fixture-{token_id}",
         "enabled_tools": sorted(enabled_tools),
+        "enabled_skills": sorted(enabled_skills),
         "upstream_api_key": UPSTREAM_KEY,
         "expires_at": None,
     }

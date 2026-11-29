@@ -483,6 +483,34 @@ class McpTokenAddForm(forms.ModelForm):
         return cleaned
 
 
+class McpTokenAdminForm(forms.ModelForm):
+    """[mcp-skills W2] Checkbox shuttle over the frozen manifest — the
+    enabled_tools UX for the skills plane. Pre-checks EVERYTHING on add
+    (the default-ON mint posture, W0 decision 1); existing rows keep their
+    stored set (migration 0058 backfilled full). Stale stored names simply
+    don't render as choices and drop on the next save — the same silent
+    degradation the seam/service intersections apply."""
+
+    class Meta:
+        model = McpToken
+        fields = ["name", "expires_at", "enabled_tools", "enabled_skills"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from .mcp_skills import SKILLS_MANIFEST, full_skill_set
+
+        self.fields["enabled_skills"] = forms.MultipleChoiceField(
+            choices=[(name, name) for name in sorted(SKILLS_MANIFEST)],
+            widget=forms.CheckboxSelectMultiple,
+            required=False,
+            help_text="Skills visible to this token (server-side skills "
+            "surface); unchecked names are invisible to the token, never an "
+            "error.",
+        )
+        if not self.instance.pk:
+            self.initial["enabled_skills"] = full_skill_set()
+
+
 @admin.register(McpToken)
 class McpTokenAdmin(admin.ModelAdmin):
     """Mint + lifecycle (plan §3.2). Deletion is OFF — revoke is the
@@ -515,10 +543,11 @@ class McpTokenAdmin(admin.ModelAdmin):
         "revoked_at",
     )
     actions = ("revoke_selected",)
+    form = McpTokenAdminForm
     # Change surface: NEVER api_key / paired_key_secret (contract §4 — the
     # upstream key never appears in the admin, not even as a reference).
     fieldsets = (
-        (None, {"fields": ("name", "expires_at", "enabled_tools")}),
+        (None, {"fields": ("name", "expires_at", "enabled_tools", "enabled_skills")}),
         (
             "Minted (read-only)",
             {
@@ -534,7 +563,18 @@ class McpTokenAdmin(admin.ModelAdmin):
         ),
     )
     add_fieldsets = (
-        (None, {"fields": ("name", "expires_at", "enabled_tools", "service_user")}),
+        (
+            None,
+            {
+                "fields": (
+                    "name",
+                    "expires_at",
+                    "enabled_tools",
+                    "enabled_skills",
+                    "service_user",
+                )
+            },
+        ),
     )
 
     @admin.display(boolean=True, description="Active")

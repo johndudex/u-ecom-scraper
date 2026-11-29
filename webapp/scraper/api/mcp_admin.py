@@ -57,6 +57,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from .. import mcp_pairing
+from ..mcp_skills import SKILLS_MANIFEST, full_skill_set
 from ..models import (
     ApiKey,
     McpAdminAudit,
@@ -516,6 +517,12 @@ def _token_detail_response(request, token) -> JsonResponse:
     body["enabled_tools"] = sorted(
         token.enabled_tools.values_list("name", flat=True)
     )
+    # [mcp-skills W2] Detail (and therefore PATCH, which returns this
+    # builder) carries the EFFECTIVE set — sorted ∩ manifest, the same
+    # projection the seam emits; list rows stay without the key (§2 scoping).
+    body["enabled_skills"] = sorted(
+        set(token.enabled_skills or []) & set(SKILLS_MANIFEST)
+    )
     return JsonResponse(body)
 
 
@@ -553,6 +560,30 @@ def _resolve_enabled_tools(body: dict):
             {"unknown_tools": unknown},
         )
     return tools, True
+
+
+def _resolve_enabled_skills(body: dict):
+    """enabled_skills names → validated list. Returns (names, explicit) where
+    explicit=False means "omitted → default-all" (the W0 b1 default-ON mint
+    posture). Unknown names → 422 listing offenders — the exact
+    ``_resolve_enabled_tools`` idiom (consistency F7); silent storage would
+    persist names the frozen manifest rejects into invisible state."""
+    names = body.get("enabled_skills")
+    if names is None:
+        return None, False
+    if not isinstance(names, list) or any(
+        not isinstance(n, str) for n in names
+    ):
+        raise validation_failed_admin(
+            "enabled_skills must be a list of skill names."
+        )
+    unknown = sorted(set(names) - set(SKILLS_MANIFEST))
+    if unknown:
+        raise validation_failed_admin(
+            "Unknown skill name(s): " + ", ".join(unknown),
+            {"unknown_skills": unknown},
+        )
+    return sorted(set(names)), True
 
 
 def _parse_name(body: dict) -> str:
@@ -603,6 +634,7 @@ def _mint(request: HttpRequest, staff: bool):
     name = _parse_name(body)
     expires_at = _parse_expires(body.get("expires_at"))
     tools, _explicit = _resolve_enabled_tools(body)
+    skills, _skills_explicit = _resolve_enabled_skills(body)
 
     # service_user: FORCED to owner for self (foreign → 403 — the caller is
     # authenticated, no oracle concern); REQUIRED for staff (consistency F6)
@@ -669,6 +701,9 @@ def _mint(request: HttpRequest, staff: bool):
             paired_key_secret=cipher,
             created_by=owner,
             expires_at=expires_at,
+            # [mcp-skills W2] default-ON: omitted → the full frozen manifest
+            # (W0 decision 1); explicit list validated by _resolve_enabled_skills.
+            enabled_skills=skills if skills is not None else full_skill_set(),
         )
         if tools is None:
             token.enabled_tools.set(
@@ -681,7 +716,8 @@ def _mint(request: HttpRequest, staff: bool):
             McpAdminAudit.ACTION_MINT_TOKEN,
             f"mcp_token:{token.pk}",
             f"name={name or '(unnamed)'}; "
-            f"enabled_tools={token.enabled_tools.count()}",
+            f"enabled_tools={token.enabled_tools.count()}; "
+            f"enabled_skills={len(token.enabled_skills)}",
         )
 
     payload = {
@@ -693,6 +729,10 @@ def _mint(request: HttpRequest, staff: bool):
         "enabled_tools": sorted(
             token.enabled_tools.values_list("name", flat=True)
         ),
+        # [mcp-skills W2, consistency F7] mint parity: the 201 body echoes
+        # the effective set (LIST rows deliberately do NOT carry it — §2
+        # scoping keeps _ROW_KEYS_* pins green).
+        "enabled_skills": sorted(set(token.enabled_skills) & set(SKILLS_MANIFEST)),
         "raw_token": raw_token,
         "note": (
             "Store this token now — it is shown ONCE and cannot be recovered. "
@@ -793,8 +833,16 @@ def token_patch(request: HttpRequest, token_id: int) -> JsonResponse:
     tools, explicit = _resolve_enabled_tools(body)
     if explicit:
         changed.append("enabled_tools")
+    # [mcp-skills W2] allowlist gains enabled_skills (unknown TOP-LEVEL keys
+    # still silently ignored — consistency F7; unknown NAMES 422 above).
+    # JSONField: a plain attribute write inside the same save() as
+    # name/expires_at; a skills-only patch saves alone.
+    skills, skills_explicit = _resolve_enabled_skills(body)
+    if skills_explicit:
+        changed.append("enabled_skills")
+        token.enabled_skills = skills
 
-    if "name" in changed or "expires_at" in changed:
+    if "name" in changed or "expires_at" in changed or skills_explicit:
         token.save()
     if explicit:
         token.enabled_tools.set(tools)

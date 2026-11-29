@@ -86,6 +86,7 @@ def build_mcp_stack(
     switch); ``False`` adds none at all. Tool registration happens via
     ``tools.register_tools`` (17 tools, component ``auth=`` per-token
     visibility)."""
+    from .skills_provider import TokenSkillCatalogProvider
     from .tools import register_tools
 
     mcp = FastMCP(
@@ -94,6 +95,10 @@ def build_mcp_stack(
         # Unexpected exceptions must not leak URLs/tracebacks to clients (arch
         # §4.2); explicit ToolErrors keep their (client-safe) messages.
         mask_error_details=True,
+        # [mcp-skills W2] Per-token skills: plain provider registration
+        # auto-registers the Skills extension (skills/list + skills/get +
+        # skill:// resources) — no SkillsExtension wrapper, no lifespan step.
+        providers=[TokenSkillCatalogProvider()],
     )
     if usage_middleware is not None:
         mcp.add_middleware(usage_middleware)  # 1st added = OUTERMOST (arch §5)

@@ -427,6 +427,13 @@ services:
       # hardcoded name list that can drift). Not needed in a prod image.
       - ./docs/specs:/spec:ro
       - ./webapp/scraper/api/urls.py:/urls.py:ro
+      # [mcp-skills W2] The same pattern for the skills manifest: the
+      # service-side drift suite derives the EXPECTED (name, description)
+      # pairs from the django frozen manifest, so description drift fails a
+      # REAL cross-container test instead of two blind local pins
+      # (consistency F2). Local-only like the two above — no prod-image
+      # change.
+      - ./webapp/scraper/mcp_skills.py:/mcp_skills_django.py:ro
     depends_on:
       # service_started, NOT service_healthy: the designed behavior when
       # django is down is serve /health + fail-closed 401s — blocking start
