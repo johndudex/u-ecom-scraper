@@ -165,7 +165,9 @@ class TestMcpDocsSections(TestCase):
         # The add → verify → use → rotate loop for Claude Code clients
         # (full workflow beyond the one-liner; real-client validated
         # 2026-11-29). Rotation = remove + re-add (headers not editable).
-        self.assertContains(resp, "claude mcp add --transport http")
+        # [clarity pass 2 supersession] one-liner harmonized with the
+        # quickstart (both carry -s user; the bare form no longer appears).
+        self.assertContains(resp, "claude mcp add -s user --transport http")
         self.assertContains(resp, "claude mcp list")
         self.assertContains(resp, "/mcp")
         self.assertContains(resp, "claude mcp remove u-ecom-scraper")
@@ -234,6 +236,23 @@ class TestMcpDocsSections(TestCase):
         self.assertContains(resp, "In plain words")
         self.assertContains(resp, "Three mistakes everyone makes once")
         self.assertContains(resp, "As a user you do nothing")
+
+    def test_second_pass_clarity_fixes(self):
+        resp = self.client.get(reverse("mcp_docs"))
+        # Pass 2: harmonized one-liner (quickstart == §3, both -s user),
+        # what-Claude-Code-is pointer, missing-tool → ask-admin path,
+        # cost expectations, §6 skip gate.
+        body = resp.content.decode()
+        # Exactly ONE spelling of the add command across the whole page.
+        self.assertEqual(body.count("claude mcp add -s user --transport http"), 2)
+        self.assertNotIn(
+            "claude mcp add --transport http",
+            body.replace("claude mcp add -s user --transport http", ""),
+        )
+        self.assertContains(resp, "What is Claude Code?")
+        self.assertContains(resp, "ask your")
+        self.assertContains(resp, "What it costs")
+        self.assertContains(resp, "Optional section")
 
     def test_connection_url_renders_from_setting(self):
         # Real state, not a hardcoded lie: the URL comes from

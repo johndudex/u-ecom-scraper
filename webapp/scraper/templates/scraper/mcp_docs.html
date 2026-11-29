@@ -263,6 +263,15 @@
             the one-time mint screen. The token always travels in the
             <code>Authorization: Bearer</code> header, never in the URL or body.
         </p>
+        <p>
+            <strong class="text-ink">What is Claude Code?</strong>
+            Anthropic's terminal app — the easiest client to start with. If you
+            don't have it, install it from
+            <a class="text-accent" href="https://claude.com/claude-code" target="_blank" rel="noopener">claude.com/claude-code</a>
+            and run <code>claude</code> once to log in. Claude Desktop users:
+            the config-file snippet below goes into your settings instead —
+            no terminal needed.
+        </p>
 
         <div class="docs-snippet-label mt-3">Claude Desktop / Claude Code — config file</div>
         <div class="docs-snippet mb-3">{
@@ -278,15 +287,15 @@
 }</div>
 
         <div class="docs-snippet-label">Claude Code — one-liner</div>
-        <div class="docs-snippet mb-3">claude mcp add --transport http u-ecom-scraper {{ mcp_public_url }} \
+        <div class="docs-snippet mb-3">claude mcp add -s user --transport http u-ecom-scraper {{ mcp_public_url }} \
   --header "Authorization: Bearer mcp_YOUR_TOKEN_HERE"</div>
 
         <div class="docs-snippet-label mt-3">Claude Code — the full workflow</div>
         <p class="mt-2">
-            <strong>1 · Add.</strong> Run the one-liner above in your terminal
-            from the project you want it in. Append <code>-s user</code> to
-            share the server across every project on your machine; by default
-            it is added to the current project only.
+            <strong>1 · Add.</strong> Run the one-liner above in your
+            terminal — <code>-s user</code> makes it available in every
+            project on your machine, which is what most people want. Drop
+            that flag to add it to the current project only.
         </p>
         <p>
             <strong>2 · Verify.</strong> Run <code>claude mcp list</code>, or
@@ -350,7 +359,10 @@
         <p>
             The table below is the live catalog this deployment currently serves —
             rendered from the platform's tool registry, so it always reflects what
-            a fully-enabled token can call.
+            a fully-enabled token can call. If a tool you expected is missing
+            from your list, it is disabled on your token: ask your
+            administrator to enable it (section&nbsp;2, step&nbsp;4) — the
+            list updates on your next connection.
         </p>
     </div>
     <div class="overflow-x-auto border-t border-line-subtle">
@@ -386,6 +398,14 @@
             Administrators view it in the Django admin under
             <em>Scraper → MCP Tool Calls</em>: read-only by design, with per-call
             status and latency. It stores no request or response content.
+        </p>
+        <p>
+            <strong class="text-ink">What it costs.</strong>
+            Listing jobs, checking status, and reading output are free. Only
+            <em>running</em> a job uses platform credits — your assistant
+            will confirm with you before creating one. If something stays
+            broken, note the job id: it is the one number your administrator
+            needs to help you.
         </p>
         <p>
             <strong class="text-ink">Three mistakes everyone makes once.</strong>
@@ -442,6 +462,12 @@
         <h2 class="text-md-heading font-semibold text-ink">6 · Managing access via the admin API</h2>
     </div>
     <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <div class="docs-note mb-3">
+            <strong>Optional section.</strong> This part is for people
+            automating with scripts or building tooling. If you connect from
+            an AI app and use the admin screens, you can stop reading here —
+            everything above already covers you.
+        </div>
         <p>
             Every management step above — minting, listing, adjusting tools,
             revoking — is also callable over HTTP by an operator holding an
