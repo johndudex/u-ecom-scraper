@@ -88,6 +88,12 @@ _PORT_RE = re.compile(r"(?<![\w./])\d{4,5}(?![\w./])")
 
 ACCEPT_HEADERS = {"Accept": "application/json, text/event-stream"}
 
+# [mcp-skills W4] The ONE structural mask re-declared from suite 5 (the
+# runner imports no test package): the JSON-RPC error CODE field
+# ("code":-32602) is protocol-required on every error body — structure,
+# not prose. Applied to the skills denial surfaces before the port scan.
+_JSONRPC_CODE_RE = re.compile(r'"code":\s*-?\d+')
+
 
 def _env(name: str, *, required: bool = True) -> str:
     value = os.environ.get(name, "")
@@ -372,6 +378,159 @@ async def main() -> int:
     }
     check(health.status_code == 200, "service /health not 200 during run")
 
+    # --- 3c. [mcp-skills W4] the skills surface: per-token subsets ----------
+    # Real Client + SkillsClientExtension; two tokens with DISJOINT skill
+    # sets (the seeder mints them that way) so cross-read denial is proven
+    # in BOTH directions on one running server.
+    from fastmcp.skills.client import SkillsClientExtension
+
+    skills_a = [s for s in _env("MCP_E2E_SKILLS_A", required=False).split(",") if s]
+    skills_b = [s for s in _env("MCP_E2E_SKILLS_B", required=False).split(",") if s]
+    hidden_for_b = skills_a[0] if skills_a else ""
+    hidden_for_a = skills_b[0] if skills_b else ""
+    skills_block: dict[str, Any] = {}
+    exts = [SkillsClientExtension()]
+    async with (
+        Client(base, auth=raw_a, extensions=exts) as sa,
+        Client(base, auth=raw_b, extensions=exts) as sb,
+    ):
+        inter: list[dict[str, Any]] = []
+        listed_a1 = await sa.list_skills()
+        ledger.add("A", "__skills_list__")
+        inter.append({"token": "A", "count": len(listed_a1)})
+        listed_b1 = await sb.list_skills()
+        ledger.add("B", "__skills_list__")
+        inter.append({"token": "B", "count": len(listed_b1)})
+        listed_a2 = await sa.list_skills()
+        ledger.add("A", "__skills_list__")
+        listed_b2 = await sb.list_skills()
+        ledger.add("B", "__skills_list__")
+        inter.append({"token": "A", "count": len(listed_a2)})
+        inter.append({"token": "B", "count": len(listed_b2)})
+        names_sa = sorted(
+            s.frontmatter.root["name"]
+            if hasattr(s.frontmatter, "root") else s.frontmatter["name"]
+            for s in listed_a1
+        )
+        names_sb = sorted(
+            s.frontmatter.root["name"]
+            if hasattr(s.frontmatter, "root") else s.frontmatter["name"]
+            for s in listed_b1
+        )
+
+        # read_skill for an OWN skill: the client verifies size + digest of
+        # every file against the manifest (digest verification is the
+        # client's job per the spec — its success is the proof here).
+        read_ok_len = 0
+        try:
+            # read_skill verifies EVERY file's size + SHA-256 digest against
+            # the manifest (client-side, per the spec) — its clean return IS
+            # the digest verification; the body rides files["SKILL.md"].
+            doc = await sa.read_skill(f"skill://{names_sa[0]}/SKILL.md")
+            read_ok_len = len(doc.files.get("SKILL.md") or b"")
+        except Exception as exc:  # noqa: BLE001
+            skills_block["read_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        # read_skill composes TWO accounted requests (skills/get for the
+        # manifest + resources/read of the file) — both are rows, both are
+        # ledgered (equality is per accounted request).
+        ledger.add("A", f"skill:{names_sa[0]}")
+        ledger.add("A", f"skill:{names_sa[0]}")
+
+        # Cross-read denials, both directions (disjoint sets):
+        denial_b = denial_a = None
+        try:
+            await sb.get_skill(f"skill://{hidden_for_b}/SKILL.md")
+            failures.append("token B read a skill outside its set (LEAK)")
+        except Exception as exc:  # noqa: BLE001
+            denial_b = f"{type(exc).__name__}: {exc}"[:200]
+        ledger.add("B", f"skill:{hidden_for_b}")
+        try:
+            await sa.get_skill(f"skill://{hidden_for_a}/SKILL.md")
+            failures.append("token A read a skill outside its set (LEAK)")
+        except Exception as exc:  # noqa: BLE001
+            denial_a = f"{type(exc).__name__}: {exc}"[:200]
+        ledger.add("A", f"skill:{hidden_for_a}")
+
+    skills_block.update(
+        {
+            "interleaved": inter,
+            "token_a_names": names_sa,
+            "token_b_names": names_sb,
+            "sets_disjoint": not (set(names_sa) & set(names_sb)),
+            "cross_read_denial_b": denial_b,
+            "cross_read_denial_a": denial_a,
+            "read_skill_ok_chars": read_ok_len,
+        }
+    )
+    transcript["skills"] = skills_block
+    check(bool(skills_a) and bool(skills_b), "skills e2e env subsets not set")
+    check(
+        names_sa == sorted(skills_a) and names_sb == sorted(skills_b),
+        f"skills subsets wrong: A={names_sa} B={names_sb}",
+    )
+    check(
+        [e["count"] for e in inter]
+        == [len(skills_a), len(skills_b), len(skills_a), len(skills_b)],
+        f"interleaved skills lists drifted: {inter}",
+    )
+    check(
+        not (set(names_sa) & set(names_sb)),
+        f"skill sets not disjoint: {set(names_sa) & set(names_sb)}",
+    )
+    check(denial_b is not None and denial_a is not None, "cross-read denial missing")
+    check(read_ok_len > 0, f"read_skill returned empty: {skills_block}")
+
+    # --- 3d. [mcp-skills W4] byte-identity on skills/get (raw, modern) ------
+    skills_denial_bodies: dict[str, str] = {}
+    async with httpx.AsyncClient(
+        base_url=base.rsplit("/mcp", 1)[0], timeout=30.0
+    ) as raw:
+        meta = {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": PROTOCOL_PIN,
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "extensions": {"io.modelcontextprotocol/skills": {}}
+                },
+            }
+        }
+
+        async def skill_rpc(msg_id: int, uri: str, token: str) -> Any:
+            return await raw.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0", "id": msg_id,
+                    "method": "skills/get", "params": dict(meta, uri=uri),
+                },
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    **ACCEPT_HEADERS,
+                    "Mcp-Method": "skills/get",
+                    "MCP-Protocol-Version": PROTOCOL_PIN,
+                    "Mcp-Name": uri,
+                },
+            )
+
+        sk_hidden = await skill_rpc(1, f"skill://{hidden_for_b}/SKILL.md", raw_b)
+        ledger.add("B", f"skill:{hidden_for_b}")
+        sk_fab = await skill_rpc(
+            1, "skill://scraper-e2e-fabricated/SKILL.md", raw_b
+        )
+        ledger.add("B", "skill:scraper-e2e-fabricated")
+    skills_denial_bodies["hidden"] = sk_hidden.text
+    skills_denial_bodies["fabricated"] = sk_fab.text
+    transcript["skills"]["get_denial_byte_identical"] = (
+        sk_hidden.content.replace(
+            f"skill://{hidden_for_b}/".encode(), b"skill://scraper-e2e-fabricated/"
+        )
+        == sk_fab.content
+    )
+    transcript["skills"]["get_denial_status"] = sk_hidden.status_code
+    check(
+        transcript["skills"]["get_denial_byte_identical"],
+        f"skills/get existence oracle: hidden={sk_hidden.text!r} fab={sk_fab.text!r}",
+    )
+    check(sk_hidden.status_code == sk_fab.status_code == 400, "skills/get denial status")
+
     # --- D6 scan over every client-reachable surface captured this run -----
     surfaces = {
         "bad_token_401_body": bad.text,
@@ -381,6 +540,25 @@ async def main() -> int:
         "tools_list_a": json.dumps(_strip_framework_meta(tools_a1), default=str),
         "tools_list_b": json.dumps(_strip_framework_meta(tools_b1), default=str),
         "failing_call_error": failing_error or "",
+        "skills_denial_hidden": _JSONRPC_CODE_RE.sub(
+            '"code":N', skills_denial_bodies["hidden"]
+        ),
+        "skills_denial_fabricated": _JSONRPC_CODE_RE.sub(
+            '"code":N', skills_denial_bodies["fabricated"]
+        ),
+        "skills_denial_client_b": denial_b or "",
+        "skills_denial_client_a": denial_a or "",
+        # Our own counters (read_skill_ok_chars) are legitimately 4-digit
+        # byte counts — excluded from the SCAN copy like read_error; they
+        # stay in the transcript.
+        "skills_block": json.dumps(
+            {
+                k: v
+                for k, v in skills_block.items()
+                if k not in ("read_error", "read_skill_ok_chars")
+            },
+            default=str,
+        ),
     }
     for surface, text in surfaces.items():
         _scan(text, surface, scan_failures)

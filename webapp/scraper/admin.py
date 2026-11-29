@@ -457,7 +457,7 @@ class McpTokenAddForm(forms.ModelForm):
 
     class Meta:
         model = McpToken
-        fields = ("name", "expires_at", "enabled_tools")
+        fields = ("name", "expires_at", "enabled_tools", "enabled_skills")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -465,6 +465,21 @@ class McpTokenAddForm(forms.ModelForm):
         self.fields["service_user"].queryset = User.objects.filter(
             is_active=True, is_superuser=False
         )
+        # [mcp-skills W2] The mint form's skills shuttle — checkbox per
+        # manifest skill, PRE-CHECKED default-all (the W0 b1 default-ON
+        # posture; mirrors McpTokenAdminForm). Repair note: the add
+        # fieldsets referenced this field from W2 but the ADD form (this
+        # class, returned by get_form on the add path) only gained it in W4
+        # — caught by the full gate (TestAdminMint renders the add page).
+        from .mcp_skills import SKILLS_MANIFEST, full_skill_set
+
+        self.fields["enabled_skills"] = forms.MultipleChoiceField(
+            choices=[(name, name) for name in sorted(SKILLS_MANIFEST)],
+            widget=forms.CheckboxSelectMultiple,
+            required=False,
+            help_text="Skills visible to the minted token; default-ON.",
+        )
+        self.initial.setdefault("enabled_skills", full_skill_set())
 
     def clean(self):
         cleaned = super().clean()

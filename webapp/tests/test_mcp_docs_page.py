@@ -18,6 +18,7 @@ amendment:
 import re
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from scraper.models import McpTool
@@ -297,3 +298,58 @@ class TestMcpPublicUrlSetting(TestCase):
     def test_default_is_local_dev_client_url(self):
         self.assertEqual(settings.MCP_PUBLIC_URL, "http://localhost:8003/mcp")
         self.assertNotIn("mcp_service", settings.MCP_PUBLIC_URL)
+
+
+class TestMcpDocsSkillsSection(TestCase):
+    """[mcp-skills W4, suite 8] Section 7 — ADD-only: REQUIRED_SECTION_ANCHORS
+    stays untouched (presence-only pins; the drift file is admin-endpoint-
+    scoped, so §7 trips nothing existing — consistency F8b)."""
+
+    def setUp(self):
+        self.user = get_user_model().objects.create_user("docs-skills-user")
+        self.client.force_login(self.user)
+        self.resp = self.client.get("/mcp/docs/")
+        self.body = self.resp.content.decode("utf-8")
+        self.content = _docs_content(self.body)
+
+    def test_skills_section_renders_with_the_five_names(self):
+        self.assertEqual(self.resp.status_code, 200)
+        self.assertIn('id="skills"', self.body)
+        for name in (
+            "scraper-new-site-playbook",
+            "scraper-job-lifecycle-monitoring",
+            "scraper-output-retrieval",
+            "scraper-schema-and-fields",
+            "scraper-troubleshooting-and-errors",
+        ):
+            self.assertIn(name, self.content)
+
+    def test_skills_section_teaches_visibility_and_degradation(self):
+        # The per-token rule + the indistinguishability discipline:
+        self.assertIn("enabled_skills", self.content)
+        self.assertIn("indistinguishable", self.content)
+        self.assertIn("ask the operator", self.content)
+        # The degradation note (non-supporting clients):
+        self.assertIn("plain resources", self.content)
+        # The wire surface:
+        self.assertIn("skills/list", self.content)
+        self.assertIn("skill://", self.content)
+
+    def test_skills_section_carries_client_support_caveat(self):
+        # W0 decision 3: the Claude Code beta gating is DISCLOSED here, in
+        # the client-agnostic phrasing — never engineered around.
+        self.assertIn("public beta", self.content)
+        self.assertIn("v2.1.331", self.content)
+        self.assertIn("/login", self.content)
+        self.assertIn("not scanned", self.content)
+
+    def test_admin_api_section_still_renders_alongside(self):
+        # §7 is additive: the §6 endpoint table (urlconf-rendered) is intact.
+        self.assertIn('id="admin-api"', self.body)
+
+    def test_skills_section_is_marker_clean(self):
+        for marker in FORBIDDEN_MARKERS:
+            if marker in CHROME_PREEXISTING_MARKERS:
+                self.assertNotIn(marker, self.content)
+            else:
+                self.assertNotIn(marker.lower(), self.content.lower())

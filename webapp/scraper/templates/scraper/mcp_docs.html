@@ -458,6 +458,68 @@
         </table>
     </div>
 </section>
+
+{# ── 7 · Skills ─────────────────────────────────────────────────────────── #}
+{# mcp-skills W4 (scratch/mcp_skills/plan.md §8 Q3, W0 decision 3): the      #}
+{# server-side skills surface. Drift pins: the five names are pinned by      #}
+{# test_mcp_docs_page (ADD-not-edit on REQUIRED_SECTION_ANCHORS).            #}
+<section id="skills" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">7 · Skills</h2>
+    </div>
+    <div class="panel-body space-y-4 text-sm text-ink-soft">
+        <p>
+            The server also publishes <strong>skills</strong>: usage-knowledge
+            documents (one <code>SKILL.md</code> per skill) that teach a client
+            model <em>how to work with this API</em> — the end-to-end playbook
+            for a new site, polling semantics, output retrieval, field
+            specification, and error recovery. Skills are procedure and
+            decisions; the tool catalog stays authoritative for single-call
+            facts. A client loads a skill on demand only when a task matches
+            its description.
+        </p>
+        <p>The five skills shipped today:</p>
+        <ul class="list-disc pl-6 space-y-1">
+            <li><code>scraper-new-site-playbook</code> — end-to-end path from "scrape this site" to a live job, including both 409 recovery branches.</li>
+            <li><code>scraper-job-lifecycle-monitoring</code> — polling semantics over the three-state projection; parks are not failures.</li>
+            <li><code>scraper-output-retrieval</code> — which read tool to use when, and the caps.</li>
+            <li><code>scraper-schema-and-fields</code> — field specification layers, validation-first, the discovery ladder.</li>
+            <li><code>scraper-troubleshooting-and-errors</code> — the action per error condition.</li>
+        </ul>
+        <p>
+            <strong>How they surface.</strong> Skills ride the official MCP
+            skills extension: clients that support it list them via
+            <code>skills/list</code>, fetch metadata via
+            <code>skills/get</code>, and read the files as ordinary
+            resources under <code>skill://</code> URIs. Clients that do not
+            support the extension simply never call the skills methods — but
+            because the files are served as plain resources, a
+            resources-capable client can still see and read them.
+        </p>
+        <p>
+            <strong>Visibility.</strong> Skills are gated per token exactly
+            like tools: your token carries an <code>enabled_skills</code>
+            set, and a skill outside it is <em>indistinguishable from a
+            skill that never existed</em> — absent from lists, unreadable by
+            direct URI, same denial either way. If a skill you expect is
+            missing, ask the operator to enable it on your token; retrying
+            never helps. Skill traffic appears in usage accounting like any
+            other call.
+        </p>
+        <p>
+            <strong>Client support caveat.</strong> Skills-over-MCP is a
+            public beta on the client side. In Claude Code it requires
+            v2.1.331 or later with <code>/login</code> on a Pro, Max, or
+            Ultra plan (on by default), or a Team/Enterprise plan once an
+            admin enables it; API-key logins do not receive them, and the
+            current beta requires one of the newer models. Other clients
+            degrade gracefully as described above. Note that skills from
+            servers you add yourself are not scanned by the client vendor —
+            review what you connect to.
+        </p>
+    </div>
+</section>
+
 </div>
 <!-- /mcp-docs-root -->
 {% endblock %}
