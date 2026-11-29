@@ -76,8 +76,55 @@
         <a href="#tool-visibility">4 · Tool visibility &amp; limits</a>
         <a href="#usage-troubleshooting">5 · Usage &amp; troubleshooting</a>
         <a href="#admin-api">6 · Managing access via the admin API</a>
+        <a href="#skills">7 · Skills</a>
     </div>
 </nav>
+
+
+{# ── Quickstart — the three-step path for a first-time user ─────────────── #}
+<section id="quickstart" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">New here? Three steps and you're scraping</h2>
+    </div>
+    <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <div class="docs-step">
+            <div class="docs-step-num">1</div>
+            <div>
+                <p><strong class="text-ink">Get a token.</strong>
+                Ask your administrator for an MCP token (they create it in
+                <a class="text-accent" href="#admin-walkthrough">section&nbsp;2</a> — one minute).
+                It looks like <code>mcp_ABCdef…</code>. Treat it like a password:
+                it is shown once, and whoever has it can use the tools on it.</p>
+            </div>
+        </div>
+        <div class="docs-step">
+            <div class="docs-step-num">2</div>
+            <div>
+                <p><strong class="text-ink">Connect your AI app once.</strong>
+                If you use Claude Code, run this in your terminal with your token
+                pasted in (other apps:
+                <a class="text-accent" href="#client-setup">section&nbsp;3</a>):</p>
+                <div class="docs-snippet mt-2 mb-2">claude mcp add -s user --transport http u-ecom-scraper {{ mcp_public_url }} \
+  --header "Authorization: Bearer mcp_YOUR_TOKEN_HERE"</div>
+            </div>
+        </div>
+        <div class="docs-step">
+            <div class="docs-step-num">3</div>
+            <div>
+                <p><strong class="text-ink">Just ask — in normal English.</strong>
+                No commands, no code. Try:</p>
+                <p class="mb-1">• "Check if we've scraped example.com before"</p>
+                <p class="mb-1">• "Scrape these two product pages: …"</p>
+                <p>• "Is my job done yet? Show me what it found."</p>
+            </div>
+        </div>
+        <p class="mt-3">
+            That's the whole thing. The sections below explain each part in
+            detail — for administrators (2, 6), for client setup (3), and for
+            understanding what you'll see back (4, 5, 7).
+        </p>
+    </div>
+</section>
 
 
 {# ── 1 · Overview ───────────────────────────────────────────────────────── #}
@@ -87,6 +134,12 @@
         <span class="status-badge status-running">LIVE</span>
     </div>
     <div class="p-4 docs-prose text-sm-body text-ink-secondary">
+        <div class="docs-note mb-3">
+            <strong>In plain words:</strong> you talk to your AI assistant in
+            normal English, and this server is what lets it actually do the
+            scraping — check a site, run a job, bring back the data. You never
+            write code and never touch an API yourself.
+        </div>
         <p>
             The MCP server is a separate service that exposes this platform's scraping
             capabilities as
@@ -335,6 +388,16 @@
             status and latency. It stores no request or response content.
         </p>
         <p>
+            <strong class="text-ink">Three mistakes everyone makes once.</strong>
+            (1) Closing the mint screen without copying the token — it can
+            never be shown again; revoke and mint a new one. (2) Waiting for a
+            status called "completed" — the success state is called
+            <code>scraper_ready</code> (see below). (3) Resending a create
+            request on an error — read the message first: the two common
+            refusals mean different things, and one of them must never be
+            forced past without checking.
+        </p>
+        <p>
             <strong class="text-ink">Job states.</strong>
             Job-facing tools report the platform's three-state projection:
             <code>inprogress</code> while queued, running, awaiting approval,
@@ -468,6 +531,13 @@
         <h2 class="text-md-heading font-semibold text-ink">7 · Skills</h2>
     </div>
     <div class="panel-body space-y-4 text-sm text-ink-soft">
+        <div class="docs-note mb-1">
+            <strong>As a user you do nothing.</strong> If your app supports
+            skills, they appear on their own — just ask naturally ("walk me
+            through scraping a new site") and the assistant loads the right
+            guide by itself. If your app doesn't support them yet, everything
+            else works exactly the same.
+        </div>
         <p>
             The server also publishes <strong>skills</strong>: usage-knowledge
             documents (one <code>SKILL.md</code> per skill) that teach a client

@@ -201,6 +201,40 @@ class TestMcpDocsSections(TestCase):
         self.assertContains(resp, "internal_status")
         self.assertContains(resp, "completed_at")
 
+    def test_quickstart_section_for_first_time_users(self):
+        resp = self.client.get(reverse("mcp_docs"))
+        # [user directive 2026-11-29: "readers are idiots — make them able to
+        # understand"] The three-step quickstart: get token → connect once →
+        # just ask, with literal example prompts and the token-as-password
+        # warning up front.
+        self.assertContains(resp, "New here? Three steps")
+        self.assertContains(resp, "Get a token")
+        self.assertContains(resp, "Just ask — in normal English")
+        self.assertContains(resp, "Treat it like a password")
+
+    def test_toc_lists_all_seven_sections(self):
+        resp = self.client.get(reverse("mcp_docs"))
+        # TOC defect fix (2026-11-29): §7 Skills shipped without a TOC link.
+        html = resp.content.decode()
+        toc = html.split('class="docs-toc')[1].split("</nav>")[0]
+        for anchor in (
+            "#overview",
+            "#admin-walkthrough",
+            "#client-setup",
+            "#tool-visibility",
+            "#usage-troubleshooting",
+            "#admin-api",
+            "#skills",
+        ):
+            self.assertIn(anchor, toc)
+
+    def test_plain_words_and_common_mistakes_present(self):
+        resp = self.client.get(reverse("mcp_docs"))
+        # Beginner framing + the three classic confusions, stated plainly.
+        self.assertContains(resp, "In plain words")
+        self.assertContains(resp, "Three mistakes everyone makes once")
+        self.assertContains(resp, "As a user you do nothing")
+
     def test_connection_url_renders_from_setting(self):
         # Real state, not a hardcoded lie: the URL comes from
         # settings.MCP_PUBLIC_URL (local dev default, prod overrides).
