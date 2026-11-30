@@ -728,6 +728,23 @@ class EventOutbox(models.Model):
 # tables ONLY over the HTTP seam — nothing here knows about the service.
 
 
+def _reject_sentinel_tool_name(value):
+    """[mcp-dashboard W1, REV 2 sec-F4] The three enumeration sentinels
+    are RESERVED for usage-audit rows: a catalog tool named exactly like
+    one (the regex above accepts them) would have its REAL rows hidden by
+    default and purged at 7d — silent real-usage loss. Call-time import
+    keeps a single source of truth with ``scraper.mcp_usage`` (no
+    circularity — that module imports this one at load time; the W1
+    suite pins the rejected set == PING_TOOL_NAMES)."""
+    from scraper.mcp_usage import PING_TOOL_NAMES
+
+    if value in PING_TOOL_NAMES:
+        raise ValidationError(
+            "%(value)s is reserved for usage-audit enumeration rows.",
+            params={"value": value},
+        )
+
+
 class McpTool(models.Model):
     """One MCP tool the service serves — the catalog (user requirement 1.2).
 
@@ -754,7 +771,8 @@ class McpTool(models.Model):
             RegexValidator(
                 regex=r"^[a-zA-Z0-9_-]{1,64}$",
                 message="Tool names must be MCP-spec legal: [a-zA-Z0-9_-] only.",
-            )
+            ),
+            _reject_sentinel_tool_name,
         ],
         help_text="Client-visible snake_case name, e.g. check_site.",
     )

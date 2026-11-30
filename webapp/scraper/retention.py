@@ -94,6 +94,7 @@ from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from scraper.mcp_usage import PING_TOOL_NAMES
 from scraper.models import (
     McpAdminAudit,
     McpToolCall,
@@ -602,6 +603,20 @@ def _dry_run_report(
         if mcp_cutoff
         else 0
     )
+    # [mcp-dashboard W1] Preview the ping-row window — same guard shape as
+    # the sibling above (days <= 0 → report 0, so a disabled knob never
+    # previews a count; REV 2 sec-F6, both legs kill-switch-tested).
+    ping_days = int(getattr(settings, "RETENTION_DAYS_MCP_PING_ROWS", 7) or 0)
+    ping_cutoff = (
+        now - timezone.timedelta(days=ping_days) if ping_days > 0 else None
+    )
+    report["mcp_ping_rows_expired"] = (
+        McpToolCall.objects.filter(
+            tool__in=PING_TOOL_NAMES, created_at__lt=ping_cutoff
+        ).count()
+        if ping_cutoff
+        else 0
+    )
     # [mcp-admin W1] Preview the McpAdminAudit window too — same shape as
     # the McpToolCall preview above (RETENTION_DAYS_MCP_ADMIN_AUDIT,
     # user-ratified 365d default; see _purge_mcp_admin_audit).
@@ -701,6 +716,10 @@ def purge_retention(
         )
 
     report["django_sessions_purged"] = _clear_django_sessions(now)
+    # [mcp-dashboard W1] Ping rows fold FIRST — the selectors overlap the
+    # 90d sweep below, and ping-first keeps >90d ping rows attributed to
+    # mcp_ping_rows_purged (REV 2 sec-F3; see _purge_mcp_ping_rows).
+    report["mcp_ping_rows_purged"] = _purge_mcp_ping_rows(now)
     # [MCP W3] The McpToolCall window rides the same sweep (controller
     # ruling §4.6) — job-independent, so it sits beside the sessions fold
     # and NOT inside the job-batching cursor loop above.
@@ -729,6 +748,41 @@ def _clear_django_sessions(now) -> int:
     except ImportError:  # sessions app not installed
         return 0
     total, _ = Session.objects.filter(expire_date__lt=now).delete()
+    return total
+
+
+def _purge_mcp_ping_rows(now) -> int:
+    """[mcp-dashboard W1, plan §4c] Age out enumeration-ping McpToolCall
+    rows (scraper.mcp_usage.PING_TOOL_NAMES) past
+    RETENTION_DAYS_MCP_PING_ROWS (user amendment: "record but hide, clear
+    after 7 days" — real calls keep the 90d window; days <= 0 disables,
+    same guard as _purge_mcp_tool_calls).
+
+    Job-INDEPENDENT by construction — a plain date window over the
+    indexed tool column is the whole selector, exactly like the sibling
+    folds. The write side never changes: ping rows land verbatim; this
+    fold only deletes them at age.
+
+    Runs BEFORE _purge_mcp_tool_calls in purge_retention — the selectors
+    OVERLAP (a ping row older than 90d matches both the 7d ping selector
+    and the 90d sweep's plain age selector). Data-safe either order, but
+    the order is LOAD-BEARING for report attribution (REV 2 sec-F3):
+    ping-first attributes >90d ping rows to ``mcp_ping_rows_purged`` (the
+    ping-noise number reads on the ping key); reversed, they would
+    silently count under ``mcp_tool_calls_purged``. Do not reorder
+    without noting the attribution shift.
+    """
+    days = int(getattr(settings, "RETENTION_DAYS_MCP_PING_ROWS", 7) or 0)
+    if days <= 0:
+        return 0
+    cutoff = now - timezone.timedelta(days=days)
+    total, _ = McpToolCall.objects.filter(
+        tool__in=PING_TOOL_NAMES, created_at__lt=cutoff
+    ).delete()
+    if total:
+        logger.info(
+            "retention: purged %d MCP ping row(s) older than %dd", total, days
+        )
     return total
 
 

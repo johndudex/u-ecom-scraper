@@ -82,6 +82,15 @@ LIST_TOOL_ROW_NAME = "__list__"
 # bounded only by the token bucket).
 SKILLS_LIST_ROW_NAME = "__skills_list__"
 RESOURCES_LIST_ROW_NAME = "__resources_list__"
+# [mcp-dashboard W1, cons-F7] Cross-container reciprocity: the Django-side
+# READ plane keeps its own copy of these three sentinel names as
+# PING_TOOL_NAMES in webapp/scraper/mcp_usage.py (hidden-by-default on
+# read surfaces + 7-day purge; the write side here stays verbatim). The
+# constants are deliberately NOT shared by import — separate containers,
+# separate packages — and cannot drift silently because each side's suite
+# pins them (Django: webapp/tests/test_mcp_usage_aggregation.py
+# exact-tuple pin; service: mcp_service/tests/test_usage_d4.py sentinel
+# pins).
 SKILL_URI_PREFIX = "skill://"
 # The two extension methods accounted via the generic on_request hook
 # (FastMCP has no skills/*-specific hooks): STRICTLY keyed so nothing else

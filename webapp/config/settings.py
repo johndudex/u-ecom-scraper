@@ -558,6 +558,16 @@ MCP_SEAM_ALLOWED_CIDRS = config(
 RETENTION_DAYS_MCP_TOOL_CALLS = config(
     "RETENTION_DAYS_MCP_TOOL_CALLS", default=90, cast=int
 )
+# [mcp-dashboard W1, plan §4c] Enumeration-ping McpToolCall rows (the
+# __list__ / __skills_list__ / __resources_list__ sentinels) age out
+# faster than real calls — user amendment: "record but hide, clear after
+# 7 days"; real calls keep the 90d window above. days <= 0 disables BOTH
+# legs (the kill switch: the purge fold returns 0 AND the dry-run preview
+# reports 0). Rides the same purge_retention beat as the siblings — no
+# new celery task, no new beat entry.
+RETENTION_DAYS_MCP_PING_ROWS = config(
+    "RETENTION_DAYS_MCP_PING_ROWS", default=7, cast=int
+)
 # McpAdminAudit retention window (admin-API plan §1.2) — user-ratified 365d
 # (Round 2): the admin-plane audit outlives the 90d usage window. days <= 0
 # disables, same guard; rides the same purge_retention sweep.
