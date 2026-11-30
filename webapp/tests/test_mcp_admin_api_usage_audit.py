@@ -88,7 +88,7 @@ class TestUsageAuditAuthzNegatives(_UsageAuditCase):
 
 class TestUsageListing(_UsageAuditCase):
     def test_self_sees_own_tokens_only_staff_sees_all(self):
-        self_resp = _client_bearer(self.raw_self).get(USAGE_URL)
+        self_resp = _client_bearer(self.raw_self).get(f"{USAGE_URL}?include_pings=true")
         self.assertEqual(self_resp.status_code, 200)
         body = self_resp.json()
         self.assertEqual(
@@ -98,7 +98,7 @@ class TestUsageListing(_UsageAuditCase):
         self.assertEqual({c["token_id"] for c in body["calls"]}, {self.token_own.pk})
         _assert_no_raws(self, self_resp.content.decode(), "self usage list")
 
-        staff_body = _client_bearer(self.raw_staff).get(USAGE_URL).json()
+        staff_body = _client_bearer(self.raw_staff).get(f"{USAGE_URL}?include_pings=true").json()
         self.assertEqual(staff_body["total_items"], 4)
         self.assertEqual(
             {c["token_id"] for c in staff_body["calls"]},
@@ -127,7 +127,7 @@ class TestUsageListing(_UsageAuditCase):
             return resp.json()
 
         self.assertEqual(rows("?ok=false")["total_items"], 1)
-        self.assertEqual(rows("?ok=true")["total_items"], 2)
+        self.assertEqual(rows("?ok=true&include_pings=true")["total_items"], 2)
         self.assertEqual(
             [c["call_id"] for c in rows("?ok=false")["calls"]], ["call-12"]
         )
@@ -135,7 +135,7 @@ class TestUsageListing(_UsageAuditCase):
         self.assertEqual(rows("?tool=__list__")["total_items"], 1, "__list__ first-class")
         self.assertEqual(rows("?error_class=tool_error")["total_items"], 1)
         self.assertEqual(
-            rows(f"?token_id={self.token_own.pk}")["total_items"], 3
+            rows(f"?token_id={self.token_own.pk}&include_pings=true")["total_items"], 3
         )
         # call_id is EXACT: "call-1" must not match "call-12".
         exact = rows("?call_id=call-1")
@@ -153,11 +153,11 @@ class TestUsageListing(_UsageAuditCase):
         self.assertEqual(own["latency_ms"], 12)
 
     def test_pagination_bounds(self):
-        sized = _client_bearer(self.raw_self).get(f"{USAGE_URL}?page_size=2").json()
+        sized = _client_bearer(self.raw_self).get(f"{USAGE_URL}?page_size=2&include_pings=true").json()
         self.assertEqual(sized["total_items"], 3)
         self.assertEqual(sized["total_pages"], 2)
         self.assertEqual(len(sized["calls"]), 2)
-        page2 = _client_bearer(self.raw_self).get(f"{USAGE_URL}?page_size=2&page=2")
+        page2 = _client_bearer(self.raw_self).get(f"{USAGE_URL}?page_size=2&page=2&include_pings=true")
         self.assertEqual(page2.status_code, 200)
         self.assertEqual(len(page2.json()["calls"]), 1)
 

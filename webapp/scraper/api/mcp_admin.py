@@ -56,7 +56,7 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
-from .. import mcp_pairing
+from .. import mcp_pairing, mcp_usage
 from ..mcp_skills import SKILLS_MANIFEST, full_skill_set
 from ..models import (
     ApiKey,
@@ -1143,18 +1143,24 @@ def _usage_row(call: McpToolCall) -> dict:
 def usage_list(request: HttpRequest) -> JsonResponse:
     """GET usage/ (plan §3 row 12): self = own tokens' rows ONLY; a foreign
     token_id yields an EMPTY page (same envelope, never rows — security F5).
-    call_id is EXACT match. "__list__" rows are first-class. Read-only: the
-    seam stays the ONLY writer (405 on any write method)."""
+    call_id is EXACT match. Enumeration ping rows ("__list__" and its two
+    siblings) are omitted by default; "?include_pings=true" includes them,
+    and an explicit ping-name `tool` filter implies pings ("__list__" rows
+    stay first-class). Read-only: the seam stays the ONLY writer (405 on any
+    write method)."""
     qs = McpToolCall.objects.select_related("token").order_by(
         "-created_at", "-id"
     )
     if not _is_staff_key(request):
         qs = qs.filter(token__api_key__user=request.mcp_admin_owner)
 
+    tool = (request.GET.get("tool") or "").strip()
+    if not _parse_bool(request.GET.get("include_pings"), default=False):
+        if not (tool and mcp_usage.is_ping_tool(tool)):   # explicit ping-name = intent
+            qs = qs.exclude(tool__in=mcp_usage.PING_TOOL_NAMES)
     ok = _parse_bool(request.GET.get("ok"))
     if ok is not None:
         qs = qs.filter(ok=ok)
-    tool = (request.GET.get("tool") or "").strip()
     if tool:
         qs = qs.filter(tool=tool)
     error_class = (request.GET.get("error_class") or "").strip()

@@ -322,7 +322,7 @@ class EventOutboxAdmin(admin.ModelAdmin):
 # MCP_PAIRING_ENCRYPTION_KEY and is EXCLUDED from the admin entirely — both
 # raws are shown exactly ONCE, in the single no-store response_add, and are
 # never persisted, logged, or re-derivable afterwards.
-from . import mcp_pairing  # noqa: E402
+from . import mcp_pairing, mcp_usage  # noqa: E402
 from .models import McpToken, McpTool, McpToolCall  # noqa: E402
 
 # The MCP service's served-catalog endpoint (W4 builds the service; until it
@@ -724,6 +724,22 @@ class McpTokenAdmin(admin.ModelAdmin):
         )
 
 
+class PingToggleFilter(admin.SimpleListFilter):
+    """Consumes the ?pings param so the changelist never applies it as a
+    leftover field lookup (Django 5.2 → IncorrectLookupParameters → ?e=1
+    bounce — reproduced 2026-11-30) and renders the visible 'show' toggle.
+    The exclusion itself lives in McpToolCallAdmin.get_queryset."""
+
+    title = "ping rows"
+    parameter_name = "pings"
+
+    def lookups(self, request, model_admin):
+        return (("1", "show"),)
+
+    def queryset(self, request, queryset):
+        return queryset  # no-op: get_queryset owns the exclusion
+
+
 @admin.register(McpToolCall)
 class McpToolCallAdmin(admin.ModelAdmin):
     """The usage audit (plan §3.3) — fully read-only and append-only: rows
@@ -738,10 +754,19 @@ class McpToolCallAdmin(admin.ModelAdmin):
         "latency_ms",
         "call_id",
     )
-    list_filter = ("ok", "tool", "error_class")
+    list_filter = ("ok", "tool", "error_class", PingToggleFilter)
     search_fields = ("tool", "call_id", "token__prefix")
     raw_id_fields = ("token",)
     date_hierarchy = "created_at"
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if mcp_usage.wants_pings(request.GET.get("pings")):
+            return qs                   # ?pings=1 (the facet toggle's link)
+        tool = request.GET.get("tool") or request.GET.get("tool__exact") or ""
+        if tool and mcp_usage.is_ping_tool(tool):
+            return qs                   # explicit ping-name filter = intent
+        return qs.exclude(tool__in=mcp_usage.PING_TOOL_NAMES)
 
     def has_add_permission(self, request):
         return False

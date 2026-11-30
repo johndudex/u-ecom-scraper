@@ -2515,7 +2515,9 @@ paths:
         or response content exists to leak. Self scope sees rows for its
         OWN tokens only — filtering by a foreign `token_id` yields an
         EMPTY page (same envelope), never rows and never a 404. The
-        internal `__list__` pseudo-call rows are first-class here.
+        internal `__list__` pseudo-call rows are first-class here — they
+        surface under an explicit `__list__`-style `tool` filter or
+        `include_pings=true`.
       security:
         - OperatorKeyAuth: []
       parameters:
@@ -2538,6 +2540,13 @@ paths:
           in: query
           description: EXACT match on the indexed correlation id.
           schema: {type: string}
+        - name: include_pings
+          in: query
+          description: >-
+            Enumeration ping rows (__list__ / __skills_list__ /
+            __resources_list__) are omitted by default; true includes
+            them. An explicit ping-name `tool` filter implies pings.
+          schema: {type: boolean}
       responses:
         "200":
           description: Paginated usage rows (house list envelope).
