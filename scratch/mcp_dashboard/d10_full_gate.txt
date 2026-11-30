@@ -1,0 +1,46 @@
+                            % ("', '".join(app_labels))
+                        )
+                else:
+                    self.log("No changes detected")
+        else:
+            if self.update:
+                self.write_to_last_migration_files(changes)
+            else:
+                self.write_migration_files(changes)
+            if check_changes:
+>               sys.exit(1)
+E               SystemExit: 1
+
+/usr/local/lib/python3.12/site-packages/django/core/management/commands/makemigrations.py:262: SystemExit
+=============================== warnings summary ===============================
+scraper/forms.py:9
+  /app/webapp/scraper/forms.py:9: RemovedInDjango60Warning: The default scheme will be changed from 'http' to 'https' in Django 6.0. Pass the forms.URLField.assume_scheme argument to silence this warning, or set the FORMS_URLFIELD_ASSUME_HTTPS transitional setting to True to opt into using 'https' as the new default scheme.
+    url = forms.URLField(
+
+scraper/forms.py:16
+  /app/webapp/scraper/forms.py:16: RemovedInDjango60Warning: The default scheme will be changed from 'http' to 'https' in Django 6.0. Pass the forms.URLField.assume_scheme argument to silence this warning, or set the FORMS_URLFIELD_ASSUME_HTTPS transitional setting to True to opt into using 'https' as the new default scheme.
+    product_url = forms.URLField(
+
+../../usr/local/lib/python3.12/site-packages/django/db/models/fields/__init__.py:1148
+../../usr/local/lib/python3.12/site-packages/django/db/models/fields/__init__.py:1148
+  /usr/local/lib/python3.12/site-packages/django/db/models/fields/__init__.py:1148: RemovedInDjango60Warning: The default scheme will be changed from 'http' to 'https' in Django 6.0. Pass the forms.URLField.assume_scheme argument to silence this warning, or set the FORMS_URLFIELD_ASSUME_HTTPS transitional setting to True to opt into using 'https' as the new default scheme.
+    return form_class(**defaults)
+
+tests/test_browser_traverse_integration.py::test_graph_includes_browser_traverse_node
+  /usr/local/lib/python3.12/site-packages/psycopg_pool/pool.py:134: DeprecationWarning: the default for the ConnectionPool 'open' parameter will become 'False' in a future release. Please use open={True|False} explicitly, or use the pool as context manager using: `with ConnectionPool(...) as pool: ...`
+    warnings.warn(
+
+tests/test_wave67_q4_intake_dedupe.py::TestApiLaneWiring::test_intake_lane_wires_dedupe_before_create
+  /app/webapp:0: PytestWarning: Error when trying to teardown test databases: OperationalError('database "test_scraper" is being accessed by other users\nDETAIL:  There is 1 other session using the database.')
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_views.py::TestJobRestartView::test_restart_completed - Runt...
+FAILED tests/test_wave55_intake_small_fixes.py::TestFragmentWarning::test_a_fragment_url_still_creates_the_job
+FAILED tests/test_wave55_intake_small_fixes.py::TestFragmentWarning::test_the_warning_names_the_fragment_and_the_url
+FAILED tests/test_wave55_intake_small_fixes.py::TestFragmentWarning::test_the_warning_is_persisted_on_the_job_row
+FAILED tests/test_wave55_intake_small_fixes.py::TestFragmentWarning::test_a_clean_listing_url_gets_no_warning
+FAILED tests/test_wave55_intake_small_fixes.py::TestFragmentWarning::test_a_hash_in_search_keywords_is_not_a_fragment
+FAILED tests/test_wave55_site_slug_uniqueness.py::TestModelDeclaresTheConstraint::test_models_and_migrations_agree
+7 failed, 776 passed, 6 warnings in 518.26s (0:08:38)
+D10_EXIT=1

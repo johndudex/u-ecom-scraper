@@ -125,8 +125,11 @@ class TestHelpers(TestCase):
 class TestSentinelNameGuard(TestCase):
     """The three sentinels are RESERVED names: a catalog tool named exactly
     like one would have its REAL rows hidden by default and purged at 7d —
-    silent real-usage loss (the §1 collision class). The validator rejects
-    them; the rejected set IS mcp_usage.PING_TOOL_NAMES (the validator
+    silent real-usage loss (the §1 collision class). McpTool.clean()
+    rejects them at the full_clean() boundary (deliberately NOT a field
+    validators= entry — Django deconstructs validators into migration
+    state, and the D10 gate caught the resulting spurious AlterField);
+    the rejected set IS mcp_usage.PING_TOOL_NAMES (the check
     lazy-imports the tuple — this loop is the equality pin), and the
     existing regex validator stays untouched."""
 

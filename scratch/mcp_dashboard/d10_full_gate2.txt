@@ -1,0 +1,6 @@
+  /app/webapp:0: PytestWarning: Error when trying to teardown test databases: OperationalError('database "test_scraper" is being accessed by other users\nDETAIL:  There is 1 other session using the database.')
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+6430 passed, 2 skipped, 1 xfailed, 32 warnings in 1497.09s (0:24:57)
+PYTEST_EXIT=0
+WRAPPER_EXIT=0

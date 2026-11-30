@@ -1,0 +1,28 @@
+Not Found: /mcp/overview/
+35 objects imported automatically (use -v 2 for details).
+
+PASS  per_user default excludes exactly the pings
+PASS  per_user counts real failures
+PASS  per_user include_pings adds pings
+PASS  zero-call user listed with 0
+PASS  all-revoked-token user still listed
+PASS  ping-only token key PRESENT total==0
+PASS  expired token listed
+PASS  drilldown error families collapse
+PASS  drilldown raw classes preserved
+PASS  drilldown default hides sentinels
+PASS  staff render 200
+PASS  sections present
+PASS  usernames + prefixes render
+PASS  ping-free default: ping-only drilldown reads 0, no sentinel row
+PASS  ?pings=1 toggle shows the ping rows
+PASS  toggle link preserves token param
+PASS  anonymous under dev auto-login renders as superuser (prod 302 pinned in W2 tests)
+PASS  non-staff 404
+PASS  purge fold returns the selector count
+PASS  old ping gone
+PASS  8d REAL row survives the ping fold
+PASS  89d REAL row survives the ping fold
+PASS  young pings untouched
+
+D11 VERDICT: PASS — 23/23 checks green

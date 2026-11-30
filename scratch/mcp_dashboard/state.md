@@ -4,20 +4,16 @@
 Ship three asks: /mcp/overview/ staff dashboard; ping-hidden-by-default everywhere +
 7d purge; aggregation module. D1-D11 done-bar (see task instruction + plan.md REV 2).
 
-## Scoreboard
-- D1 D2 D3 D4 D7 D8 PASS → 6/11.
-- D5 D6 D9 D10 D11 pending (all land in W3 + final gates).
+## Scoreboard — FINAL
+- **D1-D11 ALL PASS → 11/11. Open non-walled defects: 0.**
 
-## Workstream queue
-- [x] W1 — LANDED a3ad583 (ledger rows 3-5)
-- [x] W2 — LANDED 315a9c9 (ledger row 6): 46P guardian re-run, ruff clean
-- [>] W3 — usage API include_pings + hoisted tool parse; PingToggleFilter +
-      McpToolCallAdmin.get_queryset; docs/spec amendments (scratch plan §3/§5.2,
-      sync_api.yaml:2507-2537, mcp_docs already has sentence from W2 — verify no
-      duplication); FOUR edits/SIX lines in test_mcp_admin_api_usage_audit.py
-      (:91 :101 :130 :138 :156 :160 — append include_pings=true, assertions
-      unchanged); test_mcp_ping_visibility_defaults.py red-first (unit + REAL
-      changelist: 200 not ?e=1 bounce, facet pins); then D10 full gate + D11 e2e
+## Wave log (final)
+- W1 a3ad583 (rows 3-5) → W2 315a9c9 (row 6) → W3 abd181b (row 7) →
+  D10/D11 fix+gates (rows 8-11; sentinel-guard migration-drift fix moved
+  enforcement to McpTool.clean(); redis env restored; canonical full gate
+  6430P/2s/1x EXIT=0, delta reconciled exactly from git; e2e 23/23).
+- Human's remainder: EB push/merge per scratch/mcp_dashboard/eb_steps.md
+  (agent pushed NOTHING, never touched EB/Railway).
 - [ ] W2 — page + views + links (urls.py, views.mcp_overview, mcp_overview.html,
       sidebar staff link, docs §6 gated link; test_mcp_overview_page.py red-first) → commit
 - [ ] W3 — API param + admin filter + docs/spec + flagged edits (usage_list include_pings

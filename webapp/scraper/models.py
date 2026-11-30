@@ -731,11 +731,19 @@ class EventOutbox(models.Model):
 def _reject_sentinel_tool_name(value):
     """[mcp-dashboard W1, REV 2 sec-F4] The three enumeration sentinels
     are RESERVED for usage-audit rows: a catalog tool named exactly like
-    one (the regex above accepts them) would have its REAL rows hidden by
-    default and purged at 7d — silent real-usage loss. Call-time import
-    keeps a single source of truth with ``scraper.mcp_usage`` (no
-    circularity — that module imports this one at load time; the W1
-    suite pins the rejected set == PING_TOOL_NAMES)."""
+    one (the spec-legal regex accepts them) would have its REAL rows
+    hidden by default and purged at 7d — silent real-usage loss.
+    Call-time import keeps a single source of truth with
+    ``scraper.mcp_usage`` (no circularity — that module imports this one
+    at load time; the W1 suite pins the rejected set == PING_TOOL_NAMES).
+
+    Invoked from ``McpTool.clean()`` — deliberately NOT a field
+    ``validators=`` entry: Django deconstructs field validators into
+    migration state, so a validators-list change generates a spurious
+    ``AlterField`` migration (caught live by the D10 full gate:
+    makemigrations --check wanted 0059_alter_mcptool_name). clean() runs
+    at the same full_clean() enforcement boundary with zero migration
+    footprint — the wave's §0 no-migrations non-goal stays intact."""
     from scraper.mcp_usage import PING_TOOL_NAMES
 
     if value in PING_TOOL_NAMES:
@@ -771,8 +779,7 @@ class McpTool(models.Model):
             RegexValidator(
                 regex=r"^[a-zA-Z0-9_-]{1,64}$",
                 message="Tool names must be MCP-spec legal: [a-zA-Z0-9_-] only.",
-            ),
-            _reject_sentinel_tool_name,
+            )
         ],
         help_text="Client-visible snake_case name, e.g. check_site.",
     )
@@ -820,6 +827,14 @@ class McpTool(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.route})"
+
+    def clean(self):
+        """[mcp-dashboard W1, sec-F4] Reject the three enumeration
+        sentinel names at the full_clean() boundary — see
+        ``_reject_sentinel_tool_name`` for why this is clean() and not a
+        field validators= entry (migration-state footprint)."""
+        super().clean()
+        _reject_sentinel_tool_name(self.name)
 
 
 class McpToken(models.Model):
