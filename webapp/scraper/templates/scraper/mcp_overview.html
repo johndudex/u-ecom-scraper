@@ -1,0 +1,223 @@
+{% extends "scraper/base.html" %}
+{# W2 [mcp-dashboard] — staff-only MCP overview (plan §2). Usage numbers #}
+{# come from scraper.mcp_usage (W1): real calls (enumeration pings #}
+{# excluded) by default, ?pings=1 opts in, ?token=<id> drills into one #}
+{# token. Display prefixes only — never raw token material, never secret #}
+{# column values (leak pinned by webapp/tests/test_mcp_overview_page.py). #}
+{# No JavaScript, no fetch, no auto-refresh (plan §0 non-goal). #}
+
+{% block page_title %}MCP Overview · Scraper Console{% endblock %}
+
+{% block content %}
+<style>
+.ov-row { border-bottom: 1px solid #1E293B; }
+.ov-row:last-child { border-bottom: none; }
+.ov-row:hover { background: #1A2332; }
+.ov-status {
+    display: inline-block; padding: 1px 7px; border-radius: 9999px;
+    font-family: 'JetBrains Mono', monospace; font-size: 0.625rem;
+    font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+}
+.ov-active { background: rgba(52, 211, 153, 0.1); color: #34D399; }
+.ov-expired { background: rgba(251, 191, 36, 0.1); color: #FBBF24; }
+.ov-revoked { background: rgba(248, 113, 113, 0.1); color: #F87171; }
+</style>
+
+<div class="mb-6 flex items-start justify-between gap-4 flex-wrap">
+    <div>
+        <h1 class="text-xl-display font-bold text-ink">MCP Overview</h1>
+        <p class="text-sm-body text-ink-secondary mt-1">
+            Every MCP service user, token, and usage number on one page — server-rendered, reload to refresh.
+        </p>
+    </div>
+    <a href="{{ toggle_href }}" class="mt-2 text-xs font-mono text-accent underline whitespace-nowrap">{{ toggle_label }}</a>
+</div>
+
+{# ── (a) Service users — token-plane usage, ping-free by default ───────── #}
+<section id="users" class="panel mb-6">
+    <div class="panel-header flex items-baseline justify-between gap-3 flex-wrap">
+        <h2 class="text-md-heading font-semibold text-ink">1 · Service users</h2>
+        <span class="text-xs-label text-ink-muted uppercase tracking-wide">
+            {% if include_pings %}all calls (enumeration pings included){% else %}real calls (enumeration pings excluded){% endif %}
+        </span>
+    </div>
+    <div class="overflow-x-auto border-t border-line-subtle">
+        <table class="w-full text-sm-body">
+            <thead>
+                <tr class="bg-raised text-left">
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">User</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Tokens (active / revoked / expired)</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Calls total</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Calls · 30d</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Last real activity</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for u in users %}
+                <tr class="ov-row">
+                    <td class="px-4 py-2.5 text-xs font-mono text-ink">{{ u.username }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono text-ink-secondary">{{ u.tokens_active }} / {{ u.tokens_revoked }} / {{ u.tokens_expired }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono">{{ u.total }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono">{{ u.total_30d }}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{% if u.last_call_at %}{{ u.last_call_at|date:"M d, H:i" }}{% else %}—{% endif %}</td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="5" class="px-4 py-2.5 text-xs text-ink-muted">No MCP service users yet — a minted token pair will appear here.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+{# ── (b) Tokens — prefix never raw; both last-activity stamps labeled ──── #}
+<section id="tokens" class="panel mb-6">
+    <div class="panel-header flex items-baseline justify-between gap-3 flex-wrap">
+        <h2 class="text-md-heading font-semibold text-ink">2 · Tokens</h2>
+        <span class="text-xs-label text-ink-muted uppercase tracking-wide">
+            {% if include_pings %}all calls (enumeration pings included){% else %}real calls (enumeration pings excluded){% endif %}
+        </span>
+    </div>
+    <div class="overflow-x-auto border-t border-line-subtle">
+        <table class="w-full text-sm-body">
+            <thead>
+                <tr class="bg-raised text-left">
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Prefix</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Name</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">User</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Tools</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Status</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Calls total</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Calls · 30d</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Last introspection</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Last real call</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Last error class</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for t in token_rows %}
+                <tr class="ov-row">
+                    <td class="px-4 py-2.5 text-xs font-mono"><a class="text-accent underline" href="?token={{ t.id }}{% if include_pings %}&amp;pings=1{% endif %}">{{ t.prefix }}…</a></td>
+                    <td class="px-4 py-2.5 text-xs text-ink">{{ t.name|default:"—" }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono text-ink-secondary">{{ t.username }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono">{{ t.tools }}</td>
+                    <td class="px-4 py-2.5 text-xs"><span class="ov-status ov-{{ t.status }}">{{ t.status }}</span></td>
+                    <td class="px-4 py-2.5 text-xs font-mono">{{ t.total }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono">{{ t.total_30d }}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{% if t.last_used_at %}{{ t.last_used_at|date:"M d, H:i" }}{% else %}—{% endif %}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{% if t.last_call_at %}{{ t.last_call_at|date:"M d, H:i" }}{% else %}—{% endif %}</td>
+                    <td class="px-4 py-2.5 text-xs">{% if t.last_error_class %}<code class="break-all">{{ t.last_error_class }}</code>{% else %}—{% endif %}</td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="10" class="px-4 py-2.5 text-xs text-ink-muted">No MCP tokens minted yet.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+{% if drilldown_token %}
+{# ── (c) Per-token drilldown — the selected token only (plan §2c) ──────── #}
+<div id="token-drilldown">
+<section id="drilldown" class="panel mb-6">
+    <div class="panel-header flex items-baseline justify-between gap-3 flex-wrap">
+        <h2 class="text-md-heading font-semibold text-ink">3 · Token drilldown — <span class="font-mono">{{ drilldown_token.prefix }}…</span> {{ drilldown_token.name|default:"—" }}</h2>
+        <span class="text-xs-label text-ink-muted uppercase tracking-wide">
+            {% if include_pings %}all call rows (enumeration pings included){% else %}real calls (enumeration pings excluded){% endif %}
+        </span>
+    </div>
+    <div class="panel-body px-4 py-3 border-b border-line-subtle text-sm text-ink-soft">
+        <p>
+            {% if include_pings %}All call rows (enumeration pings included){% else %}Real calls (enumeration pings excluded){% endif %}: {{ drilldown_total }} · errors: {{ drilldown_errors }}
+        </p>
+    </div>
+    <div class="overflow-x-auto">
+        <table class="w-full text-sm-body">
+            <thead>
+                <tr class="bg-raised text-left">
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Tool</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Calls</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Errors</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Error families</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Raw error classes</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in drilldown_rows %}
+                <tr class="ov-row">
+                    <td class="px-4 py-2.5 text-xs"><code class="break-all">{{ row.tool }}</code></td>
+                    <td class="px-4 py-2.5 text-xs font-mono">{{ row.calls }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono">{{ row.errors }}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{% for family, n in row.error_families.items %}<code>{{ family }}</code> × {{ n }}{% if not forloop.last %}, {% endif %}{% empty %}—{% endfor %}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{% for cls, n in row.error_classes.items %}<code class="break-all">{{ cls }}</code> × {{ n }}{% if not forloop.last %}, {% endif %}{% empty %}—{% endfor %}</td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="5" class="px-4 py-2.5 text-xs text-ink-muted">No call rows for this token under the current ping filter.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+</div>
+<!-- /token-drilldown -->
+{% endif %}
+
+{# ── (d) Operator keys — the MANAGEMENT plane, never merged into usage ─── #}
+<section id="operator-keys" class="panel mb-6">
+    <div class="panel-header">
+        <h2 class="text-md-heading font-semibold text-ink">4 · Operator keys — management plane</h2>
+    </div>
+    <div class="panel-body px-4 py-3 text-sm text-ink-soft">
+        <p>
+            <strong class="text-ink">This is the management plane, distinct from token usage.</strong>
+            Operator keys authorize admin actions on the management surface; the tables above measure
+            client token usage. The two planes are deliberately never merged.
+        </p>
+    </div>
+    <div class="overflow-x-auto border-t border-line-subtle">
+        <table class="w-full text-sm-body">
+            <thead>
+                <tr class="bg-raised text-left">
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Owner</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Name</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Scope</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Prefix</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Created</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Last used</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Revoked</th>
+                    <th class="px-4 py-2 text-xs-label font-semibold uppercase tracking-wide text-ink-secondary">Admin actions by this owner</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for k in operator_keys %}
+                <tr class="ov-row">
+                    <td class="px-4 py-2.5 text-xs font-mono text-ink">{{ k.owner_username }}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink">{{ k.name|default:"—" }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono text-ink-secondary">{{ k.scope }}</td>
+                    <td class="px-4 py-2.5 text-xs font-mono">{{ k.prefix }}…</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{{ k.created_at|date:"M d, H:i" }}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{% if k.last_used_at %}{{ k.last_used_at|date:"M d, H:i" }}{% else %}—{% endif %}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{% if k.revoked_at %}{{ k.revoked_at|date:"M d, H:i" }}{% else %}—{% endif %}</td>
+                    <td class="px-4 py-2.5 text-xs text-ink-secondary">{{ k.audit_n }} admin actions{% if k.audit_last %}, last at {{ k.audit_last|date:"M d, H:i" }}{% endif %}</td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="8" class="px-4 py-2.5 text-xs text-ink-muted">No operator keys minted.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section id="footnote" class="panel mb-6">
+    <div class="panel-body px-4 py-3 text-sm text-ink-soft">
+        <p>
+            <strong class="text-ink">What counts as a call.</strong>
+            Every metric on this page is real calls (enumeration pings excluded) unless the ping
+            toggle is on. The hidden (and 7-day-purged) enumeration rows are exactly the three
+            session-start pings: <code>__list__</code>, <code>__skills_list__</code>,
+            <code>__resources_list__</code>. Reads of <code>skill:<name></code> documents fetch
+            real content and ARE counted as real usage — they are not pings. Ping rows are also
+            purged after 7 days by retention; real calls keep the 90-day window.
+        </p>
+    </div>
+</section>
+{% endblock %}

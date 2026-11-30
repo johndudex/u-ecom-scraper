@@ -116,6 +116,10 @@ urlpatterns = [
     # page; NOT the service seam (that lives under api/mcp/ below and is
     # internal-only).
     path("mcp/docs/", views.mcp_docs, name="mcp_docs"),
+    # MCP overview dashboard (mcp-dashboard W2, plan §2) — staff-only
+    # cross-tenant page: login + is_staff (404 no-oracle), every service
+    # user, token, and ping-free usage number via scraper.mcp_usage.
+    path("mcp/overview/", views.mcp_overview, name="mcp_overview"),
     path("learnt-skills/<slug:skill_name>/update/", views.learnt_skill_update, name="learnt_skill_update"),
     path("learnt-skills/<slug:skill_name>/delete/", views.learnt_skill_delete, name="learnt_skill_delete"),
     path("api/health/", views.health_api, name="health_api"),

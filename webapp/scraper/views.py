@@ -28,10 +28,12 @@ from django.views.decorators.cache import never_cache
 from src.intake_url_list import coerced_seed_url, missing_url_list_reason
 from src.schema_validation import validate_user_schema
 
+from . import mcp_usage
 from .forms import SiteForm
 from .models import (
     Approval,
     JobListing,
+    McpToken,
     McpTool,
     ProbeCache,
     ScrapeJob,
@@ -4643,5 +4645,145 @@ def mcp_docs(request):
             "mcp_public_url": settings.MCP_PUBLIC_URL,
             "partner_tools": partner_tools,
             "admin_endpoints": admin_endpoint_table(),
+        },
+    )
+
+
+# ── MCP overview dashboard (mcp-dashboard W2, plan §2) ───────────────────────
+@login_required
+def mcp_overview(request):
+    """Staff-only MCP overview dashboard — every service user, every
+    token, a per-token usage drilldown, and the operator-keys card.
+
+    The FIRST cross-tenant page (plan §2 auth ruling): all users'
+    prefixes, usernames, call volumes, and error classes — hence
+    ``is_staff`` (404 for non-staff, the no-oracle tokens.py posture),
+    not the house's plain @login_required. All usage numbers come from
+    scraper.mcp_usage (W1) and are real calls (enumeration pings
+    excluded) by default; ``?pings=1`` opts in and ``?token=<id>``
+    drills into one token (lenient parse: garbage = no selection).
+    Prefixes only — never raw token shapes, never secret column values
+    (leak pinned by webapp/tests/test_mcp_overview_page.py).
+    """
+    if not request.user.is_staff:
+        raise Http404()
+    include_pings = mcp_usage.wants_pings(request.GET.get("pings"))
+    raw_token = (request.GET.get("token") or "").strip()
+    try:
+        token_id = int(raw_token) if raw_token else None
+    except ValueError:
+        token_id = None  # lenient: invalid ?token= renders the full page
+    now = timezone.now()
+
+    # (a) Users — merge users_with_tokens + token buckets + call summary
+    # (dict-keyed left merges keep zero-call / all-revoked users listed).
+    token_counts = mcp_usage.token_counts_per_user(now=now)
+    user_calls = mcp_usage.per_user_summary(include_pings, now=now)
+    users = []
+    for row in mcp_usage.users_with_tokens():
+        uid = row["user_id"]
+        counts = token_counts.get(
+            uid, {"total": 0, "active": 0, "revoked": 0, "expired": 0}
+        )
+        calls = user_calls.get(uid, {})
+        users.append(
+            {
+                "username": calls.get("username") or row["username"],
+                "tokens_total": counts["total"],
+                "tokens_active": counts["active"],
+                "tokens_revoked": counts["revoked"],
+                "tokens_expired": counts["expired"],
+                "total": calls.get("total", 0),
+                "total_30d": calls.get("total_30d", 0),
+                "last_call_at": calls.get("last_call_at"),
+            }
+        )
+    users.sort(key=lambda u: u["username"])
+
+    # (b) Tokens — ORM rows annotated with the enabled-tools count
+    # (mcp_admin.py _token_queryset precedent), merged with the W1
+    # summaries. last_used_at is the throttled introspection stamp; the
+    # summary's last_call_at is the last real call — labeled distinctly.
+    calls_by_token = mcp_usage.per_token_summary(include_pings, now=now)
+    last_errors = mcp_usage.last_error_class_by_token(include_pings)
+    token_rows = []
+    for token in (
+        McpToken.objects.select_related("api_key__user")
+        .annotate(tools_enabled=Count("enabled_tools"))
+        .order_by("pk")
+    ):
+        summary = calls_by_token.get(token.pk, {})
+        if token.revoked_at is not None:
+            status = "revoked"
+        elif token.expires_at is not None and token.expires_at <= now:
+            status = "expired"
+        else:
+            status = "active"
+        token_rows.append(
+            {
+                "id": token.pk,
+                "prefix": token.prefix,
+                "name": token.name,
+                "username": (
+                    token.api_key.user.username if token.api_key else "—"
+                ),
+                "tools": token.tools_enabled,
+                "status": status,
+                "total": summary.get("total", 0),
+                "total_30d": summary.get("total_30d", 0),
+                "last_used_at": token.last_used_at,
+                "last_call_at": summary.get("last_call_at"),
+                "last_error_class": last_errors.get(token.pk, ""),
+            }
+        )
+
+    # (c) Drilldown — only when ?token= selects an EXISTING token.
+    drilldown_token = None
+    drilldown_rows = []
+    drilldown_total = 0
+    drilldown_errors = 0
+    if token_id is not None:
+        drilldown_token = next(
+            (t for t in token_rows if t["id"] == token_id), None
+        )
+        if drilldown_token is not None:
+            summary = calls_by_token.get(token_id, {})
+            drilldown_total = summary.get("total", 0)
+            drilldown_errors = summary.get("errors", 0)
+            drilldown_rows = mcp_usage.per_token_by_tool(token_id, include_pings)
+
+    # (d) Operator-keys card — the MANAGEMENT plane (plan §2d): kept a
+    # separate card, never merged into the token-usage tables. Audit
+    # counts attach per key owner for the "N admin actions" column.
+    operator = mcp_usage.operator_overview()
+    audit_by_actor = operator["audit_by_actor"]
+    operator_keys = []
+    for key in operator["operator_keys"]:
+        audit = audit_by_actor.get(key["owner_id"], {})
+        operator_keys.append({**key, "audit_n": audit.get("n", 0), "audit_last": audit.get("last")})
+
+    # Ping-toggle hrefs — PRESERVE ?token= when a drilldown is selected.
+    base_qs = f"?token={token_id}" if token_id is not None else ""
+    if include_pings:
+        toggle_href = base_qs + ("&pings=" if base_qs else "?pings=")
+        toggle_label = "Ping rows: shown · hide"
+    else:
+        toggle_href = base_qs + ("&pings=1" if base_qs else "?pings=1")
+        toggle_label = "Ping rows: hidden · show"
+
+    return render(
+        request,
+        "scraper/mcp_overview.html",
+        {
+            "users": users,
+            "token_rows": token_rows,
+            "include_pings": include_pings,
+            "toggle_href": toggle_href,
+            "toggle_label": toggle_label,
+            "drilldown_token": drilldown_token,
+            "drilldown_rows": drilldown_rows,
+            "drilldown_total": drilldown_total,
+            "drilldown_errors": drilldown_errors,
+            "operator_keys": operator_keys,
         },
     )

@@ -530,6 +530,13 @@
             catalog resync (superuser), and the audit trail.
         </p>
         <p>
+            <strong class="text-ink">Usage reads.</strong> By default,
+            usage reads omit the automatic enumeration pings; append
+            <code>?include_pings=true</code> to see them.{% if user.is_staff %}
+            Staff: the <a class="text-accent underline" href="{% url 'mcp_overview' %}">MCP overview page</a>
+            lists every user, token, and per-token usage on one screen.{% endif %}
+        </p>
+        <p>
             Minting over this API follows the admin rules with two notes
             worth knowing before you script it:
         </p>
