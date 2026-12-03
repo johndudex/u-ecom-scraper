@@ -275,6 +275,27 @@ class ScrapeJob(models.Model):
         on_delete=models.SET_NULL, related_name="+",
     )
 
+    # [wave-78] Rerun-triage lane. Flat char column — no new tables. "" =
+    # untriaged (today's path, byte-identical); the values are stamped by
+    # Layer 0 (deterministic, in job_restart) / Layer 1 (one cheap LLM call,
+    # in the celery task — wave 79). Rationale lives in SessionLog (the audit
+    # model), NOT in a column. Lanes 3-5 are choices only until waves 80/81.
+    LANE_PROJECT = "1_project"      # re-project prior output; no pipeline
+    LANE_REEXTRACT = "2_reextract"  # run existing scraper + projection
+    LANE_PATCH = "3_patch"          # tester-first patch cycle (wave 81)
+    LANE_SELECTIVE = "4_selective"  # today's selective rescrape diff
+    LANE_FULL = "5_full"            # force_full wipe + regenerate
+    LANE_CHOICES = [
+        (LANE_PROJECT, "Project-Only"),
+        (LANE_REEXTRACT, "Re-Extract"),
+        (LANE_PATCH, "Patch"),
+        (LANE_SELECTIVE, "Selective"),
+        (LANE_FULL, "Full Rebuild"),
+    ]
+    triage_lane = models.CharField(
+        max_length=12, blank=True, default="", choices=LANE_CHOICES
+    )
+
     error_message = models.TextField(blank=True, default="")
     # Provenance for the event outbox: only created_via="api" (partner API)
     # jobs emit events — internal intake traffic stays out of the outbox
@@ -409,6 +430,9 @@ class Approval(models.Model):
     TYPE_FIELD_CONFIRM = "field_confirm"
     TYPE_EXECUTION = "execution"
     TYPE_SKILL_UPDATE = "skill_update"
+    # [wave-79 A4] lane 3→4 / 4→5 triage escalation — the approval gate that
+    # authorizes full-workflow spend without minting a job silently.
+    TYPE_TRIAGE_ESCALATION = "triage_escalation"
 
     TYPE_CHOICES = [
         (TYPE_RESCRAPE, "Re-scrape Confirmation"),
@@ -419,6 +443,7 @@ class Approval(models.Model):
         (TYPE_FIELD_CONFIRM, "Field Confirmation"),
         (TYPE_EXECUTION, "Execution Approval"),
         (TYPE_SKILL_UPDATE, "Skill File Update"),
+        (TYPE_TRIAGE_ESCALATION, "Triage Escalation"),
     ]
 
     STATUS_PENDING = "pending"

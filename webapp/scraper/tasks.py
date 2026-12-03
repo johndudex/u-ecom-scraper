@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -2095,7 +2096,11 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
         # post-mortem arms below (soft-limit / exception) never touch the
         # workspace, so they need no entry.
         with _invocation_scope(job):
-            _run_graph_job(job, rescrape=rescrape, force_full=force_full)
+            # [wave-79] The lane router replaces the direct graph call: lane
+            # 1/2 executors run pre-graph (no writer, no tester); everything
+            # else — and every RERUN_TRIAGE=off row — takes today's graph
+            # path. The Layer-1 LLM call rides the usage-recording scope.
+            _route_job_lane(job, rescrape=rescrape, force_full=force_full)
     except SoftTimeLimitExceeded:
         # [wave-37 W37-3a] The soft-limit kill lands mid-graph; finalize from
         # on-disk evidence so a run that already wrote real items is not
@@ -2166,7 +2171,8 @@ def _emit_running_transition(job: ScrapeJob) -> None:
         logger.warning("job %s: inprogress emit: %s", job.id, exc)
 
 
-def _run_graph_job(job: ScrapeJob, rescrape: bool = False, force_full: bool = False) -> None:
+def _run_graph_job(job: ScrapeJob, rescrape: bool = False, force_full: bool = False,
+                   triage_lane: str | None = None) -> None:
     """Build the graph, stream events, and handle interrupts."""
     _seed_pipeline_steps(job)
     service = LangGraphService()
@@ -2231,6 +2237,11 @@ def _run_graph_job(job: ScrapeJob, rescrape: bool = False, force_full: bool = Fa
         # rescrape gate) + the archive wipe / no-selective-reuse behavior.
         initial_state["rescrape"] = True
         initial_state["force_full"] = True
+    # [wave-79] Thread the triage stamp into graph state (needed by wave 81's
+    # lane-3 arming; declared in agents/state.py so langgraph keeps it).
+    _tri = triage_lane or job.triage_lane
+    if _tri:
+        initial_state["triage_lane"] = _tri
 
     # ── Attach RedisLogHandler for system log streaming ────────────────
     from .log_handler import RedisLogHandler
@@ -4914,6 +4925,71 @@ def _finalize_job(job: ScrapeJob) -> None:
         except Exception as exc:
             logger.warning("Job %d: output index hook: %s", job.id, exc)
 
+    # ── [wave-30] Close lingering steps — the shared closer, called from
+    #    the finalize body (the lane executors get the same close from the
+    #    tail's default arm).
+    _close_open_steps(job)
+    # ── [wave-79 A8] The finalize tail (Site ground truth + honest count +
+    #    terminal stamp + publish) is SHARED with the lane executors now —
+    #    one helper, not a copy-paste.
+    _finalize_job_tail(
+        job,
+        site_slug=site_slug,
+        schema_fields=_schema_fields or None,
+        started_at=job.started_at,
+        close_steps=False,
+    )
+
+
+def _finalize_job_tail(
+    job: ScrapeJob, *, site_slug: str, schema_fields=None,
+    product_count=None, started_at=None, close_steps: bool = True,
+) -> None:
+    """[wave-79 A8] The shared finalize tail — consumed by ``_finalize_job``
+    AND both lane executors (``_run_project_only_job`` / `_run_reextract_job`).
+
+    Contract: conditional writes only — a terminal verdict (FAILED /
+    CANCELLED / COMPLETED / blocked) that already landed on the row is never
+    resurrected (the wave-55 H2 discipline applied to lanes); ``started_at``
+    is stamped when still None (A9); the Site ground-truth block (status
+    flip + output_schema persist + fields_extracted union), the honest file
+    row count, ``completed_at``, the status publish and ``_close_open_steps``
+    all run exactly as the graph path's finalize does.
+    """
+    _mem_status = job.status or ""
+    try:
+        job.refresh_from_db(fields=["status", "started_at"])
+    except Exception:
+        pass
+    if job.status in _TERMINAL_JOB_STATUSES and job.status != _mem_status:
+        # A terminal verdict landed behind the caller's back — it wins.
+        if close_steps:
+            _close_open_steps(job)
+        return
+    # The refresh is for the cancel race ONLY — the caller's verdict
+    # (in-memory status) stays authoritative for a non-terminal row.
+    job.status = _mem_status or job.status
+    if started_at:
+        job.started_at = started_at
+    elif not job.started_at:
+        job.started_at = timezone.now()
+
+    # ── Honest count: the COMPLETED count is the output file's own row
+    #    count (the graph path's correction already ran inside
+    #    _finalize_job, so this arm is a no-op there; the lane executors
+    #    pass theirs or rely on this read).
+    if product_count is None and job.status == ScrapeJob.STATUS_COMPLETED and job.output_file:
+        try:
+            product_count = _output_file_product_count(job.output_file)
+        except Exception as exc:
+            logger.warning("Job %d: output row count failed: %s", job.id, exc)
+            product_count = None
+    if product_count is not None:
+        job.product_count = product_count
+
+    _now = timezone.now()
+    job.completed_at = _now
+
     # ── Update Site model with ground truth ───────────────────────────
     if site_slug:
         try:
@@ -4948,7 +5024,7 @@ def _finalize_job(job: ScrapeJob) -> None:
 
                 # Persist the resolved schema to the DB (revives Site.output_schema
                 # as the integration point the older framework + future re-runs read).
-                if job.status == ScrapeJob.STATUS_COMPLETED and _schema_fields:
+                if job.status == ScrapeJob.STATUS_COMPLETED and schema_fields:
                     try:
                         from src.content_types import (
                             get_content_type,
@@ -4964,7 +5040,7 @@ def _finalize_job(job: ScrapeJob) -> None:
                             "output_key": _out_key,
                             "content_type": (_ct.name if _ct else ""),
                             "fields": merge_field_notes(
-                                _schema_fields, getattr(job, "field_notes", None) or {}
+                                schema_fields, getattr(job, "field_notes", None) or {}
                             ),
                         }
                     except Exception as exc:
@@ -5008,27 +5084,38 @@ def _finalize_job(job: ScrapeJob) -> None:
         except Exception as exc:
             logger.warning("Job %d: Site update failed: %s", job.id, exc)
 
+    # ── [wave-55 H2, applied to lanes] Conditional terminal write: only a
+    #    row that is NOT already terminal (or that carries THIS verdict)
+    #    may be stamped — a verdict that landed between the ladder and this
+    #    write stands.
+    stamped = (
+        ScrapeJob.objects.filter(pk=job.pk)
+        .exclude(status__in=_TERMINAL_JOB_STATUSES - {job.status})
+        .update(
+            status=job.status,
+            started_at=job.started_at,
+            completed_at=_now,
+            product_count=job.product_count,
+            output_file=job.output_file,
+            site_name=job.site_name,
+            platform=job.platform,
+            scraping_method=job.scraping_method,
+            site_folder=job.site_folder,
+            error_message=job.error_message,
+            fields_unavailable=job.fields_unavailable,
+            # [wave-80 A12] the lane-2 executor stamps the projected superset
+            # (graph-path rows carry the same value — same-value write).
+            field_mapping=job.field_mapping,
+        )
+    )
+    if not stamped:
+        return
+    _publish_job_status(job.id, job.status)
     # ── Close any running or pending steps (graph finished but some
     #    deterministic nodes like field_confirmation/execution never update
     #    their own step status). ────────────────────────────────────────────
-    _close_open_steps(job)
-
-    job.completed_at = timezone.now()
-    job.save(
-        update_fields=[
-            "status",
-            "completed_at",
-            "site_name",
-            "platform",
-            "scraping_method",
-            "product_count",
-            "output_file",
-            "site_folder",
-            "error_message",
-            "fields_unavailable",
-        ]
-    )
-    _publish_job_status(job.id, job.status)
+    if close_steps:
+        _close_open_steps(job)
     logger.info(
         "Job %d: finalised with status=%s, products=%d, platform=%s",
         job.id,
@@ -5036,6 +5123,643 @@ def _finalize_job(job: ScrapeJob) -> None:
         job.product_count,
         job.platform,
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [wave-79] Rerun-triage lane execution (lanes 1-2) + escalation + router.
+# Lane 1 = PROJECT-ONLY re-projection (zero pipeline, zero browser, ZERO LLM
+# — A6). Lane 2 lands in wave 80 (shared scraper execution primitive).
+# ═══════════════════════════════════════════════════════════════════════════
+
+_ARTIFACT_INTEGRITY_MARKERS = ("salvage-refused", "corrupt archive", "archive-corrupt")
+
+
+def _lane_started_at_stamp(job: ScrapeJob) -> bool:
+    """[A9] Lane-executor entry stamp: started_at, conditional so a terminal
+    verdict (a cancel that raced the dispatch) is never resurrected."""
+    try:
+        return bool(
+            ScrapeJob.objects.filter(pk=job.pk)
+            .exclude(status__in=_TERMINAL_JOB_STATUSES)
+            .update(started_at=timezone.now())
+        )
+    except Exception:
+        return False
+
+
+def _lane_prior_contract(job: ScrapeJob):
+    """(source_job, prior_resolved, blob, unavailable) for a lane executor."""
+    import scraper.triage as triage_mod
+
+    source = triage_mod._source_job(job)
+    prior_resolved: list = []
+    blob = None
+    if source is not None:
+        blob = getattr(source, "field_mapping", None)
+        if isinstance(blob, dict):
+            prior_resolved = list(blob.get("resolved_fields") or [])
+        if not prior_resolved:
+            prior_resolved = list(getattr(source, "target_fields", None) or [])
+    unavailable = sorted(set(
+        list(getattr(source, "fields_unavailable", None) or [])
+        + list(getattr(job, "fields_unavailable", None) or [])
+    ))
+    return source, prior_resolved, blob, unavailable
+
+
+def _lane_fail_and_escalate(job: ScrapeJob, *, site_slug: str,
+                            reason: str) -> None:
+    """Bounded-failure arm shared by the lane executors: finalize the row
+    FAILED FIRST (B-F9 — finalize-before-dispatch), then escalate."""
+    job.status = ScrapeJob.STATUS_FAILED
+    job.error_message = reason
+    _finalize_job_tail(job, site_slug=site_slug, product_count=0)
+    _maybe_escalate_lane(job)
+
+
+def _project_rows(rows: list, mapping: dict, resolved_fields: list) -> list:
+    """[A6/W27-5] Rename raw record keys → resolved per the mapping blob,
+    then prune to ``resolved ∪ BOOKKEEPING`` in resolved order. Pure."""
+    from src.content_types import BOOKKEEPING_FIELDS, prune_record_to_schema
+    from src.field_mapping import rename_map_from_mapping
+
+    rename = rename_map_from_mapping({"mapping": mapping})
+    allowed = set(resolved_fields) | set(BOOKKEEPING_FIELDS)
+    out: list[dict] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        rec = dict(row)
+        for raw, target in rename.items():
+            if raw in rec:
+                rec[target] = rec.pop(raw)
+        out.append(prune_record_to_schema(rec, allowed, None, order=resolved_fields))
+    return out
+
+
+def _run_project_only_job(job: ScrapeJob) -> None:
+    """[wave-79 §1.4] Lane 1 — PROJECT-ONLY re-projection.
+
+    Re-projects the prior output artifact through the NEW schema: rename +
+    prune, written to a NEW timestamped FM key (never the prior one), then
+    the honest finalize via the shared tail. No LLM, no browser, no scraper
+    write (the md5 invariant), no graph, no Step rows. Bounded failure
+    (unreadable prior / zero projected rows over a rowed prior) → FAILED +
+    silent escalation to lane 2. The honest-reply short-circuit (sole delta
+    = a declared-unavailable chip) stamps the field and runs NOTHING."""
+    import scraper.triage as triage_mod
+
+    slug = _generate_slug(job.url or "")
+    # [A9/F8] entry stamp; refused = a terminal verdict landed first.
+    if not _lane_started_at_stamp(job):
+        logger.info(
+            "Job %d: lane 1 entry stamp refused (status=%s) — not resurrecting",
+            job.id, job.status,
+        )
+        return
+    source, prior_resolved, blob, unavailable = _lane_prior_contract(job)
+    chips = [str(c).strip() for c in (job.target_fields or []) if str(c).strip()]
+
+    # The lane-1 stamp must still classify as a proper diff (envs drift).
+    lane_chk, why = triage_mod.classify_schema_diff(
+        prior_resolved, blob, chips, fields_unavailable=unavailable
+    )
+    if lane_chk != triage_mod.LANE_PROJECT:
+        _lane_fail_and_escalate(
+            job, site_slug=slug,
+            reason=f"lane-1 stamp inconsistent with the schema diff: {why}",
+        )
+        return
+
+    if why.startswith("unavailable-sole-delta"):
+        # Honest reply: the field is appended to the row's declaration and
+        # NOTHING runs — no artifact read, no projection, no pipeline.
+        job.fields_unavailable = sorted(set(
+            unavailable + list(getattr(job, "fields_unavailable", None) or [])
+        ))
+        job.status = ScrapeJob.STATUS_COMPLETED
+        triage_mod.log_triage(job, 0, triage_mod.LANE_PROJECT, f"honest reply: {why}")
+        decision = triage_mod.build_decision(
+            source or job, job, triage_mod.LANE_PROJECT, layer=0, rationale=why,
+        )
+        triage_mod.write_triage_decision(job, decision)
+        triage_mod.publish_triage_decision_fm(job, decision)
+        _finalize_job_tail(job, site_slug=slug)
+        return
+
+    # ── Prior artifact read (FM first). Unreadable → bounded failure. ──
+    prior_key = (getattr(source, "output_file", "") or "").strip() if source else ""
+    if not prior_key:
+        _lane_fail_and_escalate(
+            job, site_slug=slug,
+            reason="lane 1: no prior output artifact on the source job",
+        )
+        return
+    try:
+        import src.artifacts as artifacts
+
+        prior_payload = artifacts.read_json(prior_key)
+    except Exception as exc:
+        _lane_fail_and_escalate(
+            job, site_slug=slug,
+            reason=f"lane 1: prior artifact {prior_key} unreadable: {exc}",
+        )
+        return
+    prior_rows: list = []
+    if isinstance(prior_payload, dict):
+        for _ck in ("products", "jobs", "articles", "results", "items",
+                    "threads", "pages"):
+            _v = prior_payload.get(_ck)
+            if isinstance(_v, list):
+                prior_rows = _v
+                break
+    elif isinstance(prior_payload, list):
+        prior_rows = prior_payload
+    prior_had_rows = bool(prior_rows) or bool(
+        getattr(source, "product_count", 0) or 0
+    )
+
+    # [A6] Mechanically LLM-free resolution — never tasks._resolve_field_mapping.
+    from src.content_types import get_output_key_label
+    from src.field_mapping import (
+        content_hash_for,
+        resolve_mapping,
+        resolved_fields_from_mapping,
+    )
+
+    mapping, _warnings = resolve_mapping(
+        chips, job.page_type or "product", llm_fn=None
+    )
+    resolved_fields = resolved_fields_from_mapping({"mapping": mapping}) or chips
+    projected = _project_rows(prior_rows, mapping, resolved_fields)
+
+    if not projected and prior_had_rows:
+        _lane_fail_and_escalate(
+            job, site_slug=slug,
+            reason=(
+                "lane 1 projection yielded 0 rows over a rowed prior "
+                f"({prior_key})"
+            ),
+        )
+        return
+
+    _out_key_label, _ = get_output_key_label(job.page_type or "product")
+    _now = datetime.now()
+    new_key = (
+        f"scrapers/{slug}/output_{_now:%Y-%m-%d_%H%M%S_%f}_{os.getpid()}.json"
+    )
+    try:
+        import src.artifacts as artifacts
+
+        artifacts.write_json(new_key, {_out_key_label: projected})
+    except Exception as exc:
+        _lane_fail_and_escalate(
+            job, site_slug=slug,
+            reason=f"lane 1: output publish failed: {exc}",
+        )
+        return
+    count = _output_file_product_count(new_key)
+    job.output_file = new_key
+    job.fields_unavailable = sorted(set(unavailable))
+    job.field_mapping = {
+        "mapping": mapping,
+        "resolved_fields": resolved_fields,
+        "content_hash": content_hash_for(chips, job.page_type or "product"),
+    }
+    job.status = ScrapeJob.STATUS_COMPLETED
+    decision = triage_mod.build_decision(
+        source or job, job, triage_mod.LANE_PROJECT, layer=0, rationale=why,
+        coverage=triage_mod.coverage_scan(projected),
+    )
+    triage_mod.write_triage_decision(job, decision)
+    triage_mod.publish_triage_decision_fm(job, decision)
+    _finalize_job_tail(job, site_slug=slug, product_count=count)
+    # Best-effort keep-newest-5 prune (never the job's own file).
+    try:
+        _prune_fm_outputs(job, slug)
+    except Exception as exc:
+        logger.warning("Job %d: lane-1 FM prune skipped: %s", job.id, exc)
+
+
+def _triage_exec_heartbeat(job: ScrapeJob, message: str) -> None:
+    """[A9/F8] Lane-executor heartbeat: one [TRIAGE-EXEC] SessionLog row —
+    the Q5 redrive predicate excludes rows with SessionLog activity, so a
+    slow lane run must stay visible as alive. Never raises."""
+    try:
+        from agents.graph import _log_event_row
+
+        _log_event_row(getattr(job, "id", 0) or 0, "triage",
+                       f"[TRIAGE-EXEC] {message}")
+    except Exception:
+        pass
+
+
+def _run_reextract_job(job: ScrapeJob) -> None:
+    """[wave-80] Lane 2 — RE-EXTRACT: run the EXISTING scraper UNCHANGED
+    (bytes untouched — no writer, no tester, no graph) and re-project the
+    fresh output through the new schema. Execution goes through the shared
+    ``scraper_exec.run_existing_scraper`` primitive (the same code
+    ``views.site_rerun`` runs). Bounded failure (exec error, zero rows, or
+    a newly-required field key absent across ALL rows) → FAILED + silent
+    escalation to lane 3 (finalize BEFORE dispatch, B-F9)."""
+    import scraper.scraper_exec as scraper_exec
+    import scraper.triage as triage_mod
+    from scraper.site_match import find_site
+
+    slug = _generate_slug(job.url or "")
+    # [A9/F8] entry stamp (conditional — never resurrect a terminal row) +
+    # the first [TRIAGE-EXEC] heartbeat.
+    if not _lane_started_at_stamp(job):
+        logger.info(
+            "Job %d: lane 2 entry stamp refused (status=%s) — not resurrecting",
+            job.id, job.status,
+        )
+        return
+    _triage_exec_heartbeat(
+        job, f"lane 2 starting for {job.url}: re-extract via the existing scraper"
+    )
+
+    site = find_site(job.url)
+    if site is None:
+        job.status = ScrapeJob.STATUS_FAILED
+        job.error_message = f"lane 2: no Site row for {job.url}"
+        _finalize_job_tail(job, site_slug=slug, product_count=0)
+        return
+
+    # [A2] lineage-bound scraper: the SOURCE job's per-job artifact is
+    # preferred; the FM production scraper.py is the logged fallback.
+    source = triage_mod._source_job(job)
+    bound_key = ""
+    if source is not None:
+        per_job_key = f"scrapers/{slug}/jobs/scraper-{source.id}.py"
+        try:
+            import src.artifacts as artifacts
+
+            if artifacts.exists(per_job_key):
+                bound_key = per_job_key
+        except Exception:
+            bound_key = ""
+    if not bound_key:
+        bound_key = site.default_scraper_path
+        logger.info(
+            "Job %d: lane 2 scraper binding fallback → production %s "
+            "(no per-job artifact)", job.id, bound_key,
+        )
+    _triage_exec_heartbeat(job, f"executing scraper {bound_key}")
+
+    payload, count, error = scraper_exec.run_existing_scraper(
+        site, scraper_key=bound_key
+    )
+    _triage_exec_heartbeat(
+        job, f"execution returned count={count} error={error or 'none'}"
+    )
+
+    chips = [str(c).strip() for c in (job.target_fields or []) if str(c).strip()]
+
+    # ── Bounded-failure ladder (B-F9: finalize FIRST, then escalate). ──
+    if error or not payload or count == 0:
+        _lane_fail_and_escalate(
+            job, site_slug=slug,
+            reason=(
+                f"lane 2 execution failed ({bound_key}): "
+                f"{error or 'no output payload'}"
+            ),
+        )
+        return
+
+    prior_resolved, _blob, unavailable = _lane_prior_contract_fields(job)
+    prior_set = set(prior_resolved)
+    newly_required = [
+        c for c in chips
+        if c not in prior_set and c not in set(unavailable)
+    ]
+    if newly_required:
+        _all_rows = [r for r in _payload_rows(payload) if isinstance(r, dict)]
+        if _all_rows:
+            missing = [
+                c for c in newly_required
+                if all(not _substantive_row_value(r, c) for r in _all_rows)
+            ]
+            if missing:
+                _lane_fail_and_escalate(
+                    job, site_slug=slug,
+                    reason=(
+                        "lane 2: newly-required field key(s) absent across ALL "
+                        f"fresh rows: {', '.join(missing)} — the field was NOT "
+                        "already captured"
+                    ),
+                )
+                return
+
+    # ── Success: lane-1 projection discipline (A6 — LLM-free resolve). ──
+    from src.content_types import get_output_key_label
+    from src.field_mapping import (
+        content_hash_for,
+        resolve_mapping,
+        resolved_fields_from_mapping,
+    )
+
+    mapping, _warnings = resolve_mapping(
+        chips, job.page_type or "product", llm_fn=None
+    )
+    resolved_fields = resolved_fields_from_mapping({"mapping": mapping}) or chips
+    projected = _project_rows(_payload_rows(payload), mapping, resolved_fields)
+
+    _out_key_label, _ = get_output_key_label(job.page_type or "product")
+    _now = datetime.now()
+    new_key = (
+        f"scrapers/{slug}/output_{_now:%Y-%m-%d_%H%M%S_%f}_{os.getpid()}.json"
+    )
+    try:
+        import src.artifacts as artifacts
+
+        artifacts.write_json(new_key, {_out_key_label: projected})
+    except Exception as exc:
+        _lane_fail_and_escalate(
+            job, site_slug=slug, reason=f"lane 2: output publish failed: {exc}",
+        )
+        return
+    count = _output_file_product_count(new_key)
+    job.output_file = new_key
+    job.fields_unavailable = sorted(set(unavailable))
+    job.field_mapping = {
+        "mapping": mapping,
+        "resolved_fields": resolved_fields,
+        "content_hash": content_hash_for(chips, job.page_type or "product"),
+    }
+    # [A12] The mapper GROWS: refresh the Site field-mapping cache with the
+    # same blob so the next identical contract reuses it instead of re-firing.
+    try:
+        _site_cache = find_site(job.url)
+        if _site_cache is not None:
+            _hash = content_hash_for(chips, job.page_type or "product")
+            _cache = dict(_site_cache.field_mapping_cache or {})
+            _cache[_hash] = {
+                "mapping": mapping,
+                "resolved_fields": resolved_fields,
+                "content_hash": _hash,
+            }
+            _site_cache.field_mapping_cache = _cache
+            _site_cache.save(update_fields=["field_mapping_cache"])
+    except Exception as exc:
+        logger.warning("Job %d: Site field_mapping_cache refresh failed: %s",
+                       job.id, exc)
+
+    decision = triage_mod.build_decision(
+        source or job, job, ScrapeJob.LANE_REEXTRACT, layer=1,
+        rationale="lane 2: existing scraper re-executed; projected to the new schema",
+        coverage=triage_mod.coverage_scan(projected),
+    )
+    triage_mod.write_triage_decision(job, decision)
+    triage_mod.publish_triage_decision_fm(job, decision)
+
+    job.status = ScrapeJob.STATUS_COMPLETED
+    _triage_exec_heartbeat(
+        job, f"projection complete: {count} row(s) in {new_key}"
+    )
+    _finalize_job_tail(job, site_slug=slug, product_count=count)
+    try:
+        _prune_fm_outputs(job, slug)
+    except Exception as exc:
+        logger.warning("Job %d: lane-2 FM prune skipped: %s", job.id, exc)
+
+
+def _payload_rows(payload) -> list:
+    """The record rows of an output payload (known record keys, else the
+    first list of dicts). Mirrors the finalize read chain."""
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for _ck in ("products", "jobs", "articles", "results", "items",
+                    "threads", "pages"):
+            _v = payload.get(_ck)
+            if isinstance(_v, list):
+                return _v
+        for _v in payload.values():
+            if isinstance(_v, list) and _v and isinstance(_v[0], dict):
+                return _v
+    return []
+
+
+def _lane_prior_contract_fields(job: ScrapeJob):
+    """(prior_resolved, blob, unavailable) — the light contract half of
+    ``_lane_prior_contract`` for executors that already resolved source."""
+    import scraper.triage as triage_mod
+
+    source = triage_mod._source_job(job)
+    prior_resolved: list = []
+    blob = None
+    if source is not None:
+        blob = getattr(source, "field_mapping", None)
+        if isinstance(blob, dict):
+            prior_resolved = list(blob.get("resolved_fields") or [])
+        if not prior_resolved:
+            prior_resolved = list(getattr(source, "target_fields", None) or [])
+    unavailable = sorted(set(
+        list(getattr(source, "fields_unavailable", None) or [])
+        + list(getattr(job, "fields_unavailable", None) or [])
+    ))
+    return prior_resolved, blob, unavailable
+
+
+def _substantive_row_value(row: dict, key: str) -> bool:
+    try:
+        import scraper.triage as triage_mod
+
+        return triage_mod._substantive(row.get(key))
+    except Exception:
+        return False
+
+
+def _triage_escalation_approval_gate(job: ScrapeJob, reason: str) -> None:
+    """[A4] 3→4 / 4→5 escalation = an APPROVAL gate, not a silent mint: a
+    pending TYPE_TRIAGE_ESCALATION Approval + WAITING_APPROVAL row. The
+    approve handler (stream C) creates the next-lane job."""
+    from scraper.models import Approval
+
+    try:
+        Approval.objects.create(
+            job=job,
+            approval_type=Approval.TYPE_TRIAGE_ESCALATION,
+            question=(
+                f"[TRIAGE-ESCALATE] lane {job.triage_lane} escalation gate: "
+                f"{reason}. Approving continues the chain into full-workflow "
+                "spend."
+            ),
+            status=Approval.STATUS_PENDING,
+        )
+        # A FAILED row is itself terminal — the gate may move the row's OWN
+        # verdict to WAITING_APPROVAL, but never resurrect a DIFFERENT
+        # terminal verdict that landed behind our back.
+        ScrapeJob.objects.filter(pk=job.pk).exclude(
+            status__in=_TERMINAL_JOB_STATUSES - {job.status}
+        ).update(status=ScrapeJob.STATUS_WAITING_APPROVAL)
+        job.status = ScrapeJob.STATUS_WAITING_APPROVAL
+        _publish_job_status(job.id, ScrapeJob.STATUS_WAITING_APPROVAL)
+        logger.warning(
+            "Job %d: triage escalation gate armed (%s) — WAITING_APPROVAL",
+            job.id, reason,
+        )
+    except Exception as exc:
+        logger.warning("Job %d: triage escalation gate failed: %s", job.id, exc)
+
+
+def _maybe_escalate_lane(job: ScrapeJob):
+    """[wave-79 A4] Lane escalation.
+
+    Lanes 1→2 and 2→3 are SILENT (bounded → bounded, cheaper than the run
+    the click already authorized): a NEW row with full lineage
+    (parent/origin, [TRIAGE-ESCALATE] notes, next lane) + a dispatch with
+    rescrape=True — the failed row must ALREADY be finalized BEFORE the
+    dispatch call (B-F9). Lanes 3→4 and 4→5 are APPROVAL gates (A4) — no
+    new job until a human approves; lane 4→5 fires ONLY on
+    artifact-integrity failures (the job-12 poison class). Lane 5 or an
+    unknown lane → None (chain cap). Re-checks ``triage_mode() != "off"``
+    at EXECUTION time (A12/F11). Returns the new row, or None."""
+    import scraper.triage as triage_mod
+
+    if triage_mod.triage_mode() == "off":
+        return None
+    try:
+        job.refresh_from_db(
+            fields=["status", "triage_lane", "error_message", "origin_job_id"]
+        )
+    except Exception:
+        pass
+    lane = job.triage_lane or ""
+    if job.status != ScrapeJob.STATUS_FAILED:
+        return None  # only failed rows escalate
+    next_lane = {
+        ScrapeJob.LANE_PROJECT: ScrapeJob.LANE_REEXTRACT,
+        ScrapeJob.LANE_REEXTRACT: ScrapeJob.LANE_PATCH,
+    }.get(lane)
+    if next_lane:
+        bound = (
+            f"lane {lane} bounded failure "
+            f"({(job.error_message or '')[:160]})"
+        )
+        try:
+            new = ScrapeJob.objects.create(
+                url=job.url,
+                product_url=job.product_url,
+                currency=job.currency,
+                page_type=job.page_type,
+                input_mode=job.input_mode,
+                search_criteria=job.search_criteria,
+                search_url=job.search_url,
+                target_fields=job.target_fields,
+                field_notes=job.field_notes,
+                scope=job.scope,
+                scope_value=job.scope_value,
+                schema_text=job.schema_text,
+                notes=(
+                    (job.notes or "")
+                    + f"\n[TRIAGE-ESCALATE] from job {job.id}: {bound}"
+                ).strip(),
+                full_extraction=job.full_extraction,
+                skip_approvals=job.skip_approvals,
+                dagster_enabled=job.dagster_enabled,
+                user=job.user,
+                parent_job=job,
+                origin_job=job.origin_job or job,
+                triage_lane=next_lane,
+                created_via=job.created_via,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Job %d: escalation row create failed: %s", job.id, exc
+            )
+            return None
+        triage_mod.log_triage(
+            job, 0, next_lane,
+            f"escalation {lane} → {next_lane}: {bound}",
+        )
+        triage_mod.log_triage(
+            new, 0, next_lane,
+            f"escalated from job {job.id}: {bound}",
+        )
+        dispatch_scrape_job(new.id, rescrape=True)
+        return new
+    if lane == ScrapeJob.LANE_PATCH:
+        # A4: 3→4 crosses into full-workflow spend — approval gate.
+        _triage_escalation_approval_gate(
+            job,
+            f"lane 3 exhausted (tester bound): {(job.error_message or '')[:160]}",
+        )
+        return None
+    if lane == ScrapeJob.LANE_SELECTIVE:
+        # 4→5 ONLY on the artifact-integrity class; ordinary extraction
+        # failures end FAILED as today (lane 5 wipes the shared archive).
+        err = (job.error_message or "").lower()
+        if any(m in err for m in _ARTIFACT_INTEGRITY_MARKERS):
+            _triage_escalation_approval_gate(
+                job,
+                f"artifact-integrity failure: {(job.error_message or '')[:160]}",
+            )
+        return None
+    return None  # lane 5 / untriaged — chain cap
+
+
+def _route_job_lane(job: ScrapeJob, rescrape: bool = False,
+                    force_full: bool = False) -> None:
+    """[wave-79] The celery lane router — replaces the single
+    ``_run_graph_job`` call inside run_scrape_task's ``_invocation_scope``
+    (A12: the layer-1 LLM call then rides the existing usage-recording
+    path). Lanes 1-2 run pre-graph (no graph, no writer); lanes 3-5 and
+    untriaged rows take the graph. After a lane-3/4 graph run the row is
+    RE-FETCHED (B-F9 — it may be WAITING_APPROVAL) and escalated only on
+    FAILED."""
+    import scraper.triage as triage_mod
+
+    mode = triage_mod.triage_mode()
+    lane = (getattr(job, "triage_lane", "") or "").strip()
+    # [A3] the DETERMINISTIC fix-shaped gate runs before ANY triage: a
+    # plain no-change rerun (the job-736 shape) pays no Layer-1 LLM call,
+    # writes no [TRIAGE] rows, and takes today's graph path byte-identically.
+    if (
+        not lane
+        and rescrape
+        and mode != "off"
+        and triage_mod.is_fix_shaped_rerun(job)
+    ):
+        lane = triage_mod.run_layer1_triage(job) or ""
+        if lane:
+            try:
+                job.triage_lane = lane
+                job.save(update_fields=["triage_lane"])
+            except Exception:
+                pass
+            triage_mod.log_triage(
+                job, 1, lane, "layer-1 verdict stamped; dispatching by lane"
+            )
+    if mode == "off":
+        _run_graph_job(job, rescrape=rescrape, force_full=force_full)
+        return
+    if lane == ScrapeJob.LANE_PROJECT:
+        _run_project_only_job(job)
+        return
+    if lane == ScrapeJob.LANE_REEXTRACT:
+        # [wave-80] the real executor — shared primitive + projection.
+        _run_reextract_job(job)
+        return
+    elif lane == ScrapeJob.LANE_PATCH:
+        triage_mod.log_triage(
+            job, 0, lane,
+            "lane 3 execution lands in wave 81; running selective",
+        )
+        _run_graph_job(job, rescrape=rescrape, force_full=force_full)
+    else:
+        _run_graph_job(job, rescrape=rescrape, force_full=force_full)
+    # [B-F9] Re-fetch after the graph: a triage-escalation interrupt parks
+    # the row WAITING_APPROVAL — never escalation fodder on stale state.
+    if lane in (ScrapeJob.LANE_REEXTRACT, ScrapeJob.LANE_PATCH,
+                ScrapeJob.LANE_SELECTIVE):
+        try:
+            job.refresh_from_db(fields=["status"])
+        except Exception:
+            return
+        if job.status == ScrapeJob.STATUS_FAILED:
+            _maybe_escalate_lane(job)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

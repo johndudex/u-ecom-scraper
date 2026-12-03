@@ -84,6 +84,9 @@ INTERRUPT_TO_APPROVAL_TYPE: dict[str, str] = {
     "review": "execution",
     # T0.4: two consecutive dead code_writer invocations (wall-clock/provider).
     "code_writer_failed": "mechanism",
+    # [wave-79 A4] lane 3→4 / 4→5 escalation crosses into full-workflow
+    # spend — an approval gate, not a silent mint.
+    "triage_escalation": "triage_escalation",
 }
 
 # ═══════════════════════════════════════════════════════════════════════════

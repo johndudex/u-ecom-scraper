@@ -88,6 +88,10 @@ class ScrapeState(TypedDict, total=False):
     # optimization. navigate_skill_review's known-site guard reads THIS; the
     # router's optimization must not shadow first-run learning (jobs 681-683).
     known_site_rerun: bool
+    # [wave-79] Rerun-triage lane stamp ("" = untriaged; values are the
+    # ScrapeJob.LANE_* constants). Declared per the wave-36 M7 rule —
+    # undeclared keys are silently stripped from node updates.
+    triage_lane: str
     # [wave-34 T34-2] check_accessibility proved the list_page seed is itself
     # a product page (probe JSON-LD) and demoted the job to url_list.
     pdp_seed_flip: bool

@@ -3,7 +3,6 @@ import json
 import logging
 import os
 import re
-import subprocess
 import time
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
@@ -126,42 +125,12 @@ def _fm_read_text(key: str) -> str | None:
 
 
 def _gate_rerun_output(data) -> tuple[list | dict, list[str]]:
-    """[wave-55 GAP-6] The rows of a re-run payload, through the finalize gates.
+    """[wave-80] RE-EXPORT — the authority lives in ``scraper_exec`` now;
+    kept importable from ``scraper.views`` for the wave-55 gate tests and
+    any external caller."""
+    from .scraper_exec import _gate_rerun_output as _impl
 
-    ``site_rerun`` is a second output publisher — it writes ``output_*.json``
-    to the File Master and stamps ``Site.product_count`` with no
-    ``run_execution`` behind it — so the COMPLETED stamp's row gates never see
-    the payload and a re-run could re-ship the exact string prices the main
-    path repairs (audit 1208/1215/1176). Same gate, reused, never
-    re-implemented; the container walk mirrors
-    ``scraper.tasks._read_output_payload`` because this payload is already in
-    memory. Anything that is not a record payload comes back untouched.
-
-    Returns ``(payload, gate_notes)`` — [wave-55 GAP-B] the caller owns the
-    dropped-reason record (celery log + the site page's message store), the
-    same surfaces a COMPLETED stamp's job row is on the main path.
-    """
-    if not isinstance(data, (list, dict)):
-        return data, []
-    try:
-        from scraper.tasks import _RESCUE_ROW_KEYS, _gate_output_rows
-    except Exception:
-        return data, []
-    if isinstance(data, list):
-        kept, notes, _changed = _gate_output_rows(data)
-        return kept, notes
-    for key in _RESCUE_ROW_KEYS:
-        value = data.get(key)
-        if isinstance(value, list) and value and isinstance(value[0], dict):
-            kept, notes, _changed = _gate_output_rows(value)
-            data[key] = kept
-            return data, notes
-    for key, value in data.items():
-        if isinstance(value, list) and value and isinstance(value[0], dict):
-            kept, notes, _changed = _gate_output_rows(value)
-            data[key] = kept
-            return data, notes
-    return data, []
+    return _impl(data)
 
 
 def _fm_read_json(key: str):
@@ -812,6 +781,41 @@ def job_restart(request, job_id):
         if _reason:
             return JsonResponse({"error": _reason, "missing_url_list": True}, status=422)
 
+        # ── [wave-78] Layer 0 rerun triage — deterministic + synchronous, ──
+        # BEFORE the row is created. The A3 fix-shaped gate first: a plain
+        # re-run (no prompt/fields/nav/field-notes change) triages NOTHING —
+        # byte-identical to today. Only a fix-shaped change reaches the pure
+        # classifier: a drop/reorder/alias-rename of already-resolved chips
+        # → lane 1_project (stamped when mode=on, logged-only when observe).
+        from .triage import (
+            build_decision,
+            layer0_lane_for_restart,
+            log_triage,
+            restart_changed_vs_prior,
+            triage_mode,
+            write_triage_decision,
+        )
+
+        _mode = triage_mode()
+        _lane_decision, _lane_why, _lane_stamp = "", "", ""
+        _notes_val = _strip_scope_shortfall_notes(
+            rerun_prompt or _post_or_old("notes", job.notes)
+        )
+        _fnotes_val = _restart_field_notes(request, job)
+        if _mode != "off" and restart_changed_vs_prior(
+            job,
+            notes=_notes_val,
+            target_fields=_tf,
+            field_notes=_fnotes_val,
+            search_criteria=_post_or_old("search_criteria", job.search_criteria),
+            search_url=_post_or_old("search_url", job.search_url),
+        ):
+            _cand, _cand_why = layer0_lane_for_restart(job, _tf)
+            if _cand:
+                _lane_decision, _lane_why = _cand, _cand_why
+                if _mode == "on":
+                    _lane_stamp = _cand
+
         new_job = ScrapeJob.objects.create(
             url=job.url,
             product_url=job.product_url,
@@ -825,13 +829,11 @@ def job_restart(request, job_id):
             # same field guidance. [wave-77] The dashboard's edited chip notes
             # (posted field_notes_json) ride via _restart_field_notes — merged
             # with schema_text descriptions exactly like intake.
-            field_notes=_restart_field_notes(request, job),
+            field_notes=_fnotes_val,
             scope=_post_or_old("scope", job.scope),
             scope_value=_post_or_old("scope_value", job.scope_value),
             schema_text=_post_or_old("schema_text", job.schema_text or ""),
-            notes=_strip_scope_shortfall_notes(
-                rerun_prompt or _post_or_old("notes", job.notes)
-            ),
+            notes=_notes_val,
             full_extraction=job.full_extraction,
             skip_approvals=job.skip_approvals,
             # Dagster opt-in carries to the re-run: the intake re-run form posts
@@ -848,7 +850,24 @@ def job_restart(request, job_id):
             # sets these; fresh-create paths stay unlinked).
             parent_job=job,
             origin_job=job.origin_job or job,
+            triage_lane=_lane_stamp,
         )
+
+        # [wave-78 A1] the decision artifact + the audit row land right
+        # after create (SessionLog needs the new row's id). observe logs the
+        # would-run verdict without stamping or writing an artifact.
+        if _lane_decision:
+            if _mode == "on":
+                log_triage(new_job, 0, _lane_decision, _lane_why)
+                write_triage_decision(
+                    new_job,
+                    build_decision(
+                        job, new_job, _lane_decision, layer=0,
+                        rationale=_lane_why, model=None,
+                    ),
+                )
+            else:
+                log_triage(new_job, 0, _lane_decision, _lane_why, observe=True)
 
         from .tasks import dispatch_scrape_job
 
@@ -2071,186 +2090,24 @@ def site_rerun(request, site_id):
     if not site.has_scraper or not site.default_scraper_path:
         return redirect("site_detail", site_id=site.id)
 
-    from django.contrib import messages
+    # [wave-80] The execution core (browser-service POST / local subprocess
+    # staging, output gating, FM publish) is the SHARED primitive now — the
+    # lane-2 re-extract executor runs the very same code path, so the two
+    # can never drift.
+    from .scraper_exec import run_existing_scraper
 
-    import src.artifacts as artifacts
+    _gate_notes: list[str] = []
+    _payload, product_count, _error = run_existing_scraper(
+        site, scraper_key=site.default_scraper_path, gate_notes_sink=_gate_notes
+    )
+    if _error:
+        logger.error("site_rerun: execution failed: %s", _error)
+        product_count = 0
+    if _gate_notes:
+        # [wave-55 GAP-B] the operator surface the site page renders.
+        from django.contrib import messages
 
-    scraper_key = site.default_scraper_path  # FM key now
-    slug = site.slug or ""
-    _source = _fm_read_text(scraper_key) or ""
-
-    if site.input_urls and slug:
-        # [wave-14 job-133] Same full-host seed filter as intake — the FM
-        # file is a seed contract, and a re-run must not resurrect a poison
-        # link that a later job's filter would drop.
-        try:
-            from src.seed_urls import filter_seed_urls
-
-            _seed_urls = filter_seed_urls(site.input_urls, site.url or "")
-        except Exception:
-            _seed_urls = site.input_urls
-        artifacts.write_json(
-            artifacts.scrapers_key(slug, "input_urls.json"),
-            {"urls": _seed_urls},
-        )
-
-    BROWSER_METHODS = {
-        "undetected_chromedriver",
-        "seleniumbase_uc",
-        "playwright",
-        "undetected_chromedriver_scraper",
-        "stealth_browser",
-        "uc_chrome",
-    }
-
-    if site.scraping_method in BROWSER_METHODS:
-        service_url = getattr(
-            settings, "BROWSER_SERVICE_URL", "http://browser_service:8001"
-        )
-        # Anti-bot/Akamai sites: route the scraper through CloakBrowser stealth.
-        # Stateless /scrape: POST the scraper SOURCE (read from FM) + persist the
-        # returned output back to FM.
-        # Read sibling files (input_urls.json, discovery_config.json) from FM for staging
-        _rerun_extra = {}
-        for _sf in ("input_urls.json", "discovery_config.json"):
-            _txt = _fm_read_text(f"scrapers/{site.slug}/{_sf}")
-            if _txt is not None:
-                # [wave-14 job-133] the staged seed gets the same full-host
-                # filter as every other surface — staging reads the file
-                # verbatim, which would otherwise bypass intake entirely.
-                if _sf == "input_urls.json":
-                    try:
-                        import json as _json
-
-                        from src.seed_urls import filter_seed_payload
-
-                        _payload, _drops = filter_seed_payload(
-                            _json.loads(_txt), site.url or ""
-                        )
-                        if _drops:
-                            _txt = _json.dumps(_payload)
-                            logger.warning(
-                                "re-run staging for %s: filtered seed file — %s",
-                                site.slug, _drops,
-                            )
-                    except Exception:
-                        pass
-                _rerun_extra[_sf] = _txt
-        scrape_json = {
-            "scraper_source": _source,
-            "scraper_name": os.path.basename(scraper_key),
-            "extra_files": _rerun_extra,
-            "args": [],
-            "timeout": 3600,
-            # [wave-33 C3] synchronous user-facing hold — no crash-retry ladder.
-            "max_retries": 1,
-        }
-        if getattr(site, "needs_akamai_bypass", False):
-            scrape_json["env_overrides"] = {"STEALTH_BROWSER": "cloak"}
-        try:
-            # W8: cap the synchronous hold — this request occupies a gunicorn
-            # worker (and, post-W4, a SCRAPE slot) for the whole duration; a
-            # 3600s HTTP call was its own hazard. 1200s still covers full
-            # re-runs of the largest verified catalogs.
-            _rerun_timeout = min(int(scrape_json.get("timeout") or 0), 1200)
-            scrape_json["timeout"] = _rerun_timeout
-            from agents.tools.browser_http import post_scrape_with_retry
-
-            _res = post_scrape_with_retry(
-                f"{service_url}/scrape",
-                scrape_json,
-                timeout=_rerun_timeout + 60,
-            )
-            if not _res.ok:
-                raise RuntimeError(_res.error or "browser_service scrape failed")
-            result = _res.data
-            _content = result.get("output_content") or ""
-            _name = result.get("output_name") or ""
-            if _content and _name and slug:
-                # [wave-55 GAP-6] Gate before publishing — the service's own
-                # product_count describes the UNGATED rows, so recompute it
-                # from what actually ships. A payload that is not JSON keeps
-                # the service's count rather than zeroing a real re-run.
-                try:
-                    _payload, _gate_notes = _gate_rerun_output(json.loads(_content))
-                    from src.content_types import count_items_in_output
-                    # [wave-55 GAP-2-r13] Count BEFORE overwriting the bytes:
-                    # if the import/count raises, ``_content`` must still be
-                    # the service's original bytes — those are what the except
-                    # arm's service count describes, so the publisher and the
-                    # credit never describe different row sets.
-                    product_count = count_items_in_output(_payload)
-                    _content = json.dumps(_payload)
-                    if _gate_notes:
-                        logger.warning("site_rerun %s: %s", slug, " | ".join(_gate_notes))
-                        messages.warning(
-                            request, "Re-run gates: " + " | ".join(_gate_notes))
-                except Exception:
-                    # [wave-55 GAP-A] Not JSON / gate unavailable: the service's
-                    # count is all there is — never zero a real re-run on a
-                    # read failure, and never let it overwrite a kept-row count.
-                    product_count = result.get("product_count", 0)
-                try:
-                    artifacts.write(artifacts.scrapers_key(slug, _name), _content.encode("utf-8"))
-                except Exception:
-                    pass
-            else:
-                # [wave-55 GAP-A r12] A 200 with no output bytes is not a
-                # credit and not a 500: scraper_runner answers HTTP 200 with
-                # output_content="" when the scraper exits 0 and
-                # _find_output_file finds nothing (and on its read failure),
-                # and a slugless Site has no key to publish under. No bytes
-                # published -> nothing to re-count, so the service's count
-                # stands — but it must still be ASSIGNED, or the read below
-                # dies on an unbound local instead of redirecting.
-                product_count = result.get("product_count", 0)
-        except Exception as e:
-            logger.error("site_rerun: browser_service failed: %s", e)
-            product_count = 0
-    else:
-        # Local exec: stage the FM source to a tmp dir, run it, publish the output.
-        try:
-            import tempfile
-            with tempfile.TemporaryDirectory() as _td:
-                _local = os.path.join(_td, os.path.basename(scraper_key) or "scraper.py")
-                with open(_local, "w", encoding="utf-8") as _f:
-                    _f.write(_source)
-                result = subprocess.run(
-                    ["python3", _local],
-                    capture_output=True,
-                    text=True,
-                    timeout=3600,
-                    cwd=_td,
-                )
-                product_count = 0
-                if result.returncode == 0:
-                    outs = sorted(
-                        f for f in os.listdir(_td)
-                        if f.startswith("output_") and f.endswith(".json")
-                    )
-                    if outs:
-                        with open(os.path.join(_td, outs[-1]), encoding="utf-8") as f:
-                            _data = json.load(f)
-                        # [wave-55 GAP-6] Same gate the COMPLETED stamp applies,
-                        # before the publish and the count: a dropped row is a
-                        # dropped credit on the Site row too.
-                        _data, _gate_notes = _gate_rerun_output(_data)
-                        if _gate_notes:
-                            logger.warning(
-                                "site_rerun %s: %s", slug, " | ".join(_gate_notes))
-                            messages.warning(
-                                request,
-                                "Re-run gates: " + " | ".join(_gate_notes))
-                        if slug:
-                            try:
-                                artifacts.write_json(artifacts.scrapers_key(slug, outs[-1]), _data)
-                            except Exception:
-                                pass
-                        from src.content_types import count_items_in_output
-                        product_count = count_items_in_output(_data)
-        except Exception as e:
-            logger.error("site_rerun: local execution failed: %s", e)
-            product_count = 0
+        messages.warning(request, "Re-run gates: " + " | ".join(_gate_notes))
 
     site.last_scraped_at = timezone.now()
     site.product_count = product_count
@@ -2258,8 +2115,6 @@ def site_rerun(request, site_id):
 
     return redirect("site_detail", site_id=site.id)
 
-
-@login_required
 def site_scraper_code(request, site_id):
     site = get_object_or_404(Site, pk=site_id)
     if not site.default_scraper_path:

@@ -75,6 +75,10 @@
                     {# [wave-72] core fields the site does not publish — null BY SITE #}
                     <span class="na-badge" title="Site does not publish: {{ job.fields_unavailable|join:', ' }}">{{ job.fields_unavailable|length }} n/a</span>
                     {% endif %}
+                    {% if job.triage_lane %}
+                    {# [wave-78] rerun-triage lane badge — hidden for untriaged rows (A12) #}
+                    <span class="status-badge" title="Triage lane">{{ job.get_triage_lane_display }}</span>
+                    {% endif %}
                     <span class="status-badge {% if job.is_full_extraction %}status-auto_queued{% else %}status-pending{% endif %}">
                         {% if job.is_full_extraction %}Full{% else %}Sample{% endif %}
                     </span>
