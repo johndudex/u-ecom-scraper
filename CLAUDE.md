@@ -216,6 +216,22 @@ Base scrapers per strategy. `code_writer` adapts these:
 
 The per-domain content templates (`article_scraper.py`, `forum_scraper.py`, `generic_content_scraper.py`, `akamai_stealth_scraper.py`) are dead/retired in the current audit and should not be referenced for new work.
 
+### Rerun Triage (waves 76-84)
+
+Restart-shaped reruns pass a triage layer (`webapp/scraper/triage.py`) before the graph:
+**Layer 0** (deterministic, in `views.job_restart`) stamps `ScrapeJob.triage_lane` for
+strict-subset/reorder/rename schema diffs (`1_project` = projection-only); **Layer 1**
+(one cheap small-model call in the celery task) classifies everything else with a real
+fix intent into `2_reextract`/`3_patch`/`4_selective`/`5_full`. A plain no-change rerun
+pays nothing (byte-identical path). Kill switch `RERUN_TRIAGE` ∈ {off, observe, on},
+default **on**, read at call time (flip without redeploy); `off` = the layer is fully
+inert. Lane 3 runs a tester-first edit-over-write patch cycle; its tester-exhaustion
+escalation is an approval gate (interrupt `triage_escalation`). Every triaged job
+carries a lane badge on `/jobs/` and publishes
+`scrapers/{slug}/analysis/triage_decision.json`. The same flow is exposed on the
+partner API (`POST /api/v1/jobs/{id}/restart`) and MCP — the classifier keys on the
+REQUEST SHAPE, not the intake channel. Runbook + ladder: `docs/plans/rerun-triage-rollout.md`.
+
 ## Important Development Notes
 
 ### Agent Playground (`/agent-playground/`)
