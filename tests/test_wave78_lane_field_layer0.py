@@ -640,12 +640,18 @@ class TestMigration:
     def test_no_migration_drift_on_triage_lane(self):
         """The drift guard: exactly ONE migration touches triage_lane — no
         later makemigrations run may produce a second one."""
+        # [AUTHORIZED EDIT 2026-12-03 wave-86] detection tightened from a
+        # bare "triage_lane" substring (which false-positived on 0060's
+        # DEPENDENCY name "0059_scrapejob_triage_lane" — a reference, not a
+        # field definition) to the actual AddField/CreateModel field
+        # declaration, matching the pin's own intent.
         touched = []
         for name in sorted(os.listdir(MIGRATIONS_DIR)):
             if not name.endswith(".py") or name == "__init__.py":
                 continue
             path = os.path.join(MIGRATIONS_DIR, name)
-            if "triage_lane" in open(path, encoding="utf-8").read():
+            src = open(path, encoding="utf-8").read()
+            if 'name="triage_lane"' in src or "name='triage_lane'" in src:
                 touched.append(name)
         assert touched == ["0059_scrapejob_triage_lane.py"], (
             "triage_lane must be added by exactly one migration, got: %s" % touched
