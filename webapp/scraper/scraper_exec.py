@@ -88,7 +88,8 @@ def _publish_output(slug: str, name: str, content: str) -> None:
         logger.warning("scraper_exec: publish %s failed: %s", name, exc)
 
 
-def run_existing_scraper(site, scraper_key=None, *, gate_notes_sink=None):
+def run_existing_scraper(site, scraper_key=None, *, gate_notes_sink=None,
+                         timeout_seconds=None, cli_args=None):
     """Run the site's EXISTING scraper unchanged — browser arm (browser-
     service ``/scrape`` POST, 1200s synchronous-hold cap, retry=1) or local
     arm (staged tmp-dir subprocess, 3600s cap). Returns
@@ -97,7 +98,16 @@ def run_existing_scraper(site, scraper_key=None, *, gate_notes_sink=None):
     ``gate_notes_sink`` (optional list) collects the output-gate's dropped-
     reason rows so the synchronous view can keep its operator surface
     (``messages.warning`` on the site page — [wave-55 GAP-B]); the lane
-    executor just logs them."""
+    executor just logs them.
+
+    [wave-85] ``timeout_seconds`` bounds the run (additive; both params
+    default to ``None`` = exactly today's caps): the browser arm computes
+    ``min(timeout_seconds or 3600, 1200)`` as the synchronous hold (the
+    default path is byte-identical — min(3600, 1200) = 1200) and the client
+    timeout stays hold + 60; the local arm uses ``timeout_seconds or 3600``
+    as the subprocess timeout. ``cli_args`` (e.g. ``["--sample"]``) is
+    passed through as the ``/scrape`` ``args`` payload / appended to the
+    local subprocess command (default ``None`` = today's ``[]``)."""
     def _record_gate_notes(notes):
         if notes and gate_notes_sink is not None:
             try:
@@ -171,7 +181,7 @@ def run_existing_scraper(site, scraper_key=None, *, gate_notes_sink=None):
             "scraper_source": _source,
             "scraper_name": os.path.basename(key),
             "extra_files": _extra,
-            "args": [],
+            "args": list(cli_args) if cli_args else [],
             "timeout": 3600,
             # [wave-33 C3] synchronous user-facing hold — no crash-retry ladder.
             "max_retries": 1,
@@ -181,7 +191,10 @@ def run_existing_scraper(site, scraper_key=None, *, gate_notes_sink=None):
         try:
             # W8: cap the synchronous hold — this request occupies a gunicorn
             # worker (and, post-W4, a SCRAPE slot) for the whole duration.
-            _rerun_timeout = min(int(scrape_json.get("timeout") or 0), 1200)
+            # [wave-85] the caller may bound the hold tighter (lane-1 test
+            # budget); the default path is byte-identical (min(3600, 1200)).
+            _hold = int(timeout_seconds) if timeout_seconds else 3600
+            _rerun_timeout = min(_hold, 1200)
             scrape_json["timeout"] = _rerun_timeout
             from agents.tools.browser_http import post_scrape_with_retry
 
@@ -235,11 +248,16 @@ def run_existing_scraper(site, scraper_key=None, *, gate_notes_sink=None):
             _local = os.path.join(_td, os.path.basename(key) or "scraper.py")
             with open(_local, "w", encoding="utf-8") as _f:
                 _f.write(_source)
+            # [wave-85] cli_args ride the command; timeout_seconds bounds the
+            # subprocess (default 3600 — byte-identical when omitted).
+            _cmd = ["python3", _local]
+            if cli_args:
+                _cmd.extend(list(cli_args))
             result = subprocess.run(
-                ["python3", _local],
+                _cmd,
                 capture_output=True,
                 text=True,
-                timeout=3600,
+                timeout=timeout_seconds or 3600,
                 cwd=_td,
             )
             if result.returncode != 0:

@@ -195,11 +195,19 @@ class TestCallSiteAdoption:
         # views.site_rerun into scraper_exec.run_existing_scraper (A8/F5 shared
         # primitive) — the cap moved with it, byte-for-byte. Pin follows the
         # code's new home; intent unchanged.]
+        # [AUTHORIZED EDIT, 12-03 wave-85: run_existing_scraper grew the
+        # additive timeout_seconds param (lane-1 patch tester); the default
+        # path (param omitted) computes hold=3600 → min(3600, 1200) = the same
+        # 1200s cap. Pin follows the code; intent unchanged — the 1200s
+        # synchronous-hold cap MUST stand and the default MUST stay 3600.]
         src = self._src("webapp/scraper/scraper_exec.py")
-        assert "min(int(scrape_json.get(\"timeout\") or 0), 1200)" in src, (
+        assert "min(_hold, 1200)" in src, (
             "a 3600s synchronous HTTP hold occupies a gunicorn worker (and a "
             "post-W4 SCRAPE slot) for an hour — capped at 1200s"
         )
+        assert (
+            "_hold = int(timeout_seconds) if timeout_seconds else 3600" in src
+        ), "omitting the wave-85 timeout_seconds param must default to 3600"
 
 
 if __name__ == "__main__":

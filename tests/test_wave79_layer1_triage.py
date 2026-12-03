@@ -124,8 +124,13 @@ IMPLEMENTATION CHECKLIST (RED → GREEN — next phase makes ONLY these changes)
               # prior key); product_count = _output_file_product_count(new
               # key); COMPLETED via _finalize_job_tail; publish the A1
               # decision to FM analysis/; _prune_fm_outputs best-effort.
-              # No LLM, no browser, no scraper write (scraper.py md5
-              # invariant), no graph, no Step rows.
+              # No LLM, no graph. [wave-85 contract update] No scraper write
+              # UNLESS the deterministic patch applies cleanly and the
+              # bounded tester passes (LANE1_CODE_PATCH, default on):
+              # refusal/failure keeps the md5 invariant and escalates to
+              # lane 3; a production-scraper ABSENT skips patch+test with
+              # an honest record; Step rows (phase="testing") appear only
+              # on the active patch path.
 
    c. CREATE the escalation helper:
 
