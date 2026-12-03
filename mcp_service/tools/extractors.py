@@ -20,25 +20,34 @@ def register(
     from .. import config
 
     @tool_decorator(server, meta, name="list_extractors", mutating=False)
-    async def list_extractors(page: int = 1, page_size: int = 20) -> dict:
+    async def list_extractors(
+        page: int = 1, page_size: int = 20, all_users: bool = False
+    ) -> dict:
         """List the extractor configurations visible to your key (one per
         site you have run jobs against), most recently updated first.
-        Paginated; up to 100 per page."""
+        Paginated; up to 100 per page. Set all_users to true to include
+        every user's extractors — requires an admin-read key; other keys
+        are refused."""
+        params: dict[str, Any] = {
+            "page": page,
+            "page_size": min(int(page_size), config.settings.list_page_size_cap),
+        }
+        if all_users:
+            params["all_users"] = "true"
         return await call_upstream(
-            upstream,
-            "GET",
-            "/api/v1/extractors",
-            params={
-                "page": page,
-                "page_size": min(int(page_size), config.settings.list_page_size_cap),
-            },
+            upstream, "GET", "/api/v1/extractors", params=params
         )
 
     @tool_decorator(server, meta, name="get_extractor", mutating=False)
-    async def get_extractor(slug: str) -> dict:
+    async def get_extractor(slug: str, all_users: bool = False) -> dict:
         """Fetch one extractor's full configuration by its slug: schema
-        fields, sample URL, content type, currency, and archive state."""
-        return await call_upstream(upstream, "GET", f"/api/v1/extractors/{slug}")
+        fields, sample URL, content type, currency, and archive state. Set
+        all_users to true to read an extractor from every user — requires
+        an admin-read key; other keys are refused."""
+        params = {"all_users": "true"} if all_users else None
+        return await call_upstream(
+            upstream, "GET", f"/api/v1/extractors/{slug}", params=params
+        )
 
     @tool_decorator(server, meta, name="patch_extractor", mutating=True)
     async def patch_extractor(

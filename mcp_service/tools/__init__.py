@@ -69,6 +69,7 @@ CATALOG_META: dict[str, dict[str, Any]] = {
     "list_extractors": {"mutating": False, "cost_hint": "low"},
     "list_jobs": {"mutating": False, "cost_hint": "low"},
     "patch_extractor": {"mutating": True, "cost_hint": "low"},
+    "restart_job": {"mutating": True, "cost_hint": "high"},
     "unarchive_extractor": {"mutating": True, "cost_hint": "low"},
     "validate_schema": {"mutating": False, "cost_hint": "low"},
 }
@@ -77,7 +78,7 @@ CATALOG_META: dict[str, dict[str, Any]] = {
 def register_tools(
     server: FastMCP, *, upstream: UpstreamClient | None = None
 ) -> UpstreamClient:
-    """Register all 17 tools on ``server``; returns the upstream client in
+    """Register all 18 tools on ``server``; returns the upstream client in
     use (constructed from config when not injected — tests inject a
     transport-backed one). Every registration is validated against the
     static CATALOG_META table — a decorator/meta mismatch is an assembly
@@ -133,7 +134,11 @@ async def call_upstream(
 
 
 async def download_upstream(
-    upstream: UpstreamClient, path: str, *, timeout_s: float | None = None
+    upstream: UpstreamClient,
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Same as call_upstream but through the byte-capped streaming path."""
     from fastmcp.exceptions import ToolError
@@ -144,7 +149,9 @@ async def download_upstream(
     api_key = claims.get("upstream_api_key")
     if not isinstance(api_key, str) or not api_key:
         raise ToolError("upstream credentials unavailable for this request")
-    return await upstream.download_json(path, api_key=api_key, timeout_s=timeout_s)
+    return await upstream.download_json(
+        path, api_key=api_key, params=params, timeout_s=timeout_s
+    )
 
 
 def _annotations(*, mutating: bool, destructive: bool) -> dict[str, bool]:

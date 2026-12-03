@@ -108,6 +108,7 @@ def job_events_sse(request, job_id: int):
     wraps JsonResponses; a stream needs its own error handling."""
     # ── auth: header key OR single-use token ──
     api_user = None
+    _key = None
     header_key = request.headers.get("X-API-Key", "").strip()
     if header_key:
         from .auth import resolve_api_key
@@ -136,8 +137,29 @@ def job_events_sse(request, job_id: int):
             e = errors.forbidden()
             return JsonResponse(e.body(), status=e.status)
 
+    # ── [wave-86] ?all_users gate — same grammar as _wants_all_users ──
+    # Absent/falsy = treated absent (byte-identical today); unknown → 422;
+    # truthy without an admin-read key (stream tokens have no key object)
+    # → 403. Admin-read + truthy drops the tenant filter below.
+    all_users = False
+    raw_all = (request.GET.get("all_users") or "").strip().lower()
+    if raw_all:
+        from .views import _ALL_USERS_FALSY, _ALL_USERS_TRUTHY
+
+        if raw_all not in _ALL_USERS_TRUTHY and raw_all not in _ALL_USERS_FALSY:
+            e = errors.ApiError(
+                422, "invalid_request", "all_users must be a boolean."
+            )
+            return JsonResponse(e.body(), status=e.status)
+        if raw_all in _ALL_USERS_TRUTHY:
+            if not getattr(_key, "admin_read", False):
+                e = errors.forbidden("all_users requires an admin-read key.")
+                return JsonResponse(e.body(), status=e.status)
+            all_users = True
+
     # ── tenant scope: own job or 404 ──
-    job = models.ScrapeJob.objects.filter(pk=job_id, user=api_user).first()
+    scope = {} if all_users else {"user": api_user}
+    job = models.ScrapeJob.objects.filter(pk=job_id, **scope).first()
     if job is None:
         e = errors.not_found(f"Job {job_id}")
         return JsonResponse(e.body(), status=e.status)

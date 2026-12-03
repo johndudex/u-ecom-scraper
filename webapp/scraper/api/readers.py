@@ -24,7 +24,7 @@ from ..models import ScrapeJob, Site
 from . import errors
 from .state import partner_state
 from .state import sample_ready as sample_ready_fn
-from .views import _api_get_job, api_view
+from .views import _api_get_job, _wants_all_users, api_view
 
 logger = logging.getLogger("scraper.api")
 
@@ -246,17 +246,20 @@ def _callback_summary(job) -> dict | None:
 
 @api_view(["GET"])
 def job_status(request, job_id: int):
-    job = _api_get_job(request, job_id)
+    # [wave-86] ?all_users widens the tenant filter for admin-read keys.
+    job = _api_get_job(request, job_id, all_users=_wants_all_users(request))
     return JsonResponse(_job_status_payload(job))
 
 
 @api_view(["GET"])
 def list_jobs(request):
+    # [wave-86] ?all_users lists every tenant's jobs for admin-read keys;
+    # everything else (shape, paging, ordering) is unchanged.
     qs = (
-        ScrapeJob.objects.filter(user=request.api_user)
-        .select_related("callback")
-        .order_by("-created_at")
-    )
+        ScrapeJob.objects.all()
+        if _wants_all_users(request)
+        else ScrapeJob.objects.filter(user=request.api_user)
+    ).select_related("callback").order_by("-created_at")
     try:
         page = max(1, int(request.GET.get("page", 1)))
         page_size = int(request.GET.get("page_size", 20))

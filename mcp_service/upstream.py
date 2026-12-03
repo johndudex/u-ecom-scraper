@@ -150,6 +150,7 @@ class UpstreamClient:
         path: str,
         *,
         api_key: str,
+        params: dict[str, Any] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Stream the download route with the byte cap (binding decision 2).
@@ -165,6 +166,7 @@ class UpstreamClient:
             async with self._client.stream(
                 "GET",
                 path,
+                params=params,
                 timeout=(
                     httpx.Timeout(float(timeout_s or DOWNLOAD_TIMEOUT_S))
                 ),

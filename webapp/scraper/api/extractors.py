@@ -22,7 +22,7 @@ from django.utils import timezone
 
 from .. import models
 from . import errors
-from .views import api_view
+from .views import _wants_all_users, api_view
 
 logger = logging.getLogger("scraper.api")
 
@@ -35,25 +35,30 @@ MAX_FIELD_NOTES = 100          # parity with src.schema_validation.MAX_FIELD_NOT
 
 
 # ── tenancy-scoped Site access ───────────────────────────────────────────────
-def _scoped_sites(api_user):
+def _scoped_sites(api_user, all_users=False):
     """Distinct Sites whose url matches any of this key's job urls.
 
     Both slash variants are matched because Site.save keeps a stored url's
     trailing slash while job urls may or may not carry one (the wave-27a
     ``_handle_new_site`` finding).
+
+    [wave-86] ``all_users=True`` (already gated by ``_wants_all_users`` —
+    param present + truthy + admin-read key) drops the user filter on the
+    job-url subquery, so the site set derives from every tenant's jobs.
     """
-    urls = set(
-        models.ScrapeJob.objects.filter(user=api_user)
-        .exclude(url="")
-        .values_list("url", flat=True)
+    jobs = (
+        models.ScrapeJob.objects.all()
+        if all_users
+        else models.ScrapeJob.objects.filter(user=api_user)
     )
+    urls = set(jobs.exclude(url="").values_list("url", flat=True))
     bases = {u.rstrip("/") for u in urls}
     variants = bases | {b + "/" for b in bases}
     return models.Site.objects.filter(url__in=variants)
 
 
-def _get_scoped(slug: str, api_user) -> models.Site:
-    site = _scoped_sites(api_user).filter(slug=slug).first()
+def _get_scoped(slug: str, api_user, all_users=False) -> models.Site:
+    site = _scoped_sites(api_user, all_users=all_users).filter(slug=slug).first()
     if site is None:
         raise errors.not_found(f"Extractor {slug}")
     return site
@@ -102,7 +107,9 @@ def list_extractors(request):
         raise errors.ApiError(
             422, "invalid_page_size", "page must be >= 1 and page_size in [1, 100]."
         )
-    qs = _scoped_sites(request.api_user).order_by("-updated_at", "-id")
+    qs = _scoped_sites(request.api_user, all_users=_wants_all_users(request)).order_by(
+        "-updated_at", "-id"
+    )
     paginator = Paginator(qs, page_size)
     if page > paginator.num_pages and paginator.num_pages > 0:
         raise errors.ApiError(422, "invalid_page", f"page must be <= {paginator.num_pages}.")
@@ -120,7 +127,12 @@ def list_extractors(request):
 
 @api_view(["GET"])
 def extractor_detail(request, slug: str):
-    return JsonResponse(_extractor_detail(_get_scoped(slug, request.api_user)))
+    # [wave-86] ?all_users widens for admin-read keys (READ only — the
+    # PATCH/archive siblings below never widen).
+    all_users = _wants_all_users(request)
+    return JsonResponse(
+        _extractor_detail(_get_scoped(slug, request.api_user, all_users=all_users))
+    )
 
 
 @api_view(["PATCH"])

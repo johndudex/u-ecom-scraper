@@ -282,9 +282,9 @@ from .models import ApiKey, EventOutbox, JobCallback  # noqa: E402
 
 @admin.register(ApiKey)
 class ApiKeyAdmin(admin.ModelAdmin):
-    list_display = ("prefix", "user", "label", "created_at", "last_used_at", "revoked_at", "is_active")
+    list_display = ("prefix", "user", "label", "admin_read", "created_at", "last_used_at", "revoked_at", "is_active")
     search_fields = ("prefix", "user__username", "label")
-    list_filter = ("revoked_at",)
+    list_filter = ("revoked_at", "admin_read")
     readonly_fields = ("key_hash", "created_at", "last_used_at")
 
     @admin.display(boolean=True, description="Active")

@@ -378,6 +378,17 @@
             (up to 200 records per page). Use the paginated tool for large jobs.
         </div>
         <p>
+            <strong class="text-ink">Reading other users' data.</strong>
+            The read-only job and extractor tools accept an optional
+            <code>all_users</code> switch that widens the read from your
+            token's own rows to every user's. Ordinary tokens are refused
+            with a <code>forbidden</code> error — only a token whose paired
+            key an administrator has marked <strong>admin-read</strong> in
+            the Django admin can use it. The pairing is checked live on
+            every call, so switching that flag off takes effect on the
+            client's next request.
+        </p>
+        <p>
             The table below is the live catalog this deployment currently serves —
             rendered from the platform's tool registry, so it always reflects what
             a fully-enabled token can call. If a tool you expected is missing

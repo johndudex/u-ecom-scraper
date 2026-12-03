@@ -27,7 +27,7 @@ async def test_client_negotiates_modern_protocol_revision() -> None:
     async with h.test_server(_tokens(), _ok) as server:
         async with Client(f"{server.base_url}/mcp", auth=h.TOK_A) as client:
             tools = await client.list_tools()
-            assert len(tools) == 17
+            assert len(tools) == 18  # [AUTHORIZED EDIT 2026-12-03 wave-86] 17 -> 18: restart_job (W84 fix-flow) repaired service-side.
             assert client.protocol_version == "2026-07-28"
 
             result = await client.call_tool("get_job_status", {"job_id": 1})

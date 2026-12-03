@@ -112,7 +112,7 @@ async def test_derived_catalog_equals_registered_tools() -> None:
         f"served catalog drifted from spec+urlconf derivation: "
         f"missing={sorted(expected - served)} extra={sorted(served - expected)}"
     )
-    assert len(served) == 17  # frozen count (contract §6, binding decision 1)
+    assert len(served) == 18  # frozen count (contract §6; 17+restart_job wave-86 repair)
     assert set(CATALOG_META) == expected
 
 
@@ -129,7 +129,7 @@ async def test_derived_catalog_equals_internal_catalog_endpoint() -> None:
     assert set(body) == {"tools"}
     entries = body["tools"]
     assert {t["name"] for t in entries} == expected
-    assert len(entries) == 17
+    assert len(entries) == 18  # [AUTHORIZED EDIT 2026-12-03 wave-86] 17 -> 18: restart_job (W84 fix-flow) repaired service-side.
     for entry in entries:
         # Reconciliation shape (arch §3.4): exactly these keys, nothing richer.
         assert set(entry) == {"name", "mutating", "cost_hint"}

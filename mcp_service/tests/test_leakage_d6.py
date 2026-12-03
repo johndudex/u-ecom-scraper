@@ -136,7 +136,8 @@ async def test_no_internal_markers_on_any_client_surface() -> None:
             # --- tools/list: names, descriptions, schemas, annotations -----
             listing = await server.rpc(client, "tools/list", {}, h.TOK_A)
             tools = listing.payload["result"]["tools"]
-            assert len(tools) == 17
+            # [AUTHORIZED EDIT 2026-12-03 wave-86] 17 -> 18 (restart_job repair).
+            assert len(tools) == 18
             scan(
                 json.dumps(strip_framework_meta(listing.payload, failures)),
                 "tools/list payload",

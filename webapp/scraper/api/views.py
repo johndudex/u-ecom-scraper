@@ -55,16 +55,49 @@ def api_view(methods):
     return decorator
 
 
-def _api_get_job(request, job_id):
+def _api_get_job(request, job_id, all_users=False):
     """Tenant-scoped job fetch: own job or 404 (never 403 — no oracle).
 
     Raises the API's ApiError envelope, not Django's Http404 — the
     partner surface never renders an HTML 404 page.
+
+    [wave-86] Exception to the no-oracle 404: when the caller already
+    passed the ``all_users`` gate (param present + truthy + admin-read
+    key — see ``_wants_all_users``, which raises 403/422 itself), the
+    user filter is dropped and any tenant's job is fetchable. Mutating
+    callers never pass ``all_users``.
     """
     from ..models import ScrapeJob
     from . import errors as _e
 
-    job = ScrapeJob.objects.filter(pk=job_id, user=request.api_user).first()
+    scope = {} if all_users else {"user": request.api_user}
+    job = ScrapeJob.objects.filter(pk=job_id, **scope).first()
     if job is None:
         raise _e.not_found(f"Job {job_id}")
     return job
+
+
+# [wave-86] ``all_users`` query-param grammar — closed sets, case-insensitive.
+# Falsy values are treated as ABSENT (byte-identical to today, never 403);
+# anything outside both sets is a 422; truthy without an admin-read key is
+# the one sanctioned 403 departure from the no-oracle 404.
+_ALL_USERS_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_ALL_USERS_FALSY = frozenset({"0", "false", "no", ""})
+
+
+def _wants_all_users(request):
+    """Parse the ``all_users`` query param and enforce the admin-read gate.
+
+    Returns True only when a param-present+truthy request carries an
+    admin-read key. Absent/falsy → False (byte-identical today). Unknown
+    value → 422 invalid_request; truthy without admin_read → 403
+    forbidden. READ surfaces only — mutating routes never call this.
+    """
+    raw = (request.GET.get("all_users") or "").strip().lower()
+    if not raw or raw in _ALL_USERS_FALSY:
+        return False
+    if raw not in _ALL_USERS_TRUTHY:
+        raise errors.ApiError(422, "invalid_request", "all_users must be a boolean.")
+    if not getattr(request.api_key, "admin_read", False):
+        raise errors.forbidden("all_users requires an admin-read key.")
+    return True

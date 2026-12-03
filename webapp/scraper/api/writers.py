@@ -22,7 +22,7 @@ from . import errors
 from .readers import _job_status_payload
 from .ssrf import validate_callback_url
 from .state import partner_state
-from .views import _api_get_job, api_view
+from .views import _api_get_job, _wants_all_users, api_view
 
 logger = logging.getLogger("scraper.api")
 
@@ -616,7 +616,9 @@ def _callback_payload(cb) -> dict:
 
 @api_view(["GET"])
 def get_job_callback(request, job_id: int):
-    job = _api_get_job(request, job_id)
+    # [wave-86] ?all_users widens for admin-read keys (READ only — the
+    # PATCH sibling below never widens).
+    job = _api_get_job(request, job_id, all_users=_wants_all_users(request))
     cb = getattr(job, "callback", None)
     if cb is None:
         return JsonResponse({"callback": None})
@@ -707,7 +709,8 @@ def _fm_read_json(key: str):
 
 @api_view(["GET"])
 def get_job_sample(request, job_id: int):
-    job = _api_get_job(request, job_id)
+    # [wave-86] ?all_users widens for admin-read keys.
+    job = _api_get_job(request, job_id, all_users=_wants_all_users(request))
     from ..models import Step
     from .state import sample_ready as gate
 
@@ -757,7 +760,8 @@ def _fm_read_bytes(key: str):
 
 @api_view(["GET"])
 def get_job_output(request, job_id: int):
-    job = _api_get_job(request, job_id)
+    # [wave-86] ?all_users widens for admin-read keys.
+    job = _api_get_job(request, job_id, all_users=_wants_all_users(request))
     from .output_index import read_output_page
 
     try:
@@ -785,7 +789,8 @@ def _stream_fm_file(key: str):
 
 @api_view(["GET"])
 def download_job_output(request, job_id: int):
-    job = _api_get_job(request, job_id)
+    # [wave-86] ?all_users widens for admin-read keys.
+    job = _api_get_job(request, job_id, all_users=_wants_all_users(request))
     if not job.output_file:
         raise errors.ApiError(404, "output_not_found", "No output for this job.")
     filename = job.output_file.rsplit("/", 1)[-1]
@@ -823,8 +828,9 @@ def get_job_scraper_code(request, job_id: int):
 
     ?format=json (default): {code, filename, size_bytes}; ?format=raw:
     bare text/x-python with an attachment header.
+    [wave-86] ?all_users widens the tenant filter for admin-read keys.
     """
-    job = _api_get_job(request, job_id)
+    job = _api_get_job(request, job_id, all_users=_wants_all_users(request))
     if not job.scraper_file:
         raise errors.ApiError(404, "not_found", "No scraper was produced for this job.")
     try:

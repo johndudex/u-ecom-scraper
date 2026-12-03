@@ -52,7 +52,7 @@ async def test_token_a_lists_every_served_tool() -> None:
 
         names = await server.list_tool_names(h.TOK_A)
         assert names == sorted(CATALOG_META)
-        assert len(names) == 17
+        assert len(names) == 18  # [AUTHORIZED EDIT 2026-12-03 wave-86] 17 -> 18: restart_job (W84 fix-flow) repaired service-side.
 
 
 async def test_token_b_lists_catalog_minus_x() -> None:
@@ -60,7 +60,7 @@ async def test_token_b_lists_catalog_minus_x() -> None:
         x = _pick_x()
         names = await server.list_tool_names(h.TOK_B)
         assert x not in names
-        assert len(names) == 16
+        assert len(names) == 17  # [AUTHORIZED EDIT 2026-12-03 wave-86] 16 -> 17 (catalog minus one, restart_job repair).
 
 
 async def test_lists_interleave_per_request_on_one_server() -> None:
@@ -77,10 +77,10 @@ async def test_lists_interleave_per_request_on_one_server() -> None:
         # cross-contamination from the previous request (stateless re-auth).
         for token, names in seen:
             if token == h.TOK_B:
-                assert len(names) == 16
+                assert len(names) == 17  # [AUTHORIZED EDIT 2026-12-03 wave-86] 16 -> 17 (catalog minus one, restart_job repair).
                 assert x not in names
             else:
-                assert len(names) == 17
+                assert len(names) == 18  # [AUTHORIZED EDIT 2026-12-03 wave-86] 17 -> 18: restart_job (W84 fix-flow) repaired service-side.
                 assert x in names
 
 

@@ -416,6 +416,7 @@ paths:
         - name: page_size
           in: query
           schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - $ref: "#/components/parameters/allUsers"
       responses:
         "200":
           description: Paginated extractor summaries.
@@ -433,6 +434,7 @@ paths:
                   total_items: { type: integer }
                   total_pages: { type: integer }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "422": { $ref: "#/components/responses/ValidationError" }
 
   /api/v1/extractors/{slug}:
@@ -447,6 +449,7 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - $ref: "#/components/parameters/allUsers"
       responses:
         "200":
           description: The extractor's full configuration.
@@ -454,6 +457,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ExtractorDetail" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
     patch:
       tags: [extractors]
@@ -851,6 +855,7 @@ paths:
           schema:
             type: string
             format: date-time
+        - $ref: "#/components/parameters/allUsers"
       responses:
         "200":
           description: Paginated job summaries, newest first (ScrapeJob.Meta.ordering, models.py:182-183).
@@ -982,7 +987,11 @@ paths:
         still reports `scraper_ready` but with `scraper_available: false` —
         check the flags rather than assuming.
 
-        **Cross-tenant**: a job id owned by another key returns 404.
+        **Cross-tenant**: a job id owned by another key returns 404 — unless
+        the request carries a truthy `all_users` and the key holds admin-read
+        (then any job id resolves; see the allUsers parameter).
+      parameters:
+        - $ref: "#/components/parameters/allUsers"
       responses:
         "200":
           description: Current job status. `state` is the partner-facing enum; `internal_status` is exposed read-only for support/debugging.
@@ -1147,6 +1156,8 @@ paths:
         response is the three-key envelope `{job_id, records, record_count}` —
         there is no per-field coverage or state metadata on it (coverage
         details live in the site's preserved `analysis/test_report.json`).
+      parameters:
+        - $ref: "#/components/parameters/allUsers"
       responses:
         "200":
           description: Sample records — `{job_id, records, record_count}` (the tester's five-record sample verbatim; records carry the job's normal output fields).
@@ -1277,6 +1288,8 @@ paths:
         response size to ≲2 MB.
 
         Prefer the whole file? Use `GET /api/v1/jobs/{job_id}/output/download`.
+      parameters:
+        - $ref: "#/components/parameters/allUsers"
       responses:
         "200":
           description: One window of the full output. `total_items` is the authoritative item count; `item_count` on the status resource equals it.
@@ -1398,6 +1411,8 @@ paths:
         via `artifacts.read()` — unacceptable at 97 MB. This endpoint MUST
         stream via `artifacts.stream_url()` / the File Master's
         `/stream/{key}` (file_master/app.py:113) instead.
+      parameters:
+        - $ref: "#/components/parameters/allUsers"
       responses:
         "200":
           description: Raw output JSON file.
@@ -1435,6 +1450,7 @@ paths:
           type: string
           enum: [json, raw]
           default: json
+      - $ref: "#/components/parameters/allUsers"
     get:
       tags: [artifacts]
       operationId: getJobScraperCode
@@ -1512,6 +1528,8 @@ paths:
         retries are exhausted the callback is marked `disabled` and this
         endpoint is how a partner learns that. Also exposes delivery
         counters for observability. Absent registration → `callback: null`.
+      parameters:
+        - $ref: "#/components/parameters/allUsers"
       responses:
         "200":
           description: Current callback registration (or null).
@@ -2877,6 +2895,22 @@ components:
         minimum: 1
         maximum: 500
         default: 100
+    allUsers:
+      name: all_users
+      in: query
+      description: |
+        Cross-user read widening (wave-86). Set to a truthy value — `1`,
+        `true`, `yes`, or `on` (case-insensitive) — to widen the read beyond
+        this key's own rows to every user's. Requires an admin-read key:
+        any other key sending a truthy value gets 403 `forbidden`
+        (`all_users requires an admin-read key.`), and admin status is
+        checked live per call. Falsy values (`0`, `false`, `no`, or empty)
+        are treated as absent — the call behaves exactly as if the
+        parameter had not been sent. Any other value is 422
+        `invalid_request`. The parameter is read-only surface only:
+        mutating endpoints ignore it entirely.
+      schema:
+        type: string
     # MCP admin plane (x-admin-plane) path params — same shape as jobId.
     tokenId:
       name: token_id
