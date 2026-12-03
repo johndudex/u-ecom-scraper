@@ -822,8 +822,10 @@ def job_restart(request, job_id):
             search_url=_post_or_old("search_url", job.search_url),
             target_fields=_tf,
             # W27-4: instructions carry to the re-run so a redrive keeps the
-            # same field guidance (dashboard edits of notes ride via prompt/notes).
-            field_notes=job.field_notes or {},
+            # same field guidance. [wave-77] The dashboard's edited chip notes
+            # (posted field_notes_json) ride via _restart_field_notes — merged
+            # with schema_text descriptions exactly like intake.
+            field_notes=_restart_field_notes(request, job),
             scope=_post_or_old("scope", job.scope),
             scope_value=_post_or_old("scope_value", job.scope_value),
             schema_text=_post_or_old("schema_text", job.schema_text or ""),
@@ -3413,6 +3415,26 @@ def _clean_field_notes(raw) -> dict:
         if len(out) >= MAX_FIELD_NOTES:
             break
     return out
+
+
+# [wave-77] The rerun form posts field_notes_json (intake.html:2366);
+# posted chip notes WIN over the old row's dict. When schema_text is
+# also posted, its extracted descriptions are the BASE and the posted
+# notes merge over them — the same merge intake_create_job applies
+# (views.py:3732-3740). No key → the old row's dict, byte-compat.
+def _restart_field_notes(request, job) -> dict:
+    if "field_notes_json" not in request.POST:
+        return job.field_notes or {}
+    from src.schema_validation import extract_field_notes
+
+    notes: dict = {}
+    schema_text = (request.POST.get("schema_text") or "").strip()
+    if schema_text:
+        notes = extract_field_notes(schema_text)
+    form_notes = _clean_field_notes(request.POST.get("field_notes_json"))
+    if form_notes:
+        notes.update(form_notes)
+    return notes
 
 
 @login_required

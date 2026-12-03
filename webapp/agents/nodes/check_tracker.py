@@ -25,8 +25,12 @@ def _get_project_root() -> str:
 
 def _find_site(url: str):
     try:
-        from scraper.models import Site
-        return Site.objects.filter(url=url.rstrip("/")).first()
+        # [wave-76 G1] Delegate to the shared ladder: exact rstrip ->
+        # scheme/slash variants -> slug arm with host equality. URL-exact
+        # matches behave byte-identically; a drifted-URL re-run now finds
+        # the Site row instead of silently full-rebuilding (prod 735).
+        from scraper.site_match import find_site
+        return find_site(url)
     except Exception as exc:
         logger.warning("check_tracker: could not query Site model: %s", exc)
         return None
@@ -122,13 +126,46 @@ def _prior_completed_job(url: str, exclude_pk: int | None = None):
     """The prior COMPLETED job for this URL the rescrape diff judges against —
     newest by ``completed_at``, never the running job itself. One definition,
     shared by the graph-side skip flags and the intake reuse gate, so the two
-    can never disagree about which row is "prior"."""
-    from scraper.models import ScrapeJob
+    can never disagree about which row is "prior".
 
-    qs = ScrapeJob.objects.filter(url=url, status=ScrapeJob.STATUS_COMPLETED)
+    [wave-76 G1] URL drift (scheme/path variant — prod 735) missed the
+    URL-exact filter entirely, so the selective diff saw "no prior" and paid
+    a full run. Ladder now: (1) PRIMARY filter over the URL variant set
+    {rstrip, rstrip+"/", scheme swap, scheme swap+"/"} — URL-exact matches
+    keep today's behavior; (2) FALLBACK same-host, site-scoped newest-wins:
+    ``url__icontains`` pulls a candidate SUPERSET only, exact netloc equality
+    (www/port-stripped) is enforced in Python so a hostile URL that merely
+    CONTAINS the victim hostname is never adopted."""
+    from scraper.models import ScrapeJob
+    from scraper.site_match import _url_host, _url_variants
+
+    base = (url or "").rstrip("/")
+    if not base:
+        return None
+
+    qs = ScrapeJob.objects.filter(
+        url__in=sorted(_url_variants(url)),
+        status=ScrapeJob.STATUS_COMPLETED,
+    )
     if exclude_pk:
         qs = qs.exclude(pk=exclude_pk)
-    return qs.order_by("-completed_at").first()
+    prior = qs.order_by("-completed_at").first()
+    if prior is not None:
+        return prior
+
+    host = _url_host(url)
+    if not host:
+        return None
+    candidates = ScrapeJob.objects.filter(
+        url__icontains=host,
+        status=ScrapeJob.STATUS_COMPLETED,
+    )
+    if exclude_pk:
+        candidates = candidates.exclude(pk=exclude_pk)
+    for prior in candidates.order_by("-completed_at"):
+        if _url_host(prior.url) == host:
+            return prior
+    return None
 
 
 def config_unchanged_since_prior(url: str, input_mode: str = "",
@@ -310,12 +347,16 @@ def check_tracker(state: ScrapeState) -> Command:
 def _handle_new_site(url: str, slug: str, site_type: str = "shopping") -> Command:
     try:
         from scraper.models import Site
+        from scraper.site_match import find_site
 
-        # Stored URLs may carry a trailing slash (Site.save normalizes only
-        # repeated slashes) — match both or the archived/existing row is
-        # missed and a duplicate Site gets created. [wave-27 W27-3]
-        _base = (url or "").rstrip("/")
-        site = Site.objects.filter(url__in=[_base, _base + "/"]).first()
+        # [wave-76 G1] find_site (exact -> variants -> slug with host
+        # equality) replaces the URL-variant-only lookup: this IS the
+        # duplicate-slug adoption — a drifted-URL job on an existing slug is
+        # adopted + unarchived here instead of the Site.objects.create below
+        # dying on site_slug_unique (swallowed in prod 735 → the run
+        # proceeded site-less, no skip flags). [wave-27 W27-3 trailing-slash
+        # variants are subsumed by the ladder.]
+        site = find_site(url)
         if site:
             if site_type and not site.site_type:
                 site.site_type = site_type

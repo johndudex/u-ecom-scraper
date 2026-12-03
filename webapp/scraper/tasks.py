@@ -2717,9 +2717,12 @@ def _resolve_field_mapping(
         cache: dict = {}
         cached_blob = None
         try:
-            from scraper.models import Site
+            from scraper.site_match import find_site
 
-            site = Site.objects.filter(url=job.url.rstrip("/")).first()
+            # [wave-76 G1] find_site: a drifted-URL re-run must still hit the
+            # per-site cache — the URL-exact lookup missed and re-paid the
+            # resolver (LLM leg) for an identical chip contract.
+            site = find_site(job.url)
             if site is not None and isinstance(
                 getattr(site, "field_mapping_cache", None), dict
             ):
@@ -2808,9 +2811,12 @@ def _build_initial_state(job: ScrapeJob) -> dict[str, Any]:
     output_schema: dict[str, Any] = {}
     site_type = ""
     try:
-        from scraper.models import Site
+        from scraper.site_match import find_site
 
-        db_site = Site.objects.filter(url=job.url.rstrip("/")).first()
+        # [wave-76 G1] find_site: a drifted-URL re-run must still load the
+        # Site row's input_urls/output_schema/site_type (the URL-exact
+        # lookup missed → empty config → silent under-extraction).
+        db_site = find_site(job.url)
         if db_site:
             if db_site.input_urls:
                 site_input_urls = list(db_site.input_urls)
@@ -4715,7 +4721,7 @@ def _finalize_job(job: ScrapeJob) -> None:
     _allowed_fields: set[str] | None = None
     if job.status == ScrapeJob.STATUS_COMPLETED:
         try:
-            from scraper.models import Site as _Site
+            from scraper.site_match import find_site
             from src.content_types import (
                 BOOKKEEPING_FIELDS,
                 resolve_allowed_fields,
@@ -4723,9 +4729,10 @@ def _finalize_job(job: ScrapeJob) -> None:
             )
             from src.field_mapping import resolved_fields_from_mapping
 
-            _site_for_schema = _Site.objects.filter(
-                url=job.url.rstrip("/")
-            ).first()
+            # [wave-76 G1] find_site: a drifted-URL re-run must keep pruning
+            # against the Site row's stored DB schema (URL-exact missed →
+            # no schema → no prune → un-pruned output on a schema'd site).
+            _site_for_schema = find_site(job.url)
             _db_os = (
                 (_site_for_schema.output_schema or {})
                 if _site_for_schema
@@ -4910,9 +4917,12 @@ def _finalize_job(job: ScrapeJob) -> None:
     # ── Update Site model with ground truth ───────────────────────────
     if site_slug:
         try:
-            from scraper.models import Site
+            from scraper.site_match import find_site
 
-            db_site = Site.objects.filter(url=job.url.rstrip("/")).first()
+            # [wave-76 G1] find_site: the finalize ground-truth Site update
+            # must land on the drifted-URL run's actual Site row (URL-exact
+            # missed → the row kept stale status/product_count/last_scraped).
+            db_site = find_site(job.url)
             if db_site:
                 db_site.platform = job.platform or db_site.platform
                 db_site.scraping_method = job.scraping_method or db_site.scraping_method

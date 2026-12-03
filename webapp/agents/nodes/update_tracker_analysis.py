@@ -24,9 +24,12 @@ def update_tracker_analysis(state: ScrapeState) -> dict[str, Any]:
     product_listing_url = site_analysis.get("product_listing_url", "")
 
     try:
-        from scraper.models import Site
+        # [wave-76 G1] find_site: analysis updates must land on the Site row
+        # even under URL drift (scheme/path variant) — the URL-exact lookup
+        # missed and the platform/listing-url findings were lost.
+        from scraper.site_match import find_site
 
-        site = Site.objects.filter(url=url.rstrip("/")).first()
+        site = find_site(url)
         if site:
             updates = {}
             if platform:
