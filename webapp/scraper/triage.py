@@ -605,6 +605,12 @@ def run_layer1_triage(job) -> str:
     is audited with one [TRIAGE] row. Never raises; NEVER finalizes the row
     (the caller owns the job's lifecycle)."""
     prior = _source_job(job)
+    # [A3 observe, live-caught on job 759] observe = the decision is AUDITED
+    # (one [TRIAGE-OBSERVE] would-run row) but NEVER stamped, never
+    # artifacted, and the caller takes today's path ("" lane). The router
+    # below already treats mode "off" separately; observe just needs the
+    # stamp side inert.
+    _observe = triage_mode() == "observe"
     lane, rationale, model = LANE_SELECTIVE, "", "small"
     try:
         from agents.llm import get_small_llm
@@ -625,6 +631,12 @@ def run_layer1_triage(job) -> str:
     except Exception as exc:
         lane, rationale = LANE_SELECTIVE, f"layer-1 triage degraded: {exc}"
         model = None
+    if _observe:
+        log_triage(
+            job, 1, lane,
+            f"would run lane={lane}: {rationale}", observe=True,
+        )
+        return ""
     try:
         job.triage_lane = lane
         job.save(update_fields=["triage_lane"])

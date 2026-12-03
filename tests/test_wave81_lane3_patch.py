@@ -866,5 +866,99 @@ class TestPriceGateSymbolKeep:
 
 
 
+def _session_rows(job_id, contains=None):
+    from scraper import models
+
+    qs = models.SessionLog.objects.filter(job_id=job_id)
+    if contains:
+        qs = qs.filter(content__contains=contains)
+    return list(qs)
+
+
+class TestObserveModeInert:
+    """LIVE-CAUGHT (job 759, 12-03): RERUN_TRIAGE=observe STAMPED the row
+    (triage_lane=2_reextract), wrote the decision artifact AND dispatched the
+    lane-2 executor — A3 says observe = decisions logged as
+    "[TRIAGE-OBSERVE] would run ..." but NEVER stamped and the run takes
+    today's path. The router and run_layer1_triage never implemented it.
+    RED until observe is log-only."""
+
+    def test_observe_never_stamps_or_artifacts(self, monkeypatch):
+        import agents.llm as llm_mod
+        import scraper.triage as triage_mod
+
+        class _Reply:
+            content = '{"lane": 2, "rationale": "would re-extract"}'
+
+        class _StubLLM:
+            def invoke(self, prompt):
+                return _Reply()
+
+        monkeypatch.setenv("RERUN_TRIAGE", "observe")
+        monkeypatch.setattr(llm_mod, "get_small_llm", lambda *a, **k: _StubLLM())
+        artifact_calls = []
+        monkeypatch.setattr(
+            triage_mod, "write_triage_decision",
+            lambda *a, **k: artifact_calls.append("write"),
+        )
+        monkeypatch.setattr(
+            triage_mod, "publish_triage_decision_fm",
+            lambda *a, **k: artifact_calls.append("publish"),
+        )
+        job = _make_job(notes="prices must keep the currency symbol")
+
+        lane = triage_mod.run_layer1_triage(job)
+        assert lane == "", "observe returns no lane (never stamped)"
+        job.refresh_from_db()
+        assert (job.triage_lane or "") == "", "the row is NEVER stamped"
+        assert artifact_calls == [], "no decision artifact under observe"
+        rows = _session_rows(job.id)
+        assert any("[TRIAGE-OBSERVE]" in r.content for r in rows), (
+            "the would-run decision is still audited, logged-only"
+        )
+        assert not any(
+            r.content.startswith("[TRIAGE]") for r in rows
+        ), "no decisive [TRIAGE] stamp row under observe"
+
+    def test_observe_router_takes_today_path(self, monkeypatch):
+        import agents.llm as llm_mod
+        import scraper.tasks as tasks_mod
+
+        class _Reply:
+            content = '{"lane": 2, "rationale": "would re-extract"}'
+
+        class _StubLLM:
+            def invoke(self, prompt):
+                return _Reply()
+
+        monkeypatch.setenv("RERUN_TRIAGE", "observe")
+        monkeypatch.setattr(llm_mod, "get_small_llm", lambda *a, **k: _StubLLM())
+        graph_calls = []
+        monkeypatch.setattr(
+            tasks_mod, "_run_graph_job",
+            lambda job, **k: graph_calls.append(job.id),
+        )
+        reextract_calls = []
+        monkeypatch.setattr(
+            tasks_mod, "_run_reextract_job",
+            lambda job: reextract_calls.append(job.id),
+        )
+        parent = _make_job(
+            status="completed",
+            output_file="scrapers/books-toscrape-com/output_x.json",
+            product_count=3,
+        )
+        job = _make_job(parent_job_id=parent.id,
+                        notes="prices must keep the currency symbol")
+        tasks_mod._route_job_lane(job, rescrape=True)
+        job.refresh_from_db()
+        assert (job.triage_lane or "") == ""
+        assert graph_calls == [job.id], (
+            "observe dispatches today's graph path — never a lane executor"
+        )
+        assert reextract_calls == []
+
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
