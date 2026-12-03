@@ -383,7 +383,12 @@ def setup_workspace(state: ScrapeState) -> dict[str, Any]:
     # fresh user re-run (new job id) can never inherit a stale draft from it.
     _restore_job_draft_from_fm(state, slug, workspace_dir)
 
-    if state.get("skip_code_generation"):
+    # [wave-81 lane 3] A triage-stamped patch run keeps skip_code_generation
+    # False (the writer MUST run) but still needs the production scraper back
+    # in the workspace — the restored draft is the EDIT BASE the tester-first
+    # cycle tests and the writer then patches.
+    _lane3_patch = state.get("triage_lane") == "3_patch"
+    if state.get("skip_code_generation") or _lane3_patch:
         draft_in_ws = os.path.join(workspace_dir, "scraper_draft.py")
         if not os.path.isfile(draft_in_ws):
             import src.artifacts as artifacts
@@ -393,7 +398,9 @@ def setup_workspace(state: ScrapeState) -> dict[str, Any]:
                     with open(draft_in_ws, "wb") as _f:
                         _f.write(artifacts.read(_key))
                     logger.info(
-                        "setup_workspace: restored scraper_draft.py from FM scraper.py (skip_code_generation)"
+                        "setup_workspace: restored scraper_draft.py from FM scraper.py (%s)",
+                        "triage lane 3_patch edit base" if _lane3_patch
+                        else "skip_code_generation",
                     )
             except Exception as exc:
                 logger.warning("setup_workspace: failed to restore scraper_draft.py: %s", exc)

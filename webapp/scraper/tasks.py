@@ -594,6 +594,27 @@ def _normalize_price(value) -> float | None:
     return None
 
 
+def _user_wants_price_symbols(job) -> bool:
+    """[wave-81 D6, live-caught on job 745] Did the user's instruction ask to
+    KEEP the currency symbol in the price? The finalize PRICE-GATE's
+    string→number repair arm must not silently undo a lane-3 patch the user
+    explicitly requested. Checks the rerun prompt (job.notes) and the
+    field guidance; a bare "symbol" mention counts only beside a price or
+    currency mention. Byte-compat: jobs without such an instruction repair
+    exactly as before."""
+    texts = [str(getattr(job, "notes", "") or "")]
+    field_notes = getattr(job, "field_notes", None)
+    if isinstance(field_notes, dict):
+        texts.extend(str(v) for v in field_notes.values())
+    for text in texts:
+        low = text.lower()
+        if "currency symbol" in low:
+            return True
+        if "symbol" in low and ("price" in low or "currency" in low):
+            return True
+    return False
+
+
 def _price_is_absent(value) -> bool:
     """[round-10 GAP-7] Absence is null, "" — or a digit-free string.
 
@@ -606,7 +627,9 @@ def _price_is_absent(value) -> bool:
     return price_string_is_absent(value)
 
 
-def _gate_output_rows(rows: list) -> tuple[list, list[str], bool]:
+def _gate_output_rows(
+    rows: list, keep_price_symbols: bool = False
+) -> tuple[list, list[str], bool]:
     """[wave-55 R6b M3 + M13] The price gates over one record list.
 
     Returns ``(kept_rows, note_rows, changed)``. A string price is repaired IN
@@ -626,6 +649,7 @@ def _gate_output_rows(rows: list) -> tuple[list, list[str], bool]:
     notes: list[str] = []
     changed = False
     repaired = dropped_string = dropped_floor = currency_missing = 0
+    kept_symbols = 0
     unpriced = 0
     for row in rows:
         if not isinstance(row, dict):
@@ -653,12 +677,28 @@ def _gate_output_rows(rows: list) -> tuple[list, list[str], bool]:
         if "price" in row and (numeric is None or numeric == 0):
             unpriced += 1
         if numeric is not None and isinstance(raw, str):
-            row["price"] = numeric
-            repaired += 1
-            changed = True
-        if numeric is not None and not str(row.get("currency") or "").strip():
+            # [wave-81 D6, live-caught on job 745] When the user EXPLICITLY
+            # asked to keep the currency symbol in the price, the string IS
+            # the deliverable — the string→number repair would silently undo
+            # the lane-3 patch the writer just made. Keep the string.
+            if keep_price_symbols:
+                kept_symbols += 1
+            else:
+                row["price"] = numeric
+                repaired += 1
+                changed = True
+        if (
+            numeric is not None
+            and not str(row.get("currency") or "").strip()
+            and not (keep_price_symbols and isinstance(raw, str))
+        ):
+            # symbol retained inside the price string ⇒ not a currency-miss
             currency_missing += 1
         kept.append(row)
+    if kept_symbols:
+        notes.append(
+            f"[PRICE-GATE] kept {kept_symbols} price string(s) with the "
+            "currency symbol per the user's instruction")
     if repaired:
         notes.append(
             f"[PRICE-GATE] {repaired} row(s) repaired: string price normalised "
@@ -1243,7 +1283,9 @@ def _apply_finalize_row_gates(job, locator: str) -> tuple[list | None, list[str]
     pre_count = len(rows)
     if not rows:
         return [], [], 0
-    kept, notes, changed = _gate_output_rows(rows)
+    kept, notes, changed = _gate_output_rows(
+        rows, keep_price_symbols=_user_wants_price_symbols(job)
+    )
     # [wave-73] M15 discloses on the title-ish key the schema actually ships.
     try:
         _m15_title_key = _schema_bar_keys(_job_declared_fields(job)).get(
@@ -5743,11 +5785,20 @@ def _route_job_lane(job: ScrapeJob, rescrape: bool = False,
         _run_reextract_job(job)
         return
     elif lane == ScrapeJob.LANE_PATCH:
+        # [wave-81] lane 3 = tester-first surgical patch cycle: the graph runs
+        # WITH the stamp (it arms setup_workspace's FM draft restore, the A5
+        # authority override, the check_accessibility ladder arm and the EOW
+        # patch base downstream). FAILED lane-3 runs are re-fetched below and
+        # gated through _maybe_escalate_lane (A4 approval gate).
         triage_mod.log_triage(
             job, 0, lane,
-            "lane 3 execution lands in wave 81; running selective",
+            "lane 3 dispatching tester-first patch cycle "
+            "(edit base = production scraper)",
         )
-        _run_graph_job(job, rescrape=rescrape, force_full=force_full)
+        _run_graph_job(
+            job, rescrape=rescrape, force_full=force_full,
+            triage_lane="3_patch",
+        )
     else:
         _run_graph_job(job, rescrape=rescrape, force_full=force_full)
     # [B-F9] Re-fetch after the graph: a triage-escalation interrupt parks

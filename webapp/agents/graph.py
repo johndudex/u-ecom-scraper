@@ -2635,11 +2635,60 @@ def check_accessibility(state: ScrapeState, config: RunnableConfig) -> Command:
 
     if state.get("skip_site_analysis"):
         if state.get("skip_product_analysis"):
+            # [wave-81 A5] Lane-3 (surgical patch) is TESTER-FIRST: the old
+            # scraper runs against the new ask, fails, and produces the
+            # remediation/feedback that arms the fix cycle. This arm sits
+            # BEFORE the skip_code check so a rerun's diff-driven
+            # skip_code=True can never bypass the tester.
+            if state.get("triage_lane") == "3_patch":
+                logger.info(
+                    "check_accessibility: lane-3 patch rerun → code_tester "
+                    "first (tester runs the restored production scraper)"
+                )
+                return Command(
+                    update={"skip_site_analysis": True},
+                    goto="code_tester",
+                )
             if state.get("skip_code_generation"):
                 return Command(goto="code_tester")
             if state.get("scraper_analysis"):
                 return Command(goto="code_writer")
             return Command(goto="scraper_analyzer")
+        # [wave-82 G3/A12] A nav-changed rerun RE-WALKS navigation: the
+        # archived navigation_analysis.json describes the OLD walk, and
+        # run_execution stages its env from state["navigation_analysis"] —
+        # validate_analysis against an empty/stale walk is today's bug (the
+        # validator judges against nothing and the stale urls would ship).
+        # Fires on the STAMPED state flag only (graph.py never re-derives the
+        # diff — one definition lives in check_tracker), for nav-family modes
+        # (url_list reruns keep validate_analysis — a criteria edit is not a
+        # walk), gated by triage_mode() read at CALL time so RERUN_TRIAGE=off
+        # keeps today's route byte-identically. skip_site_analysis is already
+        # True in this branch, so the bare sibling-arm shape needs no update
+        # dict.
+        if (
+            state.get("nav_changed")
+            and state.get("input_mode") in ("navigation", "list_page", "search_term")
+        ):
+            try:
+                from scraper.triage import triage_mode as _triage_mode
+
+                _nav_gate_open = _triage_mode() != "off"
+            except Exception:
+                # Import failure must not silently kill the A12 kill switch —
+                # fall back to the env directly (same semantics as
+                # triage_mode(): anything but 'off' is open).
+                _nav_gate_open = (
+                    (os.environ.get("RERUN_TRIAGE") or "").strip().lower() != "off"
+                )
+            if _nav_gate_open:
+                logger.info(
+                    "check_accessibility: nav-changed rerun (input_mode=%s) → "
+                    "browser_traverse re-walk (stale navigation_analysis would "
+                    "ship the OLD urls)",
+                    state.get("input_mode"),
+                )
+                return Command(goto="browser_traverse")
         return Command(goto="validate_analysis")
 
     url = state.get("product_url", "") or state.get("url", "")
@@ -6462,19 +6511,27 @@ def _should_scaffold(state: dict, template_file: str, draft_path: str) -> bool:
     Scaffold only when a template is selected AND the existing draft is not
     already the work we want to keep:
     - EOW base — same-template draft that PARSES (fix cycles continue it);
+    - [wave-81] lane-3 edit base — a parseable draft restored from the
+      production scraper (``last_writer_template`` is empty on a rerun's
+      first window, so the same-template arm cannot fire; the triage lane
+      stamp is what protects the base instead);
     - [wave-67 review m1] salvage seed — same-template draft that is
       UNPARSEABLE but substantial (wave-59 strike-2 repair finisher seeds
       from it; the scaffold must not eat the proven mechanism).
+
+    Safety valve: an UNPARSEABLE lane-3 draft still scaffolds — a corrupt
+    FM restore must never feed the writer garbage as its base.
     """
     from .draft_safety import draft_parses
     from .scaffold import is_salvage_seed
 
     if not template_file:
         return False
-    if str(state.get("last_writer_template") or "") == template_file and draft_parses(
-        draft_path
-    ):
+    _draft_parses = draft_parses(draft_path)
+    if str(state.get("last_writer_template") or "") == template_file and _draft_parses:
         return False  # EOW base — parseable continuation
+    if state.get("triage_lane") == "3_patch" and _draft_parses:
+        return False  # lane-3 edit base — the production scraper being patched
     if is_salvage_seed(state, template_file, draft_path):
         return False  # strike-2 salvage seed — leave it for the finisher
     return True
@@ -8390,7 +8447,12 @@ def _writer_axis_pivot(state: ScrapeState, update: dict) -> dict | None:
 
 
 def _derive_repair_policy(
-    *, w24_fix: bool, eow_active: bool, remediation: object
+    *,
+    w24_fix: bool,
+    eow_active: bool,
+    remediation: object,
+    triage_patch: bool = False,
+    feedback_for_writer: str = "",
 ) -> str:
     """[wave-70 D1] Deterministic repair-policy gate, derived ONCE per writer
     invocation, BEFORE the message build (the tail builder consumes it via the
@@ -8405,14 +8467,27 @@ def _derive_repair_policy(
     insensitive) forces legacy everywhere: the rollback is an env flip, no
     redeploy. Note the strategy branch is defensive only — strategy-target
     cycles pivot before the writer via refine-fix.
+
+    [wave-81] ``triage_patch`` (lane-3 surgical patch): the restored
+    production scraper IS the edit base even though ``eow_active`` is False
+    on a rerun's first window (``last_writer_template`` is empty), so the
+    triage stamp + a patch-shaped signal — a tester remediation targeting
+    mapping/scraper, or tester feedback_for_writer alone (instruction-only
+    reruns produce no remediation dict) — arms "patch" without the
+    same-template fingerprint a rerun cannot have. ``triage_patch``
+    defaults False: every non-lane-3 caller stays byte-identical.
     """
     if os.environ.get("WRITER_REPAIR_POLICY", "").strip().lower() == "off":
-        return "legacy"
-    if not (w24_fix and eow_active):
         return "legacy"
     target = ""
     if isinstance(remediation, dict):
         target = str(remediation.get("target") or "").strip().lower()
+    if not (w24_fix and eow_active):
+        if triage_patch and (
+            target in ("mapping", "scraper") or feedback_for_writer.strip()
+        ):
+            return "patch"
+        return "legacy"
     return "patch" if target in ("mapping", "scraper") else "legacy"
 
 
@@ -9413,24 +9488,42 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # was one targeted edit from passing). A template CHANGE (strategy
         # switch) skips this — regeneration is then genuinely required.
         # [wave-70] Moved ABOVE the message build (same reason).
+        # [wave-81 lane 3] A triage patch run arms EOW too: setup_workspace
+        # restored the PRODUCTION scraper as scraper_draft.py and
+        # ``last_writer_template`` is empty on a rerun's first window (it is
+        # only set within a run), so the lane-3 stamp + a parseable draft is
+        # what arms the arm — the restored scraper is the edit base. The
+        # arm still lives INSIDE the template-read try-block (RATIFIED D2):
+        # an unreadable template or an unparseable draft falls back to
+        # today's behavior (the writer regenerates from the template).
         _eow_active = False
         try:
             from .draft_safety import draft_parses
 
+            _eow_draft = os.path.join(_get_project_root(), "workspace", slug, "scraper_draft.py")
+            _eow_draft_parses = draft_parses(_eow_draft)
+            _eow_lane3 = state.get("triage_lane") == "3_patch" and _eow_draft_parses
             if (
                 _template_code
-                and str(state.get("last_writer_template") or "") == _template_file
+                and (
+                    str(state.get("last_writer_template") or "") == _template_file
+                    and _eow_draft_parses
+                    or _eow_lane3
+                )
             ):
-                _eow_draft = os.path.join(_get_project_root(), "workspace", slug, "scraper_draft.py")
-                if draft_parses(_eow_draft):
-                    with open(_eow_draft, encoding="utf-8", errors="replace") as _ef:
-                        _template_code = _ef.read()
-                    _eow_active = True
-                    logger.info(
-                        "_invoke_code_writer: edit-over-write — same template %s with a "
-                        "parseable draft; the existing DRAFT is the base (no regen)",
-                        _template_file,
+                with open(_eow_draft, encoding="utf-8", errors="replace") as _ef:
+                    _template_code = _ef.read()
+                _eow_active = True
+                logger.info(
+                    "_invoke_code_writer: edit-over-write — %s with a parseable "
+                    "draft; the existing DRAFT is the base (no regen)",
+                    (
+                        f"lane-3 patch base (template {_template_file} selected, "
+                        "restored scraper on disk)"
                     )
+                    if _eow_lane3
+                    else (f"same template {_template_file}"),
+                )
         except Exception as _eow_exc:
             logger.warning("_invoke_code_writer: edit-over-write check failed: %s", _eow_exc)
 
@@ -9451,11 +9544,19 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # ContextVar stamps exist). "patch" only on EOW fix cycles whose tester
         # remediation targets mapping/scraper; everything else stays legacy =
         # byte-identical wave-24 behavior. WRITER_REPAIR_POLICY=off forces legacy.
+        # [wave-81] lane-3 patch runs pass triage_patch + the tester feedback —
+        # the patch signal on an instruction-only rerun is feedback-only.
         _w24_repair_policy = _derive_repair_policy(
             w24_fix=_w24_fix,
             eow_active=_eow_active,
             remediation=(
                 _w24_tr.get("remediation") if isinstance(_w24_tr, dict) else None
+            ),
+            triage_patch=state.get("triage_lane") == "3_patch",
+            feedback_for_writer=str(
+                (_w24_tr.get("feedback_for_writer") or "")
+                if isinstance(_w24_tr, dict)
+                else ""
             ),
         )
 

@@ -584,8 +584,13 @@ _LAYER1_PROMPT = (
     "4 = SELECTIVE: today's selective rescrape diff path (default when "
     "unsure).\n"
     "5 = FULL: wipe + regenerate everything (last resort only).\n"
-    "Reply with STRICT JSON only: {\"lane\": <2|3|4|5>, "
-    "\"rationale\": \"one line\"}\n\n"
+    # [wave-81 live fix, job 743] the example JSON braces are DOUBLED:
+    # str.format treats {"lane": ...} as a replacement field, so EVERY
+    # real layer-1 call raised KeyError('"lane"') before the LLM reply was
+    # even read and degraded to lane 4. Doubled braces render the example
+    # literally and survive .format(context=...).
+    "Reply with STRICT JSON only: {{\"lane\": <2|3|4|5>, "
+    "\"rationale\": \"one line\"}}\n\n"
     "Context:\n{context}"
 )
 

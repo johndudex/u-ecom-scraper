@@ -6852,6 +6852,15 @@ def build_code_tester_message(state: dict) -> list:
         f"**CRITICAL: You MUST call write_file to save your test report to "
         f"workspace/{slug}/test_report.json as your LAST action.**"
     )
+    # [wave-81 D4, Guardian-ratified] Lane-3 patch cycles need the tester to
+    # SEE the fix instruction: without it an instruction-only lane-3 rerun of
+    # a conforming site tester-PASSes on cycle 1 and the writer never runs
+    # (the A2 no-op this lane exists to kill). Prepend the user requirements
+    # ONLY for lane 3 — untriaged runs stay byte-identical (MUST-NOT).
+    if (state.get("triage_lane") or "") == "3_patch":
+        _lane3_req = _user_requirements_section(state)
+        if _lane3_req:
+            content = _lane3_req + content
     return [HumanMessage(content=content)]
 
 

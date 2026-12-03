@@ -191,7 +191,8 @@ def config_unchanged_since_prior(url: str, input_mode: str = "",
 
 def _compute_rescrape_skip_flags(state, url: str):
     """Compute selective skip flags for a rescrape based on config diff vs the
-    prior completed job for this URL. Returns (skip_site, skip_product, skip_code).
+    prior completed job for this URL. Returns
+    (skip_site, skip_product, skip_code, nav_changed).
 
     - site_analyzer is ALWAYS skippable (reads zero config fields; the site
       structure hasn't changed).
@@ -199,12 +200,30 @@ def _compute_rescrape_skip_flags(state, url: str):
       field map is invariant to target_fields changes — normalize_fields re-filters).
     - code_writer is skippable unless fields or nav changed (the generated
       scraper bakes in the field map).
+
+    [A5/wave-81] Scope authority inversion: for a triage-stamped patch run
+    the stamp is AUTHORITATIVE over the diff — lane 3 forces
+    skip_site_analysis=True, skip_product_analysis=True and
+    skip_code_generation=False (the tester-first patch cycle needs the
+    writer reachable even on an instruction-only rerun, whose diff would
+    otherwise set skip_code=True → tester-pass → writer never runs). The
+    check_accessibility ladder's lane-3 arm then routes straight to
+    code_tester. Untriaged runs keep the diff-driven flags byte-identically.
     """
+    if (state.get("triage_lane") or "") == "3_patch":
+        logger.warning(
+            "[TRIAGE] authority override — lane 3: tester-first patch cycle "
+            "(skip_site_analysis/skip_product_analysis forced True, "
+            "skip_code_generation forced False)"
+        )
+        # [wave-82 G3/P1] 4-tuple: nav_changed=False on an authority run —
+        # the stamp is authoritative, the diff is not consulted.
+        return True, True, False, False
     try:
         prior = _prior_completed_job(url, exclude_pk=state.get("job_id", 0))
         if not prior:
             logger.info("_compute_rescrape_skip_flags: no prior completed job → full run")
-            return False, False, False
+            return False, False, False, False
 
         fields_changed = _fields_changed(state, prior)
         nav_changed = (
@@ -220,10 +239,12 @@ def _compute_rescrape_skip_flags(state, url: str):
             "_compute_rescrape_skip_flags: fields_changed=%s nav_changed=%s → skip(%s/%s/%s)",
             fields_changed, nav_changed, skip_site, skip_product, skip_code,
         )
-        return skip_site, skip_product, skip_code
+        # [wave-82 G3] nav_changed rides out as the 4th flag — the ladder
+        # re-walks navigation on it (graph.check_accessibility A12 arm).
+        return skip_site, skip_product, skip_code, nav_changed
     except Exception as exc:
         logger.warning("_compute_rescrape_skip_flags: errored (%s) → full run", exc)
-        return False, False, False
+        return False, False, False, False
 
 
 def _log_resume_invocation(state: ScrapeState, site_status: str, rescrape: bool) -> None:
@@ -303,15 +324,18 @@ def check_tracker(state: ScrapeState) -> Command:
             # anything a True flag names.
             _clean_workspace(root, slug, exclude_job_id=state.get("job_id"))
             skip_site = skip_product = skip_code = False
+            # [wave-82 G3] a full re-run re-walks everything — it must never
+            # inherit a stale nav_changed from a previous state.
+            nav_changed = False
             logger.info(
                 "check_tracker: FULL re-run for '%s' — workspace + analysis "
                 "archive wiped, every phase regenerates", slug,
             )
         else:
-            skip_site, skip_product, skip_code = _compute_rescrape_skip_flags(state, url)
+            skip_site, skip_product, skip_code, nav_changed = _compute_rescrape_skip_flags(state, url)
             logger.info(
-                "check_tracker: selective rescrape for '%s' → skip_site=%s skip_product=%s skip_code=%s",
-                slug, skip_site, skip_product, skip_code,
+                "check_tracker: selective rescrape for '%s' → skip_site=%s skip_product=%s skip_code=%s nav_changed=%s",
+                slug, skip_site, skip_product, skip_code, nav_changed,
             )
         if site.status != "in_progress":
             site.status = "in_progress"
@@ -328,6 +352,10 @@ def check_tracker(state: ScrapeState) -> Command:
                 "skip_product_analysis": skip_product,
                 "skip_code_generation": skip_code,
                 "known_site_rerun": skip_site,
+                # [wave-82 G3] stamped so the check_accessibility ladder can
+                # re-walk navigation (browser_traverse) on a nav-changed rerun
+                # instead of validate_analysis against a stale/empty walk.
+                "nav_changed": nav_changed,
             },
             goto="setup_workspace",
         )

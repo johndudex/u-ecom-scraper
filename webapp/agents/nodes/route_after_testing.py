@@ -3206,6 +3206,24 @@ def route_after_testing(state: ScrapeState) -> str:
                     f"{retry_count}/{MAX_TEST_RETRIES} blocks the ground-truth "
                     "override",
                 )
+            elif (state.get("triage_lane") or "") == "3_patch":
+                # [wave-81 D5, Guardian-ratified; live-caught on job 744] In a
+                # lane-3 patch run the tester verdict IS the user's fix
+                # instruction (it sees the requirements via the D4 injection).
+                # The ≥1-real-items override exists to stop hollow verdicts
+                # from destroying WORKING scrapers — it must not skip the very
+                # fix cycle the user asked for. Byte-compat: untriaged runs
+                # take the override exactly as before.
+                logger.warning(
+                    "route_after_testing: ground-truth override VETOED — lane-3 "
+                    "patch run: the tester verdict carries the user's fix "
+                    "instruction → fix ladder"
+                )
+                _log_cascade(
+                    state, "lane3-verdict-veto",
+                    "lane 3 patch run: tester verdict stands "
+                    f"({assessment}, ready={(report or {}).get('ready_for_execution')})",
+                )
             else:
                 # [wave-55 C3] this arm used to logger.info only, so the
                 # 88-job class left no trace — every sibling arm logs.

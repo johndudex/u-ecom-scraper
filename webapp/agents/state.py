@@ -92,6 +92,13 @@ class ScrapeState(TypedDict, total=False):
     # ScrapeJob.LANE_* constants). Declared per the wave-36 M7 rule —
     # undeclared keys are silently stripped from node updates.
     triage_lane: str
+    # [wave-82 G3] Stamped by check_tracker's selective rescrape — True when
+    # the rerun's input_mode/search_criteria changed vs the prior completed
+    # job (check_tracker._compute_rescrape_skip_flags 4th flag). The
+    # check_accessibility ladder re-walks navigation (browser_traverse) on it
+    # (gated by triage_mode(), A12). Declared per the wave-36 M7 rule —
+    # undeclared keys are silently stripped from node updates.
+    nav_changed: bool
     # [wave-34 T34-2] check_accessibility proved the list_page seed is itself
     # a product page (probe JSON-LD) and demoted the job to url_list.
     pdp_seed_flip: bool
