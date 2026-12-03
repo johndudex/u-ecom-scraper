@@ -284,8 +284,11 @@ class TestShortProbeCallers:
         assert '"max_retries": 1' in src[i: i + 120]
 
     def test_views_rerun_pin(self):
+        # [AUTHORIZED EDIT, 12-03: wave-80 moved the rerun execution core
+        # (views.site_rerun → scraper_exec.run_existing_scraper, A8/F5) — the
+        # /scrape payload pin follows the new home; intent unchanged.]
         src = pathlib.Path(
-            os.path.join(ROOT, "webapp", "scraper", "views.py")
+            os.path.join(ROOT, "webapp", "scraper", "scraper_exec.py")
         ).read_text()
         i = src.index('"timeout": 3600,')
         assert '"max_retries": 1' in src[i: i + 220]

@@ -5022,10 +5022,18 @@ def _finalize_job_tail(
     #    pass theirs or rely on this read).
     if product_count is None and job.status == ScrapeJob.STATUS_COMPLETED and job.output_file:
         try:
-            product_count = _output_file_product_count(job.output_file)
+            _read_count = _output_file_product_count(job.output_file)
         except Exception as exc:
             logger.warning("Job %d: output row count failed: %s", job.id, exc)
-            product_count = None
+            _read_count = 0
+        # [wave-55 C4 discipline, restored] _output_file_product_count returns
+        # 0 for BOTH "unreadable" and "readable, zero rows" — its contract
+        # says the caller keeps the credited count on a 0. The A8 tail
+        # extraction lost that guard (the `is not None` check below let a 0
+        # read zero a COMPLETED job) — regression caught by
+        # test_wave55_rescue_provenance on the post-W84 full gate.
+        if _read_count:
+            product_count = _read_count
     if product_count is not None:
         job.product_count = product_count
 

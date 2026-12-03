@@ -35,6 +35,9 @@ django.setup()
 
 CENSUS_DOC = os.path.join(ROOT, "docs", "plans", "wave55-fix-wave-status.md")
 
+# [AUTHORIZED EDIT, 12-03: wave-76 added scraper/site_match.py's find_site
+# (slug-first site matching, G1) — +1 unordered reader. Census 13 → 14 and the
+# H14 doc row gains site_match.py.]
 # ``site_slug=`` cannot match: the regex demands the opening paren (or
 # whitespace after it) immediately before the kwarg name.
 SLUG_FILTER_RE = re.compile(r"\.filter\(\s*slug\s*=")
@@ -51,6 +54,8 @@ WALK_ROOTS = ("webapp", "src")
 EXPECTED_UNORDERED = {
     "webapp/agents/graph.py": 1,
     "webapp/scraper/dedupe.py": 1,
+    # [wave-76 G1] find_site's slug arm (the drift-proof site-row lookup).
+    "webapp/scraper/site_match.py": 1,
     # [wave-67 Q3] +1: dispatch's micro-lane seed counter reads
     # Site.input_urls by slug (best-effort; unknown → route main).
     "webapp/scraper/tasks.py": 3,
@@ -117,7 +122,7 @@ class TestSiteSlugReaderCensus:
         ordered, unordered = _collect()
         total = sum(ordered.values()) + sum(unordered.values())
         # [wave-67 Q3] 12 → 13: dispatch's micro-lane seed counter.
-        assert total == 13, f"expected 13 filter(slug=) readers, found {total}: {ordered} + {unordered}"
+        assert total == 14, f"expected 14 filter(slug=) readers, found {total}: {ordered} + {unordered}"
 
     def test_unordered_readers_are_exactly_the_banked_set(self):
         _, unordered = _collect()

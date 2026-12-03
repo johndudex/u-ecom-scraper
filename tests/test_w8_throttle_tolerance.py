@@ -191,7 +191,11 @@ class TestCallSiteAdoption:
         )
 
     def test_rerun_button_scrape_timeout_is_capped(self):
-        src = self._src("webapp/scraper/views.py")
+        # [AUTHORIZED EDIT, 12-03: wave-80 moved the rerun execution core from
+        # views.site_rerun into scraper_exec.run_existing_scraper (A8/F5 shared
+        # primitive) — the cap moved with it, byte-for-byte. Pin follows the
+        # code's new home; intent unchanged.]
+        src = self._src("webapp/scraper/scraper_exec.py")
         assert "min(int(scrape_json.get(\"timeout\") or 0), 1200)" in src, (
             "a 3600s synchronous HTTP hold occupies a gunicorn worker (and a "
             "post-W4 SCRAPE slot) for an hour — capped at 1200s"

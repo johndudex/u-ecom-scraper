@@ -446,15 +446,19 @@ class TestWriterSeedSurface:
 
 
 class TestViewsSurfaces:
+    # [AUTHORIZED EDIT, 12-03: wave-80 moved the rerun execution core from
+    # views.site_rerun into scraper_exec.run_existing_scraper (A8/F5 shared
+    # primitive) — the seed filter + staging moved with it, byte-for-byte.
+    # Pins follow the code's new home; intent unchanged.]
     def test_rerun_write_filters_the_seed(self):
-        src = open(os.path.join(ROOT, "webapp", "scraper", "views.py")).read()
+        src = open(os.path.join(ROOT, "webapp", "scraper", "scraper_exec.py")).read()
         i_write = src.find('{"urls": _seed_urls}')
         assert i_write != -1, "re-run FM write must use the filtered list"
         i_filter = src.find("filter_seed_urls(site.input_urls")
         assert 0 < i_filter < i_write
 
     def test_rerun_staging_filters_the_extra_file(self):
-        src = open(os.path.join(ROOT, "webapp", "scraper", "views.py")).read()
+        src = open(os.path.join(ROOT, "webapp", "scraper", "scraper_exec.py")).read()
         i_stage = src.find('for _sf in ("input_urls.json", "discovery_config.json"):')
         i_filter = src.find("filter_seed_payload(")
         assert 0 < i_filter
