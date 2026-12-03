@@ -460,6 +460,19 @@
             <code>internal_status</code> lifecycle value.
         </p>
         <p>
+            <strong class="text-ink">Fixing a finished job.</strong>
+            When a terminal job missed something — a field to drop, a wording
+            change, a schema tweak — do not create a fresh job from scratch:
+            <code>restart_job</code> re-runs it as a new child job with your
+            fix instructions. For example: <em>"restart job 481 and drop the
+            currency field"</em>. The child keeps the parent's lineage
+            (visible as <code>rerun_of</code> on job status) and the restart
+            is served by whichever lane fits the change: it may re-project
+            the parent's output in seconds or rebuild — the triage lane
+            decides, and the response plus the new job row carry the lane.
+            The original job is never modified.
+        </p>
+        <p>
             <strong class="text-ink">401 Unauthorized.</strong>
             The token presented was unknown, revoked, or expired. Retrying the same
             credential will not help — mint (or re-enable) a valid token and retry

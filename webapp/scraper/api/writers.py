@@ -1,4 +1,5 @@
-"""Write endpoints (slice 1a-ii): create + cancel + callback GET/PATCH.
+"""Write endpoints (slice 1a-ii): create + cancel + restart + callback
+GET/PATCH.
 
 create follows the M12/R2 contract: ONE transaction wraps job + JobCallback
 + events.emit(job.created); dispatch happens in transaction.on_commit ONLY
@@ -11,7 +12,7 @@ import json
 import logging
 
 from django.db import transaction
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpHeaders, HttpResponse, JsonResponse
 from django.utils import timezone
 
 from .. import models
@@ -481,6 +482,115 @@ def cancel_job(request, job_id: int):
     # old {job_id, state, failure} summary (partner already has a status
     # parser; giving it a third shape was the audit's finding).
     return JsonResponse(_job_status_payload(job))
+
+
+# ── restart [wave-84: fix-flow on the partner surface] ──────────────────────
+
+# The web restart core (scraper/views.py job_restart) restarts exactly these
+# terminal states; anything else is its non-terminal 409 class.
+_RESTARTABLE_STATUSES = {
+    models.ScrapeJob.STATUS_COMPLETED,
+    models.ScrapeJob.STATUS_FAILED,
+    models.ScrapeJob.STATUS_CANCELLED,
+}
+
+# JSON body keys copied onto the synthesized POST verbatim. Only keys the
+# partner actually SENT are placed on the request — the web core's per-key
+# fallbacks (inherited config when a key is absent) keep their semantics.
+_RESTART_PASSTHRU_KEYS = (
+    "prompt", "notes", "schema_text", "search_criteria", "search_url",
+    "scope", "scope_value",
+)
+
+
+def _partner_restart_post(request) -> dict:
+    """The JSON body → the fields the web restart core consumes (D6 note:
+    this is a CHANNEL adapter, not a second restart implementation)."""
+    body = _body(request)
+    post: dict[str, str] = {}
+    for key in _RESTART_PASSTHRU_KEYS:
+        if key in body:
+            post[key] = str(body[key])
+    if "target_fields" in body:
+        tf = body["target_fields"]
+        if isinstance(tf, (list, tuple)):
+            post["target_fields"] = ",".join(
+                str(f).strip() for f in tf if str(f).strip()
+            )
+        else:
+            post["target_fields"] = str(tf)
+    for key in ("field_notes", "field_notes_json"):
+        if key in body:
+            v = body[key]
+            post["field_notes_json"] = v if isinstance(v, str) else json.dumps(v)
+    if body.get("force_full"):
+        post["force_full"] = "1"
+    if "dagster_enabled" in body:
+        post["dagster_enabled"] = "1" if body["dagster_enabled"] else "0"
+    return post
+
+
+@api_view(["POST"])
+def restart_job(request, job_id: int):
+    """Re-run a TERMINAL job as a new child job (fix-flow, directive #4).
+
+    Channel-agnostic BY CONSTRUCTION: the view is a thin adapter over the
+    REAL ``scraper.views.job_restart`` — it checks ownership + terminal
+    status, maps the JSON body onto the same request fields a web POST
+    would produce, and delegates. The host gate, the missing-url-list
+    gate, the wave-78 Layer-0 triage stamp + wave-79 Layer-1 gate, and the
+    dispatch therefore fire IDENTICALLY to a web-UI restart (the classifier
+    keys on the request shape, never on the intake channel).
+    """
+    job = _api_get_job(request, job_id)  # foreign key → 404 envelope
+    if job.status not in _RESTARTABLE_STATUSES:
+        # The SAME 409 shape the web path returns for a non-terminal job.
+        return JsonResponse(
+            {"error": "job is not in a restartable state"}, status=409
+        )
+
+    from django.http import QueryDict
+
+    from ..views import job_restart as web_restart
+
+    q = QueryDict(mutable=True)
+    for key, value in _partner_restart_post(request).items():
+        q[key] = value
+    request.method = "POST"
+    request.POST = q
+    request.user = request.api_user
+    request.META["HTTP_X_REQUESTED_WITH"] = "XMLHttpRequest"
+    # HttpRequest.headers is a cached_property and resolve_api_key (the
+    # wrapper) already read it — refresh the cache so the delegated core's
+    # is_ajax sees the header we just added.
+    request.headers = HttpHeaders(request.META)
+    resp = web_restart(request, job_id)
+
+    if resp.status_code != 200:
+        # 422 host gate / missing-url-list / 409 — the web bodies pass
+        # through (same shape the web path returns, per the brief).
+        try:
+            body = json.loads(resp.content)
+        except (ValueError, TypeError):
+            body = {"error": f"restart refused (status {resp.status_code})"}
+        return JsonResponse(body, status=resp.status_code)
+
+    child = models.ScrapeJob.objects.get(pk=json.loads(resp.content)["job_id"])
+    payload = _job_status_payload(child)
+    payload.update(
+        {
+            "parent_job": child.parent_job_id,
+            # directive #4 item 3: the response carries the triage lane
+            # ("" → null — an untriaged rerun runs today's full path).
+            "triage_lane": child.triage_lane or None,
+            "status_url": f"/api/v1/jobs/{child.id}",
+        }
+    )
+    return JsonResponse(
+        payload,
+        status=202,
+        headers={"Location": f"/api/v1/jobs/{child.id}"},
+    )
 
 
 # ── callback read/patch ─────────────────────────────────────────────────────

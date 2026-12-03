@@ -40,6 +40,9 @@ urlpatterns = [
     path("jobs", _jobs_dispatch, name="api_jobs"),
     path("jobs/<int:job_id>", readers.job_status, name="api_job_status"),
     path("jobs/<int:job_id>/cancel", writers.cancel_job, name="api_cancel_job"),
+    # [wave-84] fix-flow on the partner surface — thin adapter over the web
+    # job_restart core (channel-agnostic triage; see writers.restart_job).
+    path("jobs/<int:job_id>/restart", writers.restart_job, name="api_job_restart"),
     path("jobs/<int:job_id>/callback", _callback_dispatch, name="api_job_callback"),
     path("jobs/<int:job_id>/sample", writers.get_job_sample, name="api_job_sample"),
     path("jobs/<int:job_id>/output", writers.get_job_output, name="api_job_output"),

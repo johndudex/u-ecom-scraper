@@ -1662,6 +1662,146 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /api/v1/jobs/{job_id}/restart:
+    parameters:
+      - $ref: "#/components/parameters/jobId"
+    post:
+      tags: [jobs]
+      operationId: restartJob
+      summary: Restart a terminal job as a new child job
+      description: |
+        Re-run a job that reached a terminal state (`completed`, `failed`, or
+        `cancelled`) as a NEW child job. The original job is never modified;
+        the child inherits the parent's configuration (URL, input mode,
+        scope) and applies the fix-shaped overrides in this request body:
+        instructions (`prompt`), edited asked fields (`target_fields`),
+        schema text (`schema_text`) with per-field notes
+        (`field_notes`/`field_notes_json`), and `force_full` for a
+        regeneration of every phase.
+
+        How the restart is served depends on how the request differs from
+        the parent run — the triage lane decides. A change that only drops,
+        reorders, or renames already-working fields may re-project the
+        parent's output in seconds; anything deeper rebuilds. The response
+        and the new job row carry the lane (the child's `rerun_of` chain
+        root is visible on job status reads). Invalid host input is refused
+        with 422 before anything is created; a restart of a job that is
+        still running is refused with 409 (the original is untouched).
+
+        Mutating and cost-incurring — confirm with the user before
+        restarting a job.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                prompt:
+                  type: string
+                  description: |
+                    Instructions for the re-run (e.g. "Drop the currency
+                    field"). Stored as the child job's notes; differing
+                    instructions make the restart fix-shaped.
+                target_fields:
+                  type: array
+                  items: {type: string}
+                  description: |
+                    The child's asked fields. When sent, it replaces the
+                    parent's list (comma-separated string also accepted
+                    server-side); dropping an already-working field may
+                    re-project in seconds.
+                schema_text:
+                  type: string
+                  description: |
+                    Replacement schema text; its descriptions merge into
+                    the child's field notes exactly as at creation time.
+                field_notes:
+                  type: object
+                  description: |
+                    Per-field notes object ({field: instruction}); merged
+                    with `schema_text` descriptions.
+                field_notes_json:
+                  type: string
+                  description: |
+                    Same notes as a JSON string (form-encoding-compatible
+                    alternative to `field_notes`).
+                force_full:
+                  type: boolean
+                  description: |
+                    Bypass the selective re-scrape diff: wipe stale
+                    workspace artifacts and regenerate every phase, even
+                    when a prior completed run exists.
+      responses:
+        "202":
+          description: |
+            Child job created and dispatched. Body is the child's JobStatus
+            projection plus the restart lineage.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/JobStatus"
+                  - type: object
+                    properties:
+                      parent_job:
+                        type: integer
+                        description: The restarted (parent) job id.
+                      triage_lane:
+                        type: [string, "null"]
+                        description: |
+                          The triage lane the restart was routed to (the
+                          response and the job row carry it). Null when the
+                          request was not fix-shaped and today's full path
+                          applies.
+                      status_url:
+                        type: string
+                        description: The child job's status endpoint path.
+              example:
+                job_id: 482
+                state: "inprogress"
+                parent_job: 481
+                triage_lane: "1_project"
+                rerun_of: 479
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Job is not terminal (still running) — nothing was created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+              example:
+                error: "job is not in a restartable state"
+        "422":
+          description: |
+            Fix-shaped input refused before anything was created: host
+            mismatch or a url-list run whose URL list no longer exists.
+            Shape follows the web restart's own validation errors.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  host_mismatch:
+                    type: object
+                  missing_url_list:
+                    type: boolean
+              example:
+                error: "search_criteria/search_url must be on example.com"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /api/v1/ws-token:
     post:
       tags: [jobs]

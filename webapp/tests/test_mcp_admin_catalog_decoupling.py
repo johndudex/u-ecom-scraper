@@ -19,10 +19,11 @@ decoupling contract BOTH ways:
       [mcp-admin]``; no unmarked op does (one control, not two that can
       drift apart).
 - T5 — snapshot integrity: the partner snapshot still equals the derived
-      rows, still exactly 17 — the admin section changed nothing.
+      rows, still exactly 18 (wave-84 appended restart_job) — the admin
+      section changed nothing.
 
 T5 deliberately DOUBLE-PINS test_mcp_seed.py::TestDerivation (its
-identity-triple + 17-row assertions). That coupling is intentional
+identity-triple + 18-row assertions). That coupling is intentional
 (consistency F13): a future legitimate snapshot change must update BOTH
 files — test_mcp_seed.py may not be edited per the wave's D4 rule, so this
 file carries the second, independent pin.
@@ -163,4 +164,4 @@ class TestAdminPlaneDecoupling(TestCase):
             for row in SNAPSHOT_PARTNER_TOOLS
         }
         self.assertEqual(derived, snapshot)
-        self.assertEqual(len(snapshot), 17)
+        self.assertEqual(len(snapshot), 18)

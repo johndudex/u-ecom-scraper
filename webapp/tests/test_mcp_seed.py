@@ -2,7 +2,7 @@
 
 D1: the catalog is DERIVED from live sources (``scraper/api/urls.py`` route
 patterns + ``docs/specs/sync_api.yaml`` operationIds) and pinned against the
-frozen SNAPSHOT in ``scraper/mcp_catalog.py`` plus the NORMATIVE 17-tool table
+frozen SNAPSHOT in ``scraper/mcp_catalog.py`` plus the NORMATIVE 18-tool table
 in ``scratch/mcp/plan_architecture.md`` §3.3 / ``plan_contract.md`` §6
 (binding decision 1). Any drift between the live partner surface, the
 snapshot, and the plan turns this module red — that is the point: a new
@@ -22,28 +22,31 @@ from scraper.mcp_catalog import (
 )
 from scraper.models import McpTokenTool, McpTool
 
-# The normative 17-tool set — scratch/mcp/plan_architecture.md §3.3 /
-# plan_contract.md §6 (binding decision 1). A literal ON PURPOSE: this is the
-# plan↔code drift pin, not a derivation. 20 spec operationIds − 3 operation
-# dispositions (deleteExtractor, updateJobCallback, createWsToken) = 17.
+# The normative 18-tool set (wave-84 appended restart_job — the partner
+# fix-flow surface). A literal ON PURPOSE: this is the plan↔code drift pin,
+# not a derivation. 21 spec operationIds − 3 operation dispositions
+# (deleteExtractor, updateJobCallback, createWsToken) = 18.
 NORMATIVE_TOOLS = frozenset({
     "check_site", "discover_fields", "validate_schema", "list_extractors",
     "get_extractor", "patch_extractor", "archive_extractor",
     "unarchive_extractor", "create_job", "list_jobs", "get_job_status",
     "get_job_sample", "get_job_output", "download_job_output",
     "get_job_scraper_code", "get_job_callback", "cancel_job",
+    "restart_job",
 })
 
-# scraper/api/urls.py urlpatterns — 17 route patterns (contract §6's
-# reconciliation row: 15 covered by tools + 2 route dispositions).
-PARTNER_ROUTE_COUNT = 17
+# scraper/api/urls.py urlpatterns — 18 route patterns (contract §6's
+# reconciliation row + wave-84's restart route).
+PARTNER_ROUTE_COUNT = 18
 
 # The optional app-surface extras (inventory §5a/§5b session-auth tools);
 # get_health/get_version are deliberately NOT among them (D6: /api/version/
-# emits git_sha/branch/wave — marker material).
+# emits git_sha/branch/wave — marker material). The restart_job extra was
+# RETIRED in wave-84: the partner catalog grew its own restart_job and
+# McpTool.name is unique — see scraper/mcp_catalog.py APP_EXTRA_TOOLS.
 APP_EXTRA_NAMES = frozenset({
     "get_job_logs", "get_job_tool_calls", "list_recent_jobs",
-    "update_job", "restart_job", "resolve_approval",
+    "update_job", "resolve_approval",
 })
 
 
@@ -62,18 +65,19 @@ class TestDerivation(TestCase):
         result = derive_partner_tools()
         rows = result["rows"]
 
-        # Identity triples: SNAPSHOT == derive(), exactly 17 rows.
+        # Identity triples: SNAPSHOT == derive(), exactly 18 rows.
         derived = {(r["name"], r["operation_id"], r["route"]) for r in rows}
         snapshot = {
             (r["name"], r["operation_id"], r["route"])
             for r in SNAPSHOT_PARTNER_TOOLS
         }
-        # 17 rows over 15 routes — the dual-method routes each yield a
-        # read + a write tool (plan §2).
+        # 18 rows over 16 routes — the dual-method routes each yield a
+        # read + a write tool (plan §2; wave-84 added the restart route).
         self.assertEqual(len(rows), len(NORMATIVE_TOOLS))
         self.assertEqual(derived, snapshot)
 
-        # …and SNAPSHOT's names are exactly the normative 17 (plan §3.3).
+        # …and SNAPSHOT's names are exactly the normative 18 (plan §3.3 +
+        # wave-84).
         self.assertEqual(
             {r["name"] for r in SNAPSHOT_PARTNER_TOOLS}, NORMATIVE_TOOLS
         )
@@ -87,8 +91,8 @@ class TestDerivation(TestCase):
         self.assertTrue(live <= covered | dispositioned, live - covered)
 
         # derive() maps every routed spec operationId: no drift in either
-        # direction, and the disposition accounting closes (20 spec ops =
-        # 17 rows + 3 dispositioned operations; 2 routes dispositioned).
+        # direction, and the disposition accounting closes (21 spec ops =
+        # 18 rows + 3 dispositioned operations; 2 routes dispositioned).
         self.assertEqual(result["drift"]["spec_operations_without_route"], [])
         self.assertEqual(result["drift"]["routes_without_rows"], [])
         self.assertEqual(len(result["dispositioned_operations"]), 3)
@@ -107,11 +111,11 @@ class TestSeedCommand(TestCase):
             PARTNER_ROUTE_COUNT,
         )
 
-        # The command is idempotent on ANY state: empty DB → create 17 →
+        # The command is idempotent on ANY state: empty DB → create 18 →
         # second run creates nothing.
         McpTool.objects.all().delete()
         first = _seed()
-        self.assertIn("created=17", first)
+        self.assertIn("created=18", first)
         second = _seed()
         self.assertIn("created=0", second)
 
@@ -161,12 +165,12 @@ class TestSeedCommand(TestCase):
             "update_job_callback", {d["tool_name"] for d in DISPOSITIONS}
         )
 
-    def test_extras_flag_creates_six_app_rows_disabled(self):
+    def test_extras_flag_creates_five_app_rows_disabled(self):
         # Default run: zero app-surface rows.
         _seed()
         self.assertEqual(McpTool.objects.filter(source="app").count(), 0)
 
-        # --extras: exactly the 6 session-auth tools, all disabled by default.
+        # --extras: exactly the 5 session-auth tools, all disabled by default.
         _seed(extras=True)
         app_rows = McpTool.objects.filter(source="app")
         self.assertEqual(

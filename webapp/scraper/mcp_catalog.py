@@ -2,7 +2,7 @@
 
 Two data sets and one function:
 
-- ``SNAPSHOT_PARTNER_TOOLS`` — the frozen 17-row literal (the SAME set as the
+- ``SNAPSHOT_PARTNER_TOOLS`` — the frozen 18-row literal (wave-84 grew it by
   normative table in scratch/mcp/plan_architecture.md §3.3 /
   plan_contract.md §6). Migration 0056 and ``seed_mcp_tools`` seed from THIS
   literal, never from urls.py/views — the urlconf import chain
@@ -43,8 +43,9 @@ DOWNLOAD_CAP_MARKER = (
     "an error pointing at get_job_output paging"
 )
 
-# Frozen 17-row partner catalog. Route values are the Django urlconf patterns
-# VERBATIM (the row↔urls.py anchor). All 17 seed enabled_by_default=True.
+# Frozen 18-row partner catalog (wave-84: + restart_job, the fix-flow
+# surface). Route values are the Django urlconf patterns
+# VERBATIM (the row↔urls.py anchor). All 18 seed enabled_by_default=True.
 SNAPSHOT_PARTNER_TOOLS = (
     {
         "name": "check_site",
@@ -262,10 +263,29 @@ SNAPSHOT_PARTNER_TOOLS = (
         "is_mutating": False,
         "enabled_by_default": True,
     },
+    {
+        "name": "restart_job",
+        "operation_id": "restartJob",
+        "route": "jobs/<int:job_id>/restart",
+        "description": (
+            "Re-run a terminal job (completed, failed, or cancelled) as a "
+            "new child job, optionally with fix instructions: notes, edited "
+            "target fields, or a schema. The child inherits the parent's "
+            "configuration and the parent stays untouched; how the restart "
+            "is served is decided by the triage lane — a fix may re-project "
+            "in seconds or rebuild, and the response and the new job row "
+            "carry the lane. Mutating and cost-incurring: confirm with the "
+            "user before restarting."
+        ),
+        "is_mutating": True,
+        "enabled_by_default": True,
+    },
 )
 
 # The optional app-surface extras (inventory §5a/§5b session-auth tools).
 # Created ONLY with `seed_mcp_tools --extras`, always enabled_by_default=False.
+# Five tools since wave-84: the restart_job extra was retired when the
+# partner catalog grew its own restart_job (unique(name) collision).
 # get_health / get_version are deliberately NOT among them: the version
 # endpoint emits deploy markers and raw health adds nothing a client needs.
 APP_EXTRA_TOOLS = (
@@ -319,19 +339,12 @@ APP_EXTRA_TOOLS = (
         "enabled_by_default": False,
         "source": "app",
     },
-    {
-        "name": "restart_job",
-        "operation_id": "",
-        "route": "jobs/<int:job_id>/restart/",
-        "description": (
-            "Re-run a terminal job as a new child job, optionally with "
-            "edited configuration. Job-spawning: confirmation required. "
-            "Session-auth app surface; disabled by default."
-        ),
-        "is_mutating": True,
-        "enabled_by_default": False,
-        "source": "app",
-    },
+    # [wave-84] The app-surface restart_job extra is RETIRED: the partner
+    # catalog now carries restart_job (derived from the restartJob
+    # operationId) and McpTool.name is unique — a partner row of the
+    # derived name cannot coexist with an app extra of the same name. The
+    # partner tool is the superset (same core semantics, X-API-Key
+    # surface); the web-UI restart route is untouched.
     {
         "name": "resolve_approval",
         "operation_id": "",

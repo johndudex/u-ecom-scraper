@@ -33,7 +33,7 @@ _SYNC_FIELDS = (
 
 class Command(BaseCommand):
     help = (
-        "Seed the MCP tool catalog (17 partner rows + optional app extras) "
+        "Seed the MCP tool catalog (18 partner rows + optional app extras) "
         "from the frozen snapshot in scraper/mcp_catalog.py."
     )
 
@@ -41,7 +41,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--extras",
             action="store_true",
-            help="also create the 6 app-surface rows (all disabled by default)",
+            help="also create the 5 app-surface rows (all disabled by default)",
         )
         parser.add_argument(
             "--force",

@@ -781,8 +781,9 @@ def _reject_sentinel_tool_name(value):
 class McpTool(models.Model):
     """One MCP tool the service serves — the catalog (user requirement 1.2).
 
-    Seeded from the frozen snapshot in ``scraper/mcp_catalog.py`` (17 partner
-    rows, migration 0056 / seed_mcp_tools) plus optional app-surface extras.
+    Seeded from the frozen snapshot in ``scraper/mcp_catalog.py`` (18 partner
+    rows — wave-84 appended restart_job; migration 0056 / seed_mcp_tools /
+    0059) plus optional app-surface extras.
     ``description`` is CLIENT-VISIBLE: hand-vetted only — never generated
     from view docstrings — and must carry no internal URLs, hostnames, or
     implementation names (D6 leak scan). ``is_active`` is the GLOBAL kill

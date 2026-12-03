@@ -1,6 +1,21 @@
 from django.db import migrations, models
 
 
+def seed_restart_partner_tools(apps, schema_editor):
+    """[wave-84] The partner catalog grew by ONE row (restartJob →
+    restart_job). Re-runs 0056's idempotent seed over the grown 18-row
+    frozen snapshot: get_or_create by (route, operation_id) lands the new
+    row on fresh DBs AND on DBs already migrated past 0056, and touches
+    nothing else. Mirrors 0056's seeding shape — the frozen snapshot is the
+    only source, never urls.py (migrate-time import discipline)."""
+    import importlib
+
+    seed = importlib.import_module(
+        "scraper.migrations.0056_mcp_tokens_and_tools"
+    ).seed_mcp_tools
+    seed(apps, schema_editor)
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -45,5 +60,13 @@ class Migration(migrations.Migration):
                 ],
                 max_length=30,
             ),
+        ),
+        # [wave-84] The restartJob partner tool seed. ADDITIVE ONLY: this
+        # touches no model state, so the W78 one-migration drift pin
+        # (triage_lane in exactly ONE migration file) still holds and
+        # makemigrations --check stays clean.
+        migrations.RunPython(
+            seed_restart_partner_tools,
+            reverse_code=migrations.RunPython.noop,
         ),
     ]

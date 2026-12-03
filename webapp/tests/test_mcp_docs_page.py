@@ -5,7 +5,7 @@ amendment:
 
   1. anonymous → login redirect; authenticated → 200.
   2. the five required sections render with stable anchors.
-  3. the tool catalog renders FROM THE DB (the 17 migration-seeded partner
+  3. the tool catalog renders FROM THE DB (the 18 migration-seeded partner
      rows; app-surface and deactivated rows never render).
   4. leakage — the ADAPTED D6 vocabulary (Row 3 ruling): the client
      connection URL (localhost:8003/mcp) and the Authorization header NAME
@@ -27,8 +27,9 @@ from scraper.models import McpTool
 # actually sees an AnonymousUser.
 NO_AUTO_LOGIN = [m for m in settings.MIDDLEWARE if "DebugAutoLogin" not in m]
 
-# The normative 17 (scraper/mcp_catalog.py SNAPSHOT_PARTNER_TOOLS names),
-# pinned here so a seed drift fails THIS page's test, not a client's session.
+# The normative 18 (scraper/mcp_catalog.py SNAPSHOT_PARTNER_TOOLS names;
+# wave-84 appended restart_job), pinned here so a seed drift fails THIS
+# page's test, not a client's session.
 PARTNER_TOOL_NAMES = (
     "check_site",
     "discover_fields",
@@ -47,6 +48,7 @@ PARTNER_TOOL_NAMES = (
     "get_job_output",
     "download_job_output",
     "get_job_scraper_code",
+    "restart_job",
 )
 
 REQUIRED_SECTION_ANCHORS = (
@@ -287,9 +289,9 @@ class TestMcpDocsSections(TestCase):
 class TestMcpDocsCatalogFromDb(TestCase):
     """Amendment 3 — the catalog enumerates LIVE McpTool rows."""
 
-    def test_seventeen_partner_tools_render_from_db(self):
+    def test_eighteen_partner_tools_render_from_db(self):
         seeded = McpTool.objects.filter(source="partner", is_active=True)
-        self.assertEqual(seeded.count(), 17)
+        self.assertEqual(seeded.count(), 18)
         resp = self.client.get(reverse("mcp_docs"))
         for name in PARTNER_TOOL_NAMES:
             with self.subTest(tool=name):
