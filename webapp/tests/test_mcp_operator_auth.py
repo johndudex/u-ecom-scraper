@@ -98,7 +98,14 @@ def _probe_view(scope_required=None, superuser=False):
             ["GET"], scope_required=scope_required, superuser=superuser
         )
         def _handler(request):
-            return JsonResponse({"ok": True, "scope": request.mcp_admin_key.scope})
+            # wave-87: the probe reports the DERIVED scope (pure call-time
+            # owner-role derivation) — the stored column is advisory only.
+            return JsonResponse(
+                {
+                    "ok": True,
+                    "scope": mcp_admin._derived_scope(request.mcp_admin_owner),
+                }
+            )
 
         _VIEW_CACHE[cache_key] = _handler
     return _VIEW_CACHE[cache_key]
@@ -332,19 +339,26 @@ class TestResolverStateRefusals(TestCase):
         resp = _call(_probe_view(), auth=f"Bearer {raw}")
         self.assertEqual(resp.status_code, 403)
 
-    def test_staff_scope_owner_lost_is_staff_403(self):
+    def test_legacy_staff_scope_owned_by_plain_user_derives_self(self):
+        # wave-87: the stored staff scope is IGNORED in enforcement — a
+        # non-admin owner narrows to self-scope (never widens to staff).
         owner = _user("svc-lost-staff")  # is_staff defaults False
         _key, raw = _make_operator_key(owner, scope="staff")
         resp = _call(_probe_view(), auth=f"Bearer {raw}")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(json.loads(resp.content)["scope"], "self")
+        # …and the staff plane refuses the derived-self key:
+        resp = _call(_probe_view(scope_required="staff"), auth=f"Bearer {raw}")
         self.assertEqual(resp.status_code, 403)
 
-    def test_self_scope_superuser_owner_403(self):
-        # §1.1: a self-scope key owned by a superuser can only ever
-        # mint-refuse — refuse it at the source (resolver half).
+    def test_self_scope_superuser_owner_resolves_as_staff(self):
+        # wave-87 two-tier: an admin's opk carries the management plane —
+        # the former §1.1 self-scope-with-superuser refusal is GONE.
         superuser = get_user_model().objects.get(username="testadmin")
         _key, raw = _make_operator_key(superuser, scope="self")
         resp = _call(_probe_view(), auth=f"Bearer {raw}")
-        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(json.loads(resp.content)["scope"], "staff")
 
     def test_valid_self_scope_key_200(self):
         owner = _user("svc-happy")
@@ -356,11 +370,13 @@ class TestResolverStateRefusals(TestCase):
         self.assertEqual(body["scope"], "self")
 
     def test_valid_staff_scope_key_200(self):
+        # wave-87: a stored staff-scope key owned by a NON-admin staff user
+        # derives SELF (scope follows the owner's role, not the column).
         owner = _user("svc-staff", is_staff=True)
         _key, raw = _make_operator_key(owner, scope="staff")
         resp = _call(_probe_view(), auth=f"Bearer {raw}")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(json.loads(resp.content)["scope"], "staff")
+        self.assertEqual(json.loads(resp.content)["scope"], "self")
 
 
 # ── §2.2 guard pipeline — method / scope / superuser gates ───────────────────
@@ -385,11 +401,17 @@ class TestGuardGates(TestCase):
         self.assertEqual(resp.status_code, 403)
         self.assertEqual(json.loads(resp.content)["code"], "forbidden")
 
-    def test_scope_required_staff_allows_staff_key(self):
-        owner = _user("svc-staffgate", is_staff=True)
-        _key, raw = _make_operator_key(owner, scope="staff")
-        resp = _call(_probe_view(scope_required="staff"), auth=f"Bearer {raw}")
-        self.assertEqual(resp.status_code, 200)
+    def test_scope_required_staff_allows_superuser_owner_any_stored_scope(self):
+        # wave-87: the gate compares the DERIVED scope — a superuser-owned
+        # key admits the staff routes under EITHER stored scope value.
+        superuser = get_user_model().objects.get(username="testadmin")
+        for scope in ("self", "staff"):
+            with self.subTest(scope=scope):
+                _key, raw = _make_operator_key(superuser, scope=scope)
+                resp = _call(
+                    _probe_view(scope_required="staff"), auth=f"Bearer {raw}"
+                )
+                self.assertEqual(resp.status_code, 200)
 
     def test_superuser_gate_refuses_non_superuser_staff(self):
         owner = _user("svc-notsuper", is_staff=True)
@@ -800,29 +822,43 @@ class TestOperatorKeyAdminMint(TestCase):
             3,
         )
 
-    def test_scope_self_refuses_superuser_owner(self):
+    def test_superuser_owner_mint_succeeds_stores_derived_staff(self):
+        # wave-87: no scope field, no superuser-self refusal — an admin's
+        # opk is staff-scope by design (derived), stored for display only.
         from scraper.models import OperatorKey
 
         superuser = get_user_model().objects.get(username="testadmin")
         resp = _post_operator_key_add(self.client, superuser.pk, scope="self")
-        self.assertEqual(resp.status_code, 200)  # error re-render
-        self.assertEqual(OperatorKey.objects.count(), 0)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(OperatorKey.objects.count(), 1)
+        self.assertEqual(
+            OperatorKey.objects.get().scope, OperatorKey.SCOPE_STAFF
+        )
 
-    def test_scope_staff_requires_staff_owner(self):
+    def test_legacy_scope_post_value_is_ignored_plain_owner_gets_self(self):
+        # wave-87: the form has no scope field — a smuggled staff value in
+        # the POST is ignored; the plain owner mints with derived SELF.
         from scraper.models import OperatorKey
 
         owner = _user("svc-plain")  # not staff
         resp = _post_operator_key_add(self.client, owner.pk, scope="staff")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(OperatorKey.objects.count(), 0)
+        self.assertEqual(OperatorKey.objects.count(), 1)
+        self.assertEqual(
+            OperatorKey.objects.get().scope, OperatorKey.SCOPE_SELF
+        )
 
-    def test_scope_staff_accepts_staff_owner(self):
+    def test_staff_non_superuser_owner_gets_derived_self(self):
+        # wave-87: the is_staff user flag no longer grants staff scope —
+        # a non-admin staff owner derives SELF.
         from scraper.models import OperatorKey
 
         owner = _user("svc-staffok", is_staff=True)
         resp = _post_operator_key_add(self.client, owner.pk, scope="staff")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(OperatorKey.objects.filter(scope="staff").count(), 1)
+        self.assertEqual(
+            OperatorKey.objects.get().scope, OperatorKey.SCOPE_SELF
+        )
 
     def test_save_model_rechecks_cap_inside_transaction(self):
         """The race closure: form clean passed, but 3 active keys land before

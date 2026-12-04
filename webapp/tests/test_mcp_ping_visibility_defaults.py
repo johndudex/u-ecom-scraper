@@ -195,7 +195,9 @@ class TestUsageApiPingDefaults(TestCase):
 
         mcp_admin._last_used_stamps.clear()
         self.suffix = _secrets.token_hex(4)
-        staff_owner = _user(f"pv-staff-{self.suffix}", is_staff=True)
+        # wave-87: the "staff" operator is a SUPERUSER owner — the derived
+        # scope follows the owner's role, not the stored column.
+        staff_owner = _user(f"pv-staff-{self.suffix}", is_staff=True, is_superuser=True)
         _skey, self.raw_staff = _make_operator_key(staff_owner, scope="staff")
         self_owner = _user(f"pv-self-{self.suffix}")
         _okey, self.raw_self = _make_operator_key(self_owner, scope="self")

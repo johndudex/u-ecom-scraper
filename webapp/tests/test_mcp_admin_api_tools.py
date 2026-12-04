@@ -52,7 +52,11 @@ class _ToolsCase(TestCase):
 
         mcp_admin._last_used_stamps.clear()
         self.suffix = _secrets.token_hex(4)
-        self.staff_owner = _user(f"tools-staff-{self.suffix}", is_staff=True)
+        # wave-87: the "staff" operator is a SUPERUSER owner — the derived
+        # scope follows the owner's role, not the stored column.
+        self.staff_owner = _user(
+            f"tools-staff-{self.suffix}", is_staff=True, is_superuser=True
+        )
         _skey, self.raw_staff = _make_operator_key(self.staff_owner, scope="staff")
         self.self_owner = _user(f"tools-self-{self.suffix}")
         _okey, self.raw_self = _make_operator_key(self.self_owner, scope="self")
@@ -354,7 +358,12 @@ class TestResync(_ToolsCase):
         self.resync_url = f"{TOOLS_URL}resync"
 
     def test_non_superuser_staff_403_and_self_403(self):
-        resp = _client_bearer(self.raw_staff).post(self.resync_url)
+        # wave-87: the class fixture owner is now a superuser; the
+        # superuser=True resync gate is pinned here with a LOCAL
+        # non-superuser staff owner (derived self → 403).
+        plain_staff = _user(f"tools-plainstaff-{self.suffix}", is_staff=True)
+        _pk_key, plain_raw = _make_operator_key(plain_staff, scope="staff")
+        resp = _client_bearer(plain_raw).post(self.resync_url)
         self.assertEqual(resp.status_code, 403)
         resp = _client_bearer(self.raw_self).post(self.resync_url)
         self.assertEqual(resp.status_code, 403)

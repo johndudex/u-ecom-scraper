@@ -322,16 +322,17 @@ class TestMint(_AdminPlaneCase):
         self.assertEqual(ApiKey.objects.count(), 0, "zero rows")
         self.assertEqual(McpToken.objects.count(), 0, "zero rows")
 
-    def test_staff_mint_chosen_user_both_raws(self):
-        staff_owner = _user("mint-staff-" + _secrets.token_hex(3), is_staff=True)
-        _key, raw = _make_operator_key(staff_owner, scope="staff")
-        svc = _user("mint-svc-" + _secrets.token_hex(3))
+    def test_admin_mint_acts_as_owner_both_raws(self):
+        # wave-87: minting ALWAYS acts-as-minter — a superuser-owned opk
+        # (derived staff) mints under ITSELF with BOTH raws; a foreign
+        # service_user is refused with the legacy 403 (no on-behalf-of).
+        owner = get_user_model().objects.get(username="testadmin")
+        _key, raw = _make_operator_key(owner, scope="staff")
         expires = timezone.now() + timedelta(days=30)
         resp = self._post(
             raw,
             {
-                "name": "CI staff pair",
-                "service_user": svc.pk,
+                "name": "CI admin pair",
                 "expires_at": expires.isoformat(),
             },
         )
@@ -339,40 +340,23 @@ class TestMint(_AdminPlaneCase):
         self.assertIn("no-store", resp.headers.get("Cache-Control", "").lower())
 
         body = resp.json()
-        self.assertEqual(body["service_user"], svc.pk)
+        self.assertEqual(body["service_user"], owner.pk)
         self.assertTrue(body["expires_at"].endswith("Z"))
         # Staff scope carries BOTH raws; the pk_ raw appears EXACTLY once.
         self.assertIn("raw_paired_key", body)
         self.assertEqual(_PK_RAW_RE.findall(resp.content.decode()), [body["raw_paired_key"]])
         token = McpToken.objects.get(pk=body["id"])
         self.assertEqual(ApiKey.hash_key(body["raw_paired_key"]), token.api_key.key_hash)
-        self.assertEqual(token.api_key.user_id, svc.pk)
-        self.assertEqual(token.created_by_id, staff_owner.pk)
+        self.assertEqual(token.api_key.user_id, owner.pk)
+        self.assertEqual(token.created_by_id, owner.pk)
 
-    def test_staff_mint_omitting_service_user_422(self):
-        staff_owner = _user("mint-nosvc-" + _secrets.token_hex(3), is_staff=True)
-        _key, raw = _make_operator_key(staff_owner, scope="staff")
-        resp = self._post(raw, {"name": "no user"})
-        self.assertEqual(resp.status_code, 422)
-        self.assertEqual(json.loads(resp.content)["code"], "validation_failed")
-        self.assertEqual(McpToken.objects.count(), 0)
-
-    def test_staff_mint_refuses_superuser_and_inactive_targets(self):
-        staff_owner = _user("mint-bad-" + _secrets.token_hex(3), is_staff=True)
-        _key, raw = _make_operator_key(staff_owner, scope="staff")
-        superuser = get_user_model().objects.get(username="testadmin")
-        inactive = _user("mint-dead-" + _secrets.token_hex(3), is_active=False)
-        for label, pk in (
-            ("superuser", superuser.pk),
-            ("inactive", inactive.pk),
-            ("unknown", 10 ** 9),
-        ):
-            with self.subTest(label=label):
-                resp = self._post(raw, {"service_user": pk})
-                self.assertEqual(resp.status_code, 422)
-                self.assertEqual(
-                    json.loads(resp.content)["code"], "validation_failed"
-                )
+    def test_admin_mint_foreign_service_user_403(self):
+        owner = get_user_model().objects.get(username="testadmin")
+        _key, raw = _make_operator_key(owner, scope="staff")
+        other = _user("mint-other-" + _secrets.token_hex(3))
+        resp = self._post(raw, {"service_user": other.pk})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(json.loads(resp.content)["code"], "forbidden")
         self.assertEqual(McpToken.objects.count(), 0)
         self.assertEqual(ApiKey.objects.count(), 0)
 
@@ -415,14 +399,15 @@ class TestMint(_AdminPlaneCase):
         )
 
     def test_cap_fourth_active_pair_409_then_revoke_frees_slot(self):
-        staff_owner = _user("mint-cap-" + _secrets.token_hex(3), is_staff=True)
-        _key, raw = _make_operator_key(staff_owner, scope="staff")
-        svc = _user("mint-capsvc-" + _secrets.token_hex(3))
+        # wave-87: the cap counts the MINTER's own pairs (service_user is
+        # always the owner) — a superuser-owned opk hits the cap on itself.
+        owner = get_user_model().objects.get(username="testadmin")
+        _key, raw = _make_operator_key(owner, scope="staff")
         for i in range(3):
-            resp = self._post(raw, {"name": f"cap{i}", "service_user": svc.pk})
+            resp = self._post(raw, {"name": f"cap{i}"})
             self.assertEqual(resp.status_code, 201, i)
 
-        fourth = self._post(raw, {"name": "cap3", "service_user": svc.pk})
+        fourth = self._post(raw, {"name": "cap3"})
         self.assertEqual(fourth.status_code, 409)
         body = json.loads(fourth.content)
         self.assertEqual(body["code"], "token_limit_reached")
@@ -436,7 +421,7 @@ class TestMint(_AdminPlaneCase):
             headers={"Authorization": f"Bearer {raw}"},
         )
         self.assertEqual(revoke.status_code, 200)
-        after = self._post(raw, {"name": "replacement", "service_user": svc.pk})
+        after = self._post(raw, {"name": "replacement"})
         self.assertEqual(after.status_code, 201, "revoke freed the slot")
 
     def test_atomicity_four_way_rollback_on_audit_failure(self):
@@ -549,16 +534,17 @@ class TestMintCapRace(TransactionTestCase):
 
         User = get_user_model()
         suffix = _secrets.token_hex(4)
-        staff_owner = User.objects.create_user(
-            f"race-staff-{suffix}", password="x", is_staff=True
+        # wave-87: mints act-as-minter — the cap race runs on the OWNER's
+        # row (superuser owner, derived staff keys).
+        owner = User.objects.create_user(
+            f"race-admin-{suffix}", password="x", is_superuser=True
         )
-        # Two DIFFERENT staff keys (independent mint budgets) so the per-key
+        # Two DIFFERENT keys (independent mint budgets) so the per-key
         # concurrency lock doesn't answer before the DB race can run.
-        _k1, raw1 = _make_operator_key(staff_owner, scope="staff")
-        _k2, raw2 = _make_operator_key(staff_owner, scope="staff")
-        svc = User.objects.create_user(f"race-svc-{suffix}", password="x")
-        for _ in range(2):  # the user sits at cap 2 (cap is 3)
-            _api_token(svc, name=f"race pre {suffix}")
+        _k1, raw1 = _make_operator_key(owner, scope="staff")
+        _k2, raw2 = _make_operator_key(owner, scope="staff")
+        for _ in range(2):  # the owner sits at cap 2 (cap is 3)
+            _api_token(owner, name=f"race pre {suffix}")
 
         class _AllowRedis:
             def pipeline(self):
@@ -589,7 +575,7 @@ class TestMintCapRace(TransactionTestCase):
                 client = Client(headers={"Authorization": f"Bearer {raw_opk}"})
                 return client.post(
                     TOKENS_URL,
-                    data=json.dumps({"name": "race", "service_user": svc.pk}),
+                    data=json.dumps({"name": "race"}),
                     content_type="application/json",
                 ).status_code
             finally:
@@ -606,7 +592,7 @@ class TestMintCapRace(TransactionTestCase):
         self.assertEqual(statuses, [201, 409], "exactly one mint wins the cap")
         self.assertEqual(
             McpToken.objects.filter(
-                api_key__user=svc, revoked_at__isnull=True
+                api_key__user=owner, revoked_at__isnull=True
             ).count(),
             3,
         )
@@ -621,7 +607,11 @@ class TestTokensListDetail(_AdminPlaneCase):
         self.suffix = _secrets.token_hex(4)
         self.owner = _user(f"list-self-{self.suffix}")
         _key, self.raw_self = _make_operator_key(self.owner, scope="self")
-        self.staff_owner = _user(f"list-staff-{self.suffix}", is_staff=True)
+        # wave-87: the "staff" viewer is a SUPERUSER owner — the derived
+        # scope follows the owner's role, not the stored column.
+        self.staff_owner = _user(
+            f"list-staff-{self.suffix}", is_staff=True, is_superuser=True
+        )
         _skey, self.raw_staff = _make_operator_key(self.staff_owner, scope="staff")
         self.tool_a = McpTool.objects.create(
             name=f"ci_list_a_{self.suffix}", route="ci/list/a", description="d"

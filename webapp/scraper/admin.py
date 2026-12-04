@@ -440,20 +440,9 @@ class McpToolAdmin(admin.ModelAdmin):
 
 
 class McpTokenAddForm(forms.ModelForm):
-    """The mint form: the paired ApiKey is minted UNDER the chosen
-    service-account user (plan §3.2). Superuser owners are REFUSED — the
-    upstream auth-state machine 403s superuser keys on every call, so the
-    mint refuses rather than minting a dead pairing."""
-
-    service_user = forms.ModelChoiceField(
-        queryset=None,  # set in __init__ — active, non-superuser users only
-        label="Service-account user",
-        help_text=(
-            "Owner of the minted paired partner ApiKey. Active non-superuser "
-            "users only — superuser-owned keys are refused at mint."
-        ),
-        empty_label=None,
-    )
+    """The mint form (wave-87 two-tier): the paired ApiKey is minted under
+    the MINTER — ``save_model`` stamps ``service_user := request.user``; no
+    picker exists. Minting is superuser-gated (``has_add_permission``)."""
 
     class Meta:
         model = McpToken
@@ -461,10 +450,6 @@ class McpTokenAddForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        User = get_user_model()
-        self.fields["service_user"].queryset = User.objects.filter(
-            is_active=True, is_superuser=False
-        )
         # [mcp-skills W2] The mint form's skills shuttle — checkbox per
         # manifest skill, PRE-CHECKED default-all (the W0 b1 default-ON
         # posture; mirrors McpTokenAdminForm). Repair note: the add
@@ -483,12 +468,6 @@ class McpTokenAddForm(forms.ModelForm):
 
     def clean(self):
         cleaned = super().clean()
-        user = cleaned.get("service_user")
-        if user is not None and (user.is_superuser or not user.is_active):
-            raise forms.ValidationError(
-                "Superuser- or inactive-owned paired keys are refused at mint "
-                "— pick an active non-superuser service account."
-            )
         try:
             mcp_pairing.assert_configured()
         except mcp_pairing.PairingKeyNotConfigured as exc:
@@ -586,7 +565,6 @@ class McpTokenAdmin(admin.ModelAdmin):
                     "expires_at",
                     "enabled_tools",
                     "enabled_skills",
-                    "service_user",
                 )
             },
         ),
@@ -655,9 +633,10 @@ class McpTokenAdmin(admin.ModelAdmin):
         if change:
             return super().save_model(request, obj, form, change)
         # MINT — the PAIR atomically (contract §4): a NEW ApiKey under the
-        # service-account user + this McpToken, both raws shown exactly once.
-        # encrypt raises (fail-closed) BEFORE anything is created.
-        service_user = form.cleaned_data["service_user"]
+        # minter (wave-87 two-tier: service_user := request.user — no
+        # on-behalf-of minting) + this McpToken, both raws shown exactly
+        # once. encrypt raises (fail-closed) BEFORE anything is created.
+        service_user = request.user
         raw_api_key = "pk_" + secrets.token_urlsafe(32)
         raw_token = "mcp_" + secrets.token_urlsafe(32)
         cipher = mcp_pairing.encrypt_paired_key(raw_api_key)
@@ -703,6 +682,11 @@ class McpTokenAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+    def has_add_permission(self, request):
+        # wave-87 two-tier: minting is an admin power — a token always acts
+        # as its minter, and only admins may mint from the admin.
+        return request.user.is_superuser
 
     @admin.action(description="Revoke selected (and their paired ApiKeys)")
     def revoke_selected(self, request, queryset):
@@ -799,31 +783,19 @@ MAX_OPERATOR_KEYS_PER_OWNER = 3
 
 
 class OperatorKeyAddForm(forms.ModelForm):
-    """The operator-key mint form. Validation (plan §1.1): ``scope=self``
-    refuses superuser owners (a self-scope key owned by a superuser could
-    only ever mint-refuse — refuse it at the source); ``scope=staff``
-    requires ``owner.is_staff``; at most 3 ACTIVE keys per owner."""
+    """The operator-key mint form (wave-87 two-tier): no scope field —
+    enforcement derives scope at call time from ``owner.is_superuser`` and
+    ``save_model`` writes the derived value for display. The only remaining
+    validation is the MAX-3 ACTIVE keys per owner cap."""
 
     class Meta:
         model = OperatorKey
-        fields = ("owner", "scope", "name")
+        fields = ("owner", "name")
 
     def clean(self):
         cleaned = super().clean()
         owner = cleaned.get("owner")
-        scope = cleaned.get("scope") or OperatorKey.SCOPE_SELF
         if owner is not None:
-            if scope == OperatorKey.SCOPE_SELF and owner.is_superuser:
-                raise forms.ValidationError(
-                    "Self-scope operator keys cannot belong to superusers — "
-                    "such a key could only ever mint-refuse; refuse it at "
-                    "the source."
-                )
-            if scope == OperatorKey.SCOPE_STAFF and not owner.is_staff:
-                raise forms.ValidationError(
-                    "Staff-scope operator keys require an owner with "
-                    "is_staff."
-                )
             active = OperatorKey.objects.filter(
                 owner=owner, revoked_at__isnull=True
             ).count()
@@ -884,15 +856,20 @@ class OperatorKeyAdmin(admin.ModelAdmin):
             },
         ),
     )
-    add_fieldsets = ((None, {"fields": ("owner", "scope", "name")}),)
+    add_fieldsets = ((None, {"fields": ("owner", "name")}),)
+
+    def has_add_permission(self, request):
+        # wave-87 two-tier: minting is an admin power (vocabulary parity
+        # with McpTokenAdmin.has_add_permission).
+        return request.user.is_superuser
 
     @admin.display(boolean=True, description="Active")
     def is_active(self, obj):
         return obj.revoked_at is None
 
     def get_readonly_fields(self, request, obj=None):
-        # The add form supplies owner/scope/name; readonly applies to the
-        # change surface only.
+        # The add form supplies owner/name (wave-87: scope is derived, not
+        # chosen); readonly applies to the change surface only.
         if obj is None:
             return ()
         return self.readonly_fields
@@ -911,12 +888,21 @@ class OperatorKeyAdmin(admin.ModelAdmin):
         if change:
             return super().save_model(request, obj, form, change)
         # MINT — plan §1.1: raw format "opk_" + token_urlsafe(32), prefix
-        # raw[:8]; the row stores ONLY the hash. The cap is re-checked
-        # INSIDE the transaction (best-effort race closure, security F8):
-        # select_for_update on the owner row serializes two concurrent
-        # staff adds, then the count check runs. A lost race raises and the
-        # transaction rolls back — the guarantee is that no 4th active key
-        # ever lands, not a graceful second render of that vanishing case.
+        # raw[:8]; the row stores ONLY the hash. The stored scope is the
+        # DERIVED value (wave-87 two-tier: scope = owner.is_superuser ?
+        # staff : self — the form no longer supplies it; the column is
+        # advisory/display but must carry a truthful value). The cap is
+        # re-checked INSIDE the transaction (best-effort race closure,
+        # security F8): select_for_update on the owner row serializes two
+        # concurrent adds, then the count check runs. A lost race raises
+        # and the transaction rolls back — the guarantee is that no 4th
+        # active key ever lands, not a graceful second render of that
+        # vanishing case.
+        obj.scope = (
+            OperatorKey.SCOPE_STAFF
+            if obj.owner.is_superuser
+            else OperatorKey.SCOPE_SELF
+        )
         raw = "opk_" + secrets.token_urlsafe(32)
         with transaction.atomic():
             get_user_model().objects.select_for_update().get(pk=obj.owner_id)

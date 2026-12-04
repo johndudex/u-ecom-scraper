@@ -8,9 +8,12 @@ The management surface mounts at ``/api/mcp/admin/*`` (mounted in
   hash-lookup semantics (mirrors ``api/auth.py:resolve_api_key``):
   missing/non-Bearer/empty → 401; hash miss → 401 BYTE-IDENTICAL to missing
   (one constant body — no oracle; a ``pk_``/``mcp_`` presentation is just a
-  miss in the operator table); revoked → 403; owner inactive → 403; staff
-  scope whose owner lost ``is_staff`` → 403; self scope with superuser owner
-  → 403 (§1.1: such a key could only ever mint-refuse — refuse at source).
+  miss in the operator table); revoked → 403; owner inactive → 403.
+  wave-87 two-tier: the stored ``scope`` column is advisory (display only) —
+  enforcement derives the scope at call time from the owner's role
+  (``owner.is_superuser ? staff : self``, wave-87 permission
+  simplification), so both former scope refusals (staff scope whose owner
+  lost ``is_staff``; self scope with superuser owner) are GONE.
   ``X-API-Key`` is NEVER read here. No prefix parsing or format sniffing
   before the hash (a format check would ADD an oracle, not remove one).
 - ``operator_view(methods, scope_required=None, superuser=False)`` — the
@@ -130,6 +133,17 @@ def validation_failed_admin(
 # ── §2.1 Bearer verification ─────────────────────────────────────────────────
 
 
+def _derived_scope(owner) -> str:
+    """The ONE derivation point (wave-87 two-tier): operator scope is a pure
+    call-time function of the owner's role — admin (superuser) operators
+    carry the management plane, everyone else the self-service plane. The
+    stored ``OperatorKey.scope`` column is advisory (display/audit only) and
+    NEVER consulted for enforcement."""
+    return (
+        OperatorKey.SCOPE_STAFF if owner.is_superuser else OperatorKey.SCOPE_SELF
+    )
+
+
 def resolve_operator_key(request):
     """Resolve ``Authorization: Bearer <raw opk_…>`` → ``(owner, key)``.
 
@@ -159,15 +173,6 @@ def resolve_operator_key(request):
     owner = key.owner
     if not owner.is_active:
         raise forbidden_admin("Owning account is inactive.")
-    if key.scope == OperatorKey.SCOPE_STAFF and not owner.is_staff:
-        # The key outlived its owner's staff bit.
-        raise forbidden_admin(
-            "Staff-scope operator key requires an active staff account."
-        )
-    if key.scope == OperatorKey.SCOPE_SELF and owner.is_superuser:
-        raise forbidden_admin(
-            "Self-scope operator keys cannot belong to superusers."
-        )
     _stamp_last_used(key)
     return owner, key
 
@@ -217,7 +222,7 @@ def operator_view(methods, scope_required=None, superuser=False):
                 owner, op_key = resolve_operator_key(request)
                 if (
                     scope_required is not None
-                    and op_key.scope != scope_required
+                    and _derived_scope(owner) != scope_required
                 ):
                     raise forbidden_admin(
                         "This endpoint requires a staff-scope operator key."
@@ -474,7 +479,9 @@ def _list_response(request, qs, key: str, serialize) -> JsonResponse:
 
 
 def _is_staff_key(request) -> bool:
-    return request.mcp_admin_key.scope == OperatorKey.SCOPE_STAFF
+    """wave-87: derived from the owner's role (the stored scope column is
+    advisory); ``_derived_scope`` is the one derivation point."""
+    return request.mcp_admin_owner.is_superuser
 
 
 # ── tokens: serialization + tenancy helper ───────────────────────────────────
@@ -609,9 +616,11 @@ def token_mint(request: HttpRequest) -> JsonResponse:
     Scope-dependent raws (decision 5): self carries ONLY raw_token; staff
     carries both. Cap (decision 6): max 3 active pairs per service user,
     race-safe via select_for_update INSIDE the transaction. Non-idempotent
-    (W0 decision 3). Post-commit response failure → compensating revoke."""
+    (W0 decision 3). Post-commit response failure → compensating revoke.
+    wave-87: minting always acts-as-minter — ``service_user := owner``; the
+    body's ``service_user`` must be absent-or-==owner.pk (foreign → 403)."""
     op_key = request.mcp_admin_key
-    staff = op_key.scope == OperatorKey.SCOPE_STAFF
+    staff = _derived_scope(request.mcp_admin_owner) == OperatorKey.SCOPE_STAFF
 
     budget_id = op_key.key_hash[:16]
     retry_after = check_mint_rate(budget_id)
@@ -636,37 +645,21 @@ def _mint(request: HttpRequest, staff: bool):
     tools, _explicit = _resolve_enabled_tools(body)
     skills, _skills_explicit = _resolve_enabled_skills(body)
 
-    # service_user: FORCED to owner for self (foreign → 403 — the caller is
-    # authenticated, no oracle concern); REQUIRED for staff (consistency F6)
-    # and validated to an active non-superuser account (parity admin.py:469-476).
+    # service_user (wave-87 two-tier): minting ALWAYS acts-as-minter —
+    # service_user := owner in both scopes (no on-behalf-of minting
+    # anywhere). The int type-check precedes the ownership check so the
+    # non-admin 422 bytes are unchanged; a foreign id → the legacy 403 (the
+    # caller is authenticated, no oracle concern).
     requested = body.get("service_user")
-    if staff:
-        if requested is None:
-            raise validation_failed_admin(
-                "service_user is required for staff-scope mints."
-            )
+    if requested is not None:
         if isinstance(requested, bool) or not isinstance(requested, int):
             raise validation_failed_admin("service_user must be a user id.")
-        service_user = (
-            get_user_model().objects.filter(pk=requested).first()
-        )
-        if service_user is None:
-            raise validation_failed_admin("service_user does not exist.")
-        if service_user.is_superuser or not service_user.is_active:
-            raise validation_failed_admin(
-                "Superuser- or inactive-owned paired keys are refused at mint "
-                "— pick an active non-superuser service account."
+        if requested != owner.pk:
+            raise forbidden_admin(
+                "Self-scope mints are created under the operator's own "
+                "service account."
             )
-    else:
-        if requested is not None:
-            if isinstance(requested, bool) or not isinstance(requested, int):
-                raise validation_failed_admin("service_user must be a user id.")
-            if requested != owner.pk:
-                raise forbidden_admin(
-                    "Self-scope mints are created under the operator's own "
-                    "service account."
-                )
-        service_user = owner
+    service_user = owner
 
     # Fail-closed pairing BEFORE any create (plan §3 row 1 / mcp_pairing).
     try:

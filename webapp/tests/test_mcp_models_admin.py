@@ -191,15 +191,15 @@ def _svc_user(username="svc-ci"):
     return User.objects.create_user(username, password="x")  # active, non-super
 
 
-def _post_add(client, service_user_pk=None, **overrides):
+def _post_add(client, **overrides):
     """POST the McpToken add form (test 14's shape): name, optional expiry,
-    enabled tools, and the required service-account user."""
+    enabled tools. wave-87: no service_user picker — the mint acts as the
+    request user (the DebugAutoLogin superuser in these tests)."""
     tool = McpTool.objects.create(
         name="ci_mint_tool", route="ci/mint", description="CI mint tool"
     )
     data = {
         "name": "CI mint",
-        "service_user": service_user_pk if service_user_pk is not None else _svc_user().pk,
         "enabled_tools": [tool.pk],
         "expires_at": "",
     }
@@ -232,7 +232,8 @@ class TestAdminMint(TestCase):
         self.assertEqual(ApiKey.hash_key(raw_api), token.api_key.key_hash)
         self.assertEqual(token.prefix, raw_token[:8])
         self.assertEqual(token.created_by.username, "testadmin")
-        self.assertEqual(token.api_key.user.username, "svc-ci")
+        # wave-87: the mint acts as the MINTER (request.user) — no picker.
+        self.assertEqual(token.api_key.user.username, "testadmin")
 
         # …the one-time response carries Cache-Control: no-store (m4)…
         self.assertIn("no-store", r.headers.get("Cache-Control", "").lower())
@@ -292,18 +293,20 @@ class TestAdminMint(TestCase):
             self.assertNotIn("paired_key_secret", page, url)
             self.assertNotIn(token.paired_key_secret, page, url)
 
-    def test_admin_mint_refuses_superuser_owner(self):
-        """The paired ApiKey's owner must not be a superuser — the upstream
-        auth-state machine 403s superuser keys on every call, so the mint
-        refuses rather than minting a dead pairing (contract §4)."""
+    def test_admin_mint_acts_as_requester_under_two_tier(self):
+        """wave-87: the superuser-owner refusal is GONE — the mint acts as
+        the request user, and an admin may hold API keys directly (their
+        key is admin-read by design; Phase A made superuser-owned keys
+        authenticate)."""
         from scraper.admin import McpTokenAdmin  # noqa: F401
 
-        superuser = get_user_model().objects.get(username="testadmin")
-        r = _post_add(self.client, service_user_pk=superuser.pk)
+        r = _post_add(self.client)
 
-        self.assertEqual(r.status_code, 200)  # form re-rendered with the error
-        self.assertEqual(McpToken.objects.count(), 0)
-        self.assertEqual(ApiKey.objects.count(), 0)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(McpToken.objects.count(), 1)
+        token = McpToken.objects.get()
+        self.assertEqual(token.api_key.user_id, token.created_by_id)
+        self.assertEqual(token.api_key.user.username, "testadmin")
 
     def test_admin_mint_refuses_when_pairing_key_unset(self):
         """Fail-closed mint: MCP_PAIRING_ENCRYPTION_KEY unset → the mint
