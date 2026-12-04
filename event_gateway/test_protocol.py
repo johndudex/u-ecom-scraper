@@ -20,6 +20,7 @@ import pytest_django  # noqa: E402,F401
 from gateway import (  # noqa: E402
     DEFAULT_EVENT_FILTER,
     HEARTBEAT_SECONDS,
+    _job_row,
     build_snapshot,
     check_ws_token,
     event_allowed,
@@ -60,7 +61,8 @@ class TestAuth:
     def test_valid_key(self, partner):
         u, raw = partner
         got = verify_api_key(raw)
-        assert got == u.id
+        assert got.user_id == u.id
+        assert got.admin is False  # non-admin principal carries no wildcard
 
     def test_unknown_key(self):
         assert verify_api_key("pk_nothing") is None
@@ -74,13 +76,19 @@ class TestAuth:
         key.save()
         assert verify_api_key(raw) is None
 
-    def test_superuser_rejected(self, db):
+    def test_superuser_key_allowed(self, transactional_db):
+        """[wave-87 S10] the superuser-owner refusal is deleted: an
+        admin-owned key authenticates and carries the admin wildcard
+        (owner-admin ⇒ admin-read, same grant the API gives via
+        ?all_users)."""
         import secrets
 
         su = User.objects.create_user("_t_wssu", password="x", is_superuser=True)
         raw = "pk_" + secrets.token_hex(16)
         models.ApiKey.objects.create(user=su, prefix=raw[:8], key_hash=models.ApiKey.hash_key(raw))
-        assert verify_api_key(raw) is None  # m7: the code-level mandate
+        got = verify_api_key(raw)
+        assert got.user_id == su.id
+        assert got.admin is True
 
     def test_inactive_owner(self, partner):
         u, raw = partner
@@ -93,11 +101,96 @@ class TestAuth:
 
         u, raw = partner
         tok = mint_stream_token(user=u)
-        assert check_ws_token(tok) == u.id
+        got = check_ws_token(tok)
+        assert got.user_id == u.id
+        assert got.admin is False
         assert check_ws_token(tok) is None  # consumed
+
+    def test_token_minted_for_admin_carries_admin_flag(self, transactional_db):
+        """[wave-87 S10] a stream token minted for an admin authenticates
+        with admin=True (was: rejected outright)."""
+        from scraper.api.sse import mint_stream_token
+
+        su = User.objects.create_user("_t_wssu_tok", password="x", is_superuser=True)
+        tok = mint_stream_token(user=su)
+        got = check_ws_token(tok)
+        assert got.user_id == su.id
+        assert got.admin is True
 
 
 from asgiref.sync import sync_to_async  # noqa: E402
+
+
+class TestAdminCrossUserRead:
+    """[wave-87 S10] owner-admin is a cross-user READ wildcard: _job_row,
+    build_snapshot and handle_control(subscribe) fetch another user's job
+    when admin=True; admin=False stays byte-identical (job_not_found)."""
+
+    pytestmark = pytest.mark.django_db(transaction=True)
+
+    async def _admin_async(self):
+        return await sync_to_async(User.objects.create_user)(
+            "_t_wsadmin_" + os.urandom(2).hex(), password="x", is_superuser=True
+        )
+
+    async def _job_async(self, u, **kw):
+        return await sync_to_async(_job)(u, **kw)
+
+    async def test_job_row_admin_true_fetches_foreign(self, partner):
+        u, _raw = partner
+        job = await self._job_async(u)
+        admin = await self._admin_async()
+        assert await sync_to_async(_job_row)(admin.id, job.id, True) is not None
+
+    async def test_job_row_admin_false_foreign_is_none(self, partner):
+        """Byte-identity pin: the default (admin=False) path still hides
+        other tenants — None, exactly the pre-wave row result."""
+        u, _raw = partner
+        job = await self._job_async(u)
+        admin = await self._admin_async()
+        assert await sync_to_async(_job_row)(admin.id, job.id, False) is None
+        assert await sync_to_async(_job_row)(admin.id, job.id) is None
+
+    async def test_build_snapshot_admin_cross_user(self, partner):
+        u, _raw = partner
+        job = await self._job_async(u, status="completed", product_count=3)
+        admin = await self._admin_async()
+        snap = await sync_to_async(build_snapshot)(job.id, admin.id, True)
+        assert snap["job_id"] == job.id
+        assert snap["state"] == "scraper_ready"
+
+    async def test_build_snapshot_admin_false_foreign_is_none(self, partner):
+        u, _raw = partner
+        job = await self._job_async(u)
+        admin = await self._admin_async()
+        assert await sync_to_async(build_snapshot)(job.id, admin.id, False) is None
+
+    async def test_admin_subscribe_foreign_job_acks(self, partner):
+        u, _raw = partner
+        job = await self._job_async(u)
+        admin = await self._admin_async()
+        out = await handle_control(
+            admin.id,
+            json.dumps({"op": "subscribe", "data": {"job_id": job.id}}),
+            subs=set(),
+            admin=True,
+        )
+        payload = json.loads(out)
+        assert payload["op"] == "subscribe.ack"
+        assert payload["data"]["job_id"] == job.id
+
+    async def test_admin_subscribe_unknown_job_still_nacks(self, partner):
+        """The wildcard widens tenancy, never invents jobs."""
+        admin = await self._admin_async()
+        out = await handle_control(
+            admin.id,
+            json.dumps({"op": "subscribe", "data": {"job_id": 999999}}),
+            subs=set(),
+            admin=True,
+        )
+        payload = json.loads(out)
+        assert payload["op"] == "subscribe.nack"
+        assert payload["data"]["error_code"] == "job_not_found"
 
 
 class TestControlProtocol:

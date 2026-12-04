@@ -185,10 +185,14 @@ class TestIntrospectShape(SeamTestCase):
 
 class TestIntrospectInactiveIdentical(SeamTestCase):
     """Test 20 — byte-identical `{"active": false}` for every refusal cause
-    (unknown / revoked / expired / superuser-owner paired key). No existence
-    or state oracle (W1/W2; contract §4)."""
+    (unknown / revoked / expired / inactive-owner paired key). No existence
+    or state oracle (W1/W2; contract §4). [wave-87] the superuser-owner leg
+    was RETARGETED to allowed — an admin-owned paired token introspects
+    ACTIVE (tests/test_wave87_perm_gateway_seam.py); an admin-owned token
+    whose owner is INACTIVE still collapses to this body (is_active leg
+    retained)."""
 
-    def test_introspect_active_false_byte_identical_for_unknown_revoked_expired_superuser_owner(
+    def test_introspect_active_false_byte_identical_for_unknown_revoked_expired(
         self,
     ):
         revoked, raw_revoked, _ = _make_paired_token(name="rev")
@@ -200,14 +204,10 @@ class TestIntrospectInactiveIdentical(SeamTestCase):
             expires_at=timezone.now() - timedelta(seconds=1),
         )
 
-        superuser = get_user_model().objects.filter(is_superuser=True).first()
-        super_owned, raw_super, _ = _make_paired_token(name="sup", owner=superuser)
-
         responses = [
             self._introspect("mcp_" + _secrets.token_urlsafe(32)),  # unknown
             self._introspect(raw_revoked),
             self._introspect(raw_expired),
-            self._introspect(raw_super),
         ]
         bodies = {resp.content for resp in responses}
         self.assertEqual(len(bodies), 1, "all refusal bodies byte-identical")

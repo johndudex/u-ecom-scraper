@@ -33,10 +33,12 @@ from gateway import (  # noqa: E402
 logger = logging.getLogger("event_gateway")
 
 
-def _run_control_sync(user_id: int, raw: str, subs: set, filters: dict) -> str | None:
+def _run_control_sync(
+    user_id: int, raw: str, subs: set, filters: dict, admin: bool = False,
+) -> str | None:
     """Sync control-frame handler (psycopg inside) — run in the executor so
     DB dials never block the event loop."""
-    return handle_control_sync(user_id, raw, subs, filters)
+    return handle_control_sync(user_id, raw, subs, filters, admin=admin)
 app = FastAPI(title="Partner Event Gateway", version="1")
 
 _TERMINAL_OPS = ("job.scraper_ready", "job.failed")
@@ -57,12 +59,16 @@ async def ws_jobs(ws: WebSocket, token: str = ""):
     loop = _aio.get_running_loop()
     # psycopg is sync — never block the event loop with DB dials (a burst
     # of handshakes + healthchecks once stalled the first ack >5s)
-    user_id = await loop.run_in_executor(
+    # [wave-87] both auth paths return a Principal (user_id + admin bit);
+    # an admin-owned key/token authenticates with admin=True (cross-user
+    # READ wildcard) instead of being refused.
+    principal = await loop.run_in_executor(
         None, verify_api_key, raw_key
     ) if raw_key else await loop.run_in_executor(None, check_ws_token, token)
-    if user_id is None:
+    if principal is None:
         await ws.close(code=4401, reason="unauthorized")
         return
+    user_id, admin_bit = principal.user_id, principal.admin
     await ws.accept()
 
     subs: set[int] = set()
@@ -73,7 +79,7 @@ async def ws_jobs(ws: WebSocket, token: str = ""):
         while True:
             raw = await ws.receive_text()
             out = await _aio.get_running_loop().run_in_executor(
-                None, _run_control_sync, user_id, raw, subs, filters
+                None, _run_control_sync, user_id, raw, subs, filters, admin_bit
             )
             if out is not None:
                 await ws.send_text(out)

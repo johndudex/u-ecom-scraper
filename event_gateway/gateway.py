@@ -5,10 +5,13 @@ Django tier stays WSGI; this owns the websocket surface only.
 
 Auth (critique m7 — the FULL state machine, not hash-lookup-only):
   ?token=<single-use stream token>  (browser clients; GETDEL on Redis)
-  subprotocol header X-API-Key      (non-browser; revoked/superuser/
-                                     inactive all rejected)
+  subprotocol header X-API-Key      (non-browser; revoked/inactive
+                                     rejected; [wave-87] an ADMIN-owned
+                                     key authenticates admin-read)
 Job scoping mirrors _api_get_job: own job or job_not_found (never a
-tenant oracle).
+tenant oracle) — [wave-87] owner-admin is a cross-user READ wildcard
+(read-only parity with the API's ?all_users; the gateway has no
+mutating routes).
 
 Transport: one multiplexed connection; subscribe/unsubscribe by job_id;
 subscribe.ack carries the state snapshot (the ONLY reconnect guarantee —
@@ -22,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+from typing import NamedTuple
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 
@@ -62,32 +66,45 @@ def _pg():
 
 # ── auth ────────────────────────────────────────────────────────────────────
 
-def verify_api_key(raw_key: str) -> int | None:
-    """X-API-Key path → user_id. Encodes the full auth state machine:
-    unknown/missing → None; revoked → None; superuser owner → None
-    (code-level mandate); inactive owner → None."""
+
+class Principal(NamedTuple):
+    """The authenticated party: user_id + the [wave-87] admin bit.
+
+    admin=True is a cross-user READ wildcard for _job_row/build_snapshot
+    (owner-admin ⇒ admin-read, the same grant the API gives via
+    ?all_users). The gateway has no mutating routes, so the wildcard is
+    read-only by construction."""
+
+    user_id: int
+    admin: bool
+
+
+def verify_api_key(raw_key: str) -> Principal | None:
+    """X-API-Key path → Principal. Encodes the full auth state machine:
+    unknown/missing → None; revoked → None; inactive owner → None.
+    [wave-87] an admin (superuser)-owned key authenticates with
+    admin=True — no superuser refusal anymore."""
     if not raw_key:
         return None
     digest = hashlib.sha256(raw_key.encode()).hexdigest()
     with _pg() as conn, conn.cursor() as cur:
         cur.execute(
             """
-            SELECT u.id
+            SELECT u.id, u.is_superuser
             FROM scraper_apikey k
             JOIN auth_user u ON u.id = k.user_id
             WHERE k.key_hash = %s
               AND k.revoked_at IS NULL
-              AND u.is_superuser = FALSE
               AND u.is_active = TRUE
             LIMIT 1
             """,
             (digest,),
         )
         row = cur.fetchone()
-    return row[0] if row else None
+    return Principal(row[0], bool(row[1])) if row else None
 
 
-def check_ws_token(token: str) -> int | None:
+def check_ws_token(token: str) -> Principal | None:
     """Single-use stream token (shared with SSE) — atomic GETDEL."""
     if not token:
         return None
@@ -98,16 +115,17 @@ def check_ws_token(token: str) -> int | None:
         user_id = int(v)
     except Exception:
         return None
-    # token → user must still be an eligible principal
+    # token → user must still be an eligible principal; [wave-87] an
+    # admin owner carries admin=True instead of being rejected.
     with _pg() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT is_superuser, is_active FROM auth_user WHERE id = %s",
             (user_id,),
         )
         row = cur.fetchone()
-    if not row or row[0] or not row[1]:
+    if not row or not row[1]:
         return None
-    return user_id
+    return Principal(user_id, bool(row[0]))
 
 
 # ── job lookup + snapshot (read-only) ──────────────────────────────────────
@@ -130,7 +148,10 @@ _STATE_MAP = {
 }
 
 
-def _job_row(user_id: int, job_id: int):
+def _job_row(user_id: int, job_id: int, admin: bool = False):
+    """[wave-87] owner-admin is a cross-user READ wildcard: admin=True
+    fetches any existing job (read-only parity with the API's ?all_users);
+    admin=False is the pre-wave byte-identical own-only tenancy."""
     with _pg() as conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -138,9 +159,9 @@ def _job_row(user_id: int, job_id: int):
                    (output_file <> '')      AS has_output,
                    (scraper_file <> '')     AS has_scraper
             FROM scraper_scrapejob
-            WHERE id = %s AND user_id = %s
+            WHERE id = %s AND (%s OR user_id = %s)
             """,
-            (job_id, user_id),
+            (job_id, admin, user_id),
         )
         return cur.fetchone()
 
@@ -156,9 +177,9 @@ def _last_event_id(job_id: int) -> str | None:
     return row[0] if row else None
 
 
-def build_snapshot(job_id: int, user_id: int) -> dict | None:
+def build_snapshot(job_id: int, user_id: int, admin: bool = False) -> dict | None:
     """subscribe.ack's data — the late-joiner recovery snapshot."""
-    row = _job_row(user_id, job_id)
+    row = _job_row(user_id, job_id, admin)
     if row is None:
         return None
     _id, status, item_count, has_output, has_scraper = row
@@ -239,19 +260,25 @@ def parse_event_filter(data: dict) -> set[str] | None:
     return set(events)
 
 
-def handle_control_sync(user_id: int, raw: str, subs: set, filters: dict | None = None) -> str | None:
+def handle_control_sync(
+    user_id: int, raw: str, subs: set, filters: dict | None = None, admin: bool = False,
+) -> str | None:
     """Sync core — see handle_control (the async wrapper) for the contract.
     Runs psycopg; call from a worker thread in async contexts."""
-    return _handle_control_body(user_id, raw, subs, filters)
+    return _handle_control_body(user_id, raw, subs, filters, admin)
 
 
-async def handle_control(user_id: int, raw: str, subs: set, filters: dict | None = None) -> str | None:
+async def handle_control(
+    user_id: int, raw: str, subs: set, filters: dict | None = None, admin: bool = False,
+) -> str | None:
     """Async wrapper (tests + any loop-context caller): delegates to the
     sync core. The app's WS handler runs the core in an executor instead."""
-    return _handle_control_body(user_id, raw, subs, filters)
+    return _handle_control_body(user_id, raw, subs, filters, admin)
 
 
-def _handle_control_body(user_id: int, raw: str, subs: set, filters: dict | None = None) -> str | None:
+def _handle_control_body(
+    user_id: int, raw: str, subs: set, filters: dict | None = None, admin: bool = False,
+) -> str | None:
     """One inbound frame → zero or one outbound control frame.
 
     Returns None for frames that produce no reply (heartbeat.pong).
@@ -281,7 +308,7 @@ def _handle_control_body(user_id: int, raw: str, subs: set, filters: dict | None
         except ValueError as exc:
             return json.dumps({"op": "error", "data": {
                 "error_code": "invalid_message", "message": str(exc)}})
-        snap = build_snapshot(jid, user_id)
+        snap = build_snapshot(jid, user_id, admin)
         if snap is None:
             return json.dumps({"op": "subscribe.nack", "data": {
                 "job_id": jid, "error_code": "job_not_found",

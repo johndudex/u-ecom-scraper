@@ -130,7 +130,7 @@ def _iso_utc(dt) -> str:
 
 def _inactive() -> dict:
     # EXACTLY this dict — byte-identical for unknown/revoked/expired/
-    # superuser-owner/inactive-owner/undecryptable. No reason fields, no
+    # inactive-owner/undecryptable. No reason fields, no
     # `revoked`, no `scope`: one spelling of one fact (contract §3).
     return {"active": False}
 
@@ -139,10 +139,14 @@ def _introspect_token(raw: str):
     """Resolve a raw token to a fully-active McpToken, or None.
 
     Active requires (contract §3/§4): hash hit AND not revoked AND not
-    expired AND a paired ApiKey exists AND its owner is neither superuser
-    nor inactive AND the paired key itself is not revoked — the upstream
-    auth-state machine (api/auth.py) would 403 such pairings on every
-    call, so introspection refuses early, byte-identically.
+    expired AND a paired ApiKey exists AND its owner is not inactive AND
+    the paired key itself is not revoked — the upstream auth-state
+    machine (api/auth.py) would 403 such pairings on every call, so
+    introspection refuses early, byte-identically.
+
+    [wave-87] An ADMIN (superuser)-owned pairing introspects like any
+    key — an admin's key is admin-read by design, so there is no
+    superuser-owner refusal to mirror anymore.
     """
     if not raw:
         return None
@@ -157,7 +161,7 @@ def _introspect_token(raw: str):
     if api_key is None or api_key.revoked_at is not None:
         return None
     owner = api_key.user
-    if owner.is_superuser or not owner.is_active:
+    if not owner.is_active:
         return None
     return token
 
