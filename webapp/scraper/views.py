@@ -4542,7 +4542,9 @@ def mcp_overview(request):
     Prefixes only — never raw token shapes, never secret column values
     (leak pinned by webapp/tests/test_mcp_overview_page.py).
     """
-    if not request.user.is_staff:
+    # [wave-87] admin = is_superuser everywhere (staff no longer a separate
+    # power tier in our code).
+    if not request.user.is_superuser:
         raise Http404()
     include_pings = mcp_usage.wants_pings(request.GET.get("pings"))
     raw_token = (request.GET.get("token") or "").strip()

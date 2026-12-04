@@ -3029,16 +3029,10 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     }).then(function(r){ return r.json().then(function(j){ return {s: r.status, j: j}; }); })
       .then(function(res){
         if(res.s !== 200){
+          /* [wave-87] the operator_hint/admin-link renderer is gone: the
+             superuser refusal it served is gone with it — admins generate
+             keys here like everyone else. */
           showErr((res.j && res.j.message) || 'Could not load keys.');
-          if(res.j && res.j.operator_hint){
-            X('#tokens-list-block').classList.add('hidden');
-            var adminLink = document.createElement('a');
-            adminLink.href = res.j.admin_keys_url || '/admin/';
-            adminLink.textContent = 'Open Django Admin → API keys';
-            adminLink.style.cssText = 'color:#60a5fa;text-decoration:underline;';
-            errEl.appendChild(document.createElement('br'));
-            errEl.appendChild(adminLink);
-          }
           return;
         }
         render(res.j);

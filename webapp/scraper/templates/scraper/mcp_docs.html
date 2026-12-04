@@ -546,18 +546,20 @@
             afterwards. No API endpoint and no command can create one.
         </p>
         <p>
-            <strong class="text-ink">Two scopes.</strong>
-            <code>self</code> — for external service accounts: manage your
-            own tokens, list tools with reduced fields, read your own usage
-            rows. <code>staff</code> — for internal staff and automation:
-            manage every token, full tool fields, the global kill switch,
-            catalog resync (superuser), and the audit trail.
+            <strong class="text-ink">Two scopes, derived from the owner.</strong>
+            [wave-87] scope is no longer a mint-time choice — it follows the
+            owning account at call time. <code>self</code> — every
+            non-admin owner: manage your own tokens, list tools with
+            reduced fields, read your own usage rows. <code>staff</code> —
+            an admin's operator key: manage every token, full tool fields,
+            the global kill switch, catalog resync, and the audit trail.
+            (The stored <code>scope</code> column is display-only now.)
         </p>
         <p>
             <strong class="text-ink">Usage reads.</strong> By default,
             usage reads omit the automatic enumeration pings; append
-            <code>?include_pings=true</code> to see them.{% if user.is_staff %}
-            Staff: the <a class="text-accent underline" href="{% url 'mcp_overview' %}">MCP overview page</a>
+            <code>?include_pings=true</code> to see them.{% if user.is_superuser %}
+            Admins: the <a class="text-accent underline" href="{% url 'mcp_overview' %}">MCP overview page</a>
             lists every user, token, and per-token usage on one screen.{% endif %}
         </p>
         <p>
@@ -568,9 +570,11 @@
             • A <code>self</code>-scope mint receives <strong class="text-ink">only
             the raw <code>mcp_</code> token</strong> — the paired partner key
             is forwarded by the service when tools run, so clients never
-            need it. A <code>staff</code>-scope mint receives both raws.
-            Either way the response is one-time: the raws are shown exactly
-            once and can never be recovered.
+            need it. An admin's mint (staff-scope by derivation) receives
+            both raws. Either way the response is one-time: the raws are
+            shown exactly once and can never be recovered. Minting always
+            acts as the operator's own account — there is no
+            on-behalf-of service-user picker.
         </p>
         <p>
             • Mint is <strong class="text-ink">not idempotent</strong> — a

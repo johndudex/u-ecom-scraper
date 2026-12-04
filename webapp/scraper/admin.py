@@ -287,6 +287,13 @@ class ApiKeyAdmin(admin.ModelAdmin):
     list_filter = ("revoked_at", "admin_read")
     readonly_fields = ("key_hash", "created_at", "last_used_at")
 
+    def get_exclude(self, request, obj=None):
+        # [wave-87] admin_read is legacy: cross-user reads now derive from
+        # owner.is_superuser (OR this legacy grant for pre-wave keys). The
+        # column stays for transition display, but is no longer a decision
+        # anyone makes on the form.
+        return ["admin_read"]
+
     @admin.display(boolean=True, description="Active")
     def is_active(self, obj):
         return obj.revoked_at is None and obj.user.is_active

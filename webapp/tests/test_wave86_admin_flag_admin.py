@@ -1,18 +1,16 @@
-"""Wave-86 workstream B (B.2/C1 companion) — ApiKey.admin_read is admin-only.
+"""Wave-86 workstream B (B.2/C1 companion) — ApiKey.admin_read admin surface.
 
-Workstream A lands the field (webapp/scraper/models.py + migration 0060)
-and its admin surface (list_display + list_filter rows on ApiKeyAdmin).
-These two tests pin the ADMIN side of that contract from the B lane:
+[wave-87 RE-TARGET] The two-tier permission model made admin_read a legacy
+transition column: cross-user reads now derive from owner.is_superuser (OR
+this grant, which keeps pre-wave keys working). The column stays visible as
+a changelist column/filter (transition display) but is NO LONGER a form
+decision — get_exclude removes it from the add/change forms. This file pins:
 
-  1. the flag is editable on the change form and visible as a changelist
-     column/filter — grantable via Django admin only;
+  1. the flag is still visible as a changelist column/filter, but the
+     change form no longer renders an editable checkbox and posting it
+     cannot flip the row;
   2. keys minted by the create_api_key management command (the deploy
-     runbook mint path) default to NOT admin-read — a partner key never
-     starts with cross-user read power (mirrors
-     tests/test_create_api_key_cmd.py).
-
-RED until workstream A lands the field — the guardian sequences
-verification, so that is expected mid-wave.
+     runbook mint path) default to NOT admin-read (unchanged legacy pin).
 """
 
 from io import StringIO
@@ -34,7 +32,7 @@ def _make_key(**kw):
 
 
 class TestApiKeyAdminReadInAdmin(TestCase):
-    """The flag is grantable via the Django admin, and only there."""
+    """Legacy display only — no longer grantable from the form."""
 
     @classmethod
     def setUpTestData(cls):
@@ -45,7 +43,7 @@ class TestApiKeyAdminReadInAdmin(TestCase):
     def setUp(self):
         self.client.force_login(self.superuser)
 
-    def test_field_editable_in_change_form_and_visible_in_changelist(self):
+    def test_field_display_only_not_grantable(self):
         key = _make_key()
 
         changelist = self.client.get(reverse("admin:scraper_apikey_changelist"))
@@ -60,14 +58,11 @@ class TestApiKeyAdminReadInAdmin(TestCase):
         )
         self.assertEqual(change.status_code, 200)
         form = change.content.decode("utf-8")
-        # Editable checkbox: rendered with its field name and NOT disabled
-        # (readonly_fields render as plain text/disabled controls).
-        self.assertIn('name="admin_read"', form)
-        self.assertNotIn('name="admin_read" disabled', form)
+        # [wave-87] get_exclude: no editable checkbox on the form at all.
+        self.assertNotIn('name="admin_read"', form)
 
-        # The grant path actually works end to end: posting the flag
-        # flips the row. (key_hash/created_at/last_used_at are
-        # readonly_fields — excluded from the form, never posted.)
+        # Posting the (now unknown) field cannot flip the row — the form
+        # has no such widget, so the value is ignored.
         resp = self.client.post(
             reverse("admin:scraper_apikey_change", args=[key.pk]),
             {
@@ -79,7 +74,7 @@ class TestApiKeyAdminReadInAdmin(TestCase):
         )
         self.assertEqual(resp.status_code, 302)
         key.refresh_from_db()
-        self.assertTrue(key.admin_read)
+        self.assertFalse(key.admin_read)
 
 
 class TestMintedKeysDefaultNotAdminRead(TestCase):

@@ -5,9 +5,9 @@ NoReverseMatch / 404s from the missing route are the expected red.
 
 The page is the FIRST cross-tenant surface (plan §2): every user's token
 prefixes, usernames, call volumes, and error classes. Gate =
-@login_required + ``is_staff``, 404 (no-oracle) for non-staff — NOT
-is_superuser (superuser-only tests would miss an is_superuser regression;
-a staff-non-superuser render is pinned to 200).
+@login_required + ``is_superuser`` ([wave-87] the old is_staff gate is
+gone — staff no longer a distinct power tier), 404 (no-oracle) for
+non-admins.
 
 Usage numbers are real calls (enumeration pings excluded) by default;
 ``?pings=1`` opts in; ``?token=<id>`` drills into one token (invalid
@@ -162,7 +162,7 @@ class OverviewCase(TestCase):
 
 
 class TestOverviewAccess(OverviewCase):
-    """Plan §2 auth: @login_required + is_staff, 404 no-oracle."""
+    """[wave-87] auth: @login_required + is_superuser, 404 no-oracle."""
 
     @override_settings(DEBUG_AUTO_LOGIN=False)
     def test_anonymous_redirected_to_login(self):
@@ -174,29 +174,31 @@ class TestOverviewAccess(OverviewCase):
         self.assertEqual(resp.status_code, 302)
         self.assertIn("/accounts/login/", resp["Location"])
 
-    def test_non_staff_gets_404(self):
+    def test_non_admin_gets_404(self):
         # force_login establishes a session so the auto-login middleware
-        # passes through; the VIEW's is_staff check is what 404s.
+        # passes through; the VIEW's is_superuser check is what 404s.
         user = get_user_model().objects.create_user("ov-plain", is_staff=False)
         self.client.force_login(user)
         resp = self.client.get(reverse("mcp_overview"))
         self.assertEqual(resp.status_code, 404)
 
-    def test_staff_superuser_gets_200(self):
+    def test_superuser_gets_200(self):
         # Plain client = auto-login as the conftest superuser.
         resp = self.client.get(reverse("mcp_overview"))
         self.assertEqual(resp.status_code, 200)
         self.assertTemplateUsed(resp, "scraper/mcp_overview.html")
 
-    def test_staff_non_superuser_gets_200(self):
-        # The §2 gate is is_staff, NOT is_superuser — this pin catches an
-        # is_superuser regression that superuser-only tests would miss.
+    def test_staff_non_superuser_gets_404(self):
+        # [wave-87 FLIP, deliberate] staff no longer a distinct power tier:
+        # the gate is is_superuser, so a staff non-superuser is now 404
+        # (pre-wave this pin asserted the OPPOSITE — that pin's net
+        # dissolution was critiqued and approved in plan v2).
         user = get_user_model().objects.create_user(
             "ov-staffnosuper", is_staff=True, is_superuser=False
         )
         self.client.force_login(user)
         resp = self.client.get(reverse("mcp_overview"))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 404)
 
 
 class TestOverviewContent(OverviewCase):
