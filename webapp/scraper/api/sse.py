@@ -133,14 +133,18 @@ def job_events_sse(request, job_id: int):
         from django.contrib.auth.models import User
 
         api_user = User.objects.filter(pk=user_id, is_active=True).first()
-        if api_user is None or api_user.is_superuser:
+        # [wave-87 two-tier] the old superuser mirror is gone — a stream
+        # token minted for an admin authenticates like any user.
+        if api_user is None:
             e = errors.forbidden()
             return JsonResponse(e.body(), status=e.status)
 
     # ── [wave-86] ?all_users gate — same grammar as _wants_all_users ──
     # Absent/falsy = treated absent (byte-identical today); unknown → 422;
-    # truthy without an admin-read key (stream tokens have no key object)
-    # → 403. Admin-read + truthy drops the tenant filter below.
+    # truthy without admin powers → 403. [wave-87 two-tier] admin powers
+    # = the authenticated user is a superuser (stream tokens have no key
+    # object; header-key path) OR a legacy admin_read grant on the key.
+    # Admin powers + truthy drop the tenant filter below.
     all_users = False
     raw_all = (request.GET.get("all_users") or "").strip().lower()
     if raw_all:
@@ -152,7 +156,10 @@ def job_events_sse(request, job_id: int):
             )
             return JsonResponse(e.body(), status=e.status)
         if raw_all in _ALL_USERS_TRUTHY:
-            if not getattr(_key, "admin_read", False):
+            if not (
+                getattr(api_user, "is_superuser", False)
+                or (_key is not None and getattr(_key, "admin_read", False))
+            ):
                 e = errors.forbidden("all_users requires an admin-read key.")
                 return JsonResponse(e.body(), status=e.status)
             all_users = True

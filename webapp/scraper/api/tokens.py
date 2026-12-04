@@ -5,7 +5,9 @@ Rules:
 - list: active keys only, BLURRED (prefix + dots) — the full key is never
   recoverable after create
 - create: returns the full raw key exactly ONCE; max 3 active per user;
-  superusers refused (the code-level mandate)
+  [wave-87 two-tier] superusers mint here like everyone — an admin's key
+  is admin-read by design, so the old refusal + admin_keys_url banner is
+  gone
 - revoke: own key only (other users' keys 404 — no oracle)
 - connect: the WSS/SSE temp-token recipe (the second user concern: no
   clarity anywhere how a temp token is minted) surfaced right in the UI.
@@ -25,31 +27,15 @@ MAX_ACTIVE_KEYS = 3
 
 
 def _ajax(user_fn):
-    """Shared guard: login_required (view-level) + AJAX + superuser refusal."""
+    """Shared guard: login_required (view-level) + AJAX.
+
+    [wave-87 two-tier] The superuser refusal was removed — admins mint
+    keys here like everyone (an admin's key is admin-read by design).
+    """
 
     def wrap(request):
         if not request.user.is_authenticated:
             return JsonResponse({"error": "login required"}, status=302)
-        if request.user.is_superuser:
-            # [wave-86 relaxation] Admins CAN hold API keys — but a scoped
-            # admin-read key is minted in Django Admin (ApiKey.admin_read,
-            # opt-in, grantable only there), never blanket-superuser-scoped.
-            # This page still refuses superusers; the banner points them at
-            # the admin path (hyperlink rendered by the intake modal).
-            return JsonResponse(
-                {"code": "forbidden",
-                 "message": (
-                     "Admin accounts can't generate keys here — a blanket "
-                     "superuser key would silently carry every tenant "
-                     "scope. Admins: mint a scoped key in Django Admin → "
-                     "API keys (grant 'admin read' there for cross-user "
-                     "reads). Non-admin users: log in and generate keys "
-                     "here."
-                 ),
-                 "admin_keys_url": "/admin/scraper/apikey/",
-                 "operator_hint": True},
-                status=403,
-            )
         if request.headers.get("x-requested-with") != "XMLHttpRequest":
             return JsonResponse({"error": "AJAX required"}, status=400)
         return user_fn(request)

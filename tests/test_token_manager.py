@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import secrets as _secrets
+import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -24,7 +24,6 @@ django.setup()
 import pytest  # noqa: E402
 from django.contrib.auth.models import User  # noqa: E402
 from django.test import RequestFactory  # noqa: E402
-
 from scraper import models  # noqa: E402
 
 
@@ -112,12 +111,8 @@ class TestCreate:
         r = tokens.token_create(_login(_req(u, "post", {}), u))
         assert r.status_code == 201
 
-    def test_superuser_refused(self, db):
-        from scraper.api import tokens
-
-        su = User.objects.create_user("_tm_su", password="x", is_superuser=True)
-        r = tokens.token_create(_login(_req(su, "post", {}), su))
-        assert r.status_code == 403
+    # [wave-87] test_superuser_refused DELETED — admins now mint here like
+    # everyone (see tests/test_wave87_perm_simplification.py S3).
 
 
 class TestRevoke:
@@ -156,22 +151,8 @@ class TestConnectRecipe:
         assert rc["step2"].count("300") >= 1  # TTL stated
 
 
-class TestSuperuserMessage:
-    def test_refusal_explains_the_path(self, db):
-        from scraper.api import tokens
-
-        su = User.objects.create_user("_tm_su2", password="x", is_superuser=True)
-        req = _req(su)
-        req.user = su
-        r = tokens.token_list(req)
-        body = json.loads(r.content)
-        assert body.get("operator_hint") is True
-        # [wave-86 relaxation] banner points admins at the Django Admin
-        # scoped-key path (hyperlink target served as data, rendered by the
-        # intake modal) and keeps the non-admin user path.
-        assert body.get("admin_keys_url") == "/admin/scraper/apikey/"
-        assert "Django Admin" in body["message"] and "admin read" in body["message"]
-        assert "non-admin" in body["message"].lower() or "normal" in body["message"].lower()
+# [wave-87] TestSuperuserMessage DELETED — it existed solely to assert the
+# removed superuser refusal/banner (see tests/test_wave87_perm_simplification.py S3).
 
 
 if __name__ == "__main__":

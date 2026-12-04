@@ -79,25 +79,32 @@ def _api_get_job(request, job_id, all_users=False):
 
 # [wave-86] ``all_users`` query-param grammar — closed sets, case-insensitive.
 # Falsy values are treated as ABSENT (byte-identical to today, never 403);
-# anything outside both sets is a 422; truthy without an admin-read key is
+# anything outside both sets is a 422; truthy without admin powers is
 # the one sanctioned 403 departure from the no-oracle 404.
+# [wave-87] admin powers = the key's OWNER is a superuser (admin-read by
+# design) OR a legacy admin_read=True grant (migration column stays).
 _ALL_USERS_TRUTHY = frozenset({"1", "true", "yes", "on"})
 _ALL_USERS_FALSY = frozenset({"0", "false", "no", ""})
 
 
 def _wants_all_users(request):
-    """Parse the ``all_users`` query param and enforce the admin-read gate.
+    """Parse the ``all_users`` query param and enforce the admin gate.
 
-    Returns True only when a param-present+truthy request carries an
-    admin-read key. Absent/falsy → False (byte-identical today). Unknown
-    value → 422 invalid_request; truthy without admin_read → 403
-    forbidden. READ surfaces only — mutating routes never call this.
+    [wave-87] OR-rule: returns True only when a param-present+truthy
+    request carries a key whose owner is a superuser OR a legacy
+    admin_read=True grant. Absent/falsy → False (byte-identical today).
+    Unknown value → 422 invalid_request; truthy without either leg → 403
+    forbidden (same message/grammar as wave-86). READ surfaces only —
+    mutating routes never call this.
     """
     raw = (request.GET.get("all_users") or "").strip().lower()
     if not raw or raw in _ALL_USERS_FALSY:
         return False
     if raw not in _ALL_USERS_TRUTHY:
         raise errors.ApiError(422, "invalid_request", "all_users must be a boolean.")
-    if not getattr(request.api_key, "admin_read", False):
+    if not (
+        getattr(request.api_user, "is_superuser", False)
+        or getattr(request.api_key, "admin_read", False)
+    ):
         raise errors.forbidden("all_users requires an admin-read key.")
     return True

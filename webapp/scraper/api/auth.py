@@ -4,11 +4,12 @@ resolve_api_key() enforces the full auth-state machine:
 - missing/malformed header        → 401
 - unknown key (hash miss)         → 401 (indistinguishable from missing)
 - revoked                         → 403
-- owner is a superuser            → 403 (CODE-LEVEL mandate: superuser keys
-                                     must never authenticate the API — the
-                                     internal _get_job bypass would leak
-                                     every tenant; fold B2)
 - owner inactive                  → 403
+[wave-87 two-tier] Admin-owned keys are ALLOWED and admin-read by design:
+the old "superusers may not hold API keys" 403 is deleted — a superuser's
+key authenticates, and the ``all_users`` gate (views._wants_all_users)
+derives cross-user reads from the owner's role OR a legacy admin_read
+grant. Non-admin keys behave exactly as before.
 Success returns (user, api_key); the view's job ownership checks do the rest
 (cross-tenant job reads are 404 via _api_get_job, never 403).
 """
@@ -30,8 +31,6 @@ def resolve_api_key(request):
     if key.revoked_at is not None:
         raise forbidden("API key has been revoked.")
     user = key.user
-    if user.is_superuser:
-        raise forbidden("Superuser accounts may not hold API keys.")
     if not user.is_active:
         raise forbidden("Owning account is inactive.")
     # Throttled last_used_at stamp (per-process dict; n3 — harmless)

@@ -1,7 +1,8 @@
 """Partner API slice 1a-i: models, emitter, auth, state projection, read endpoints.
 
 Locks the fold's mandated invariants:
-- auth state machine (401 unknown / 403 revoked|superuser|inactive / success)
+- auth state machine (401 unknown / 403 revoked|inactive / success; [wave-87]
+  admin-owned keys authenticate — no superuser refusal)
 - cross-tenant reads are 404, never 403 (no oracle)
 - created_via gate: internal jobs NEVER emit outbox rows (M4)
 - dedupe: same (job, type, dedupe_key) is a no-op (B1 retry-cycle safety)
@@ -202,16 +203,17 @@ class TestAuth:
             resolve_api_key(req)
         assert e.value.status == 403
 
-    def test_superuser_rejected(self, db):
+    def test_superuser_key_allowed(self, db):
+        # [wave-87] two-tier: an admin-owned key AUTHENTICATES (admin-read
+        # by design) — the old code-level superuser mandate is gone.
         su = User.objects.create_user(username="_t_su", password="x", is_superuser=True)
         raw = "pk_test_" + os.urandom(8).hex()
-        models.ApiKey.objects.create(
+        key = models.ApiKey.objects.create(
             user=su, prefix=raw[:8], key_hash=models.ApiKey.hash_key(raw)
         )
         req = rf.post("/api/v1/check-site", headers={"X-API-Key": raw})
-        with pytest.raises(errors.ApiError) as e:
-            resolve_api_key(req)
-        assert e.value.status == 403  # the code-level superuser mandate
+        user, k = resolve_api_key(req)
+        assert user == su and k == key
 
     def test_inactive_owner(self, db, partner_user, partner_key):
         key, raw = partner_key

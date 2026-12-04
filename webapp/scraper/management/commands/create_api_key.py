@@ -26,8 +26,8 @@ class Command(BaseCommand):
         user = User.objects.filter(username=username).first()
         if user is None:
             user = User.objects.create_user(username, password=secrets.token_urlsafe(32))
-        if user.is_superuser:
-            raise CommandError("refusing: superuser accounts may not hold API keys")
+        # [wave-87 two-tier] superuser accounts are allowed to hold keys —
+        # an admin's key is admin-read by design.
         existing = ApiKey.objects.filter(user=user, revoked_at__isnull=True).first()
         if existing and not options["rotate"]:
             raise CommandError(

@@ -3,7 +3,8 @@
 Locks:
 - creates user + key together, prints the RAW key exactly once
 - idempotent-ish: --rotate revokes the old key and issues a new one
-- never a superuser (the code-level mandate)
+- [wave-87] superuser accounts are ALLOWED (two-tier: admin-owned keys are
+  admin-read by design) — see tests/test_wave87_perm_simplification.py S16
 """
 from __future__ import annotations
 
@@ -22,7 +23,6 @@ django.setup()
 
 import pytest  # noqa: E402
 from django.core.management import call_command  # noqa: E402
-
 from scraper import models  # noqa: E402
 
 
@@ -36,7 +36,7 @@ def test_creates_user_and_key():
     assert key.user.is_superuser is False
     assert key.user.is_active
     # the printed raw key authenticates
-    raw = [l for l in printed.splitlines() if "pk_" in l][0].strip().split()[-1]
+    raw = [ln for ln in printed.splitlines() if "pk_" in ln][0].strip().split()[-1]
     assert models.ApiKey.hash_key(raw) == key.key_hash
 
 
