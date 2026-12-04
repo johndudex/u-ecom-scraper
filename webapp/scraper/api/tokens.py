@@ -31,15 +31,22 @@ def _ajax(user_fn):
         if not request.user.is_authenticated:
             return JsonResponse({"error": "login required"}, status=302)
         if request.user.is_superuser:
+            # [wave-86 relaxation] Admins CAN hold API keys — but a scoped
+            # admin-read key is minted in Django Admin (ApiKey.admin_read,
+            # opt-in, grantable only there), never blanket-superuser-scoped.
+            # This page still refuses superusers; the banner points them at
+            # the admin path (hyperlink rendered by the intake modal).
             return JsonResponse(
                 {"code": "forbidden",
                  "message": (
-                     "Admin accounts can't hold API keys — a superuser key "
-                     "would bypass every tenant boundary. Create a normal "
-                     "(non-admin) user for API access: Admin → Users → Add "
-                     "User (leave both staff and superuser unchecked), log "
-                     "in as that user, then generate keys here."
+                     "Admin accounts can't generate keys here — a blanket "
+                     "superuser key would silently carry every tenant "
+                     "scope. Admins: mint a scoped key in Django Admin → "
+                     "API keys (grant 'admin read' there for cross-user "
+                     "reads). Non-admin users: log in and generate keys "
+                     "here."
                  ),
+                 "admin_keys_url": "/admin/scraper/apikey/",
                  "operator_hint": True},
                 status=403,
             )

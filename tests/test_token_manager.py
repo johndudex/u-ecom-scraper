@@ -166,7 +166,12 @@ class TestSuperuserMessage:
         r = tokens.token_list(req)
         body = json.loads(r.content)
         assert body.get("operator_hint") is True
-        assert "Add" in body["message"] and "non-admin" in body["message"] or "normal" in body["message"]
+        # [wave-86 relaxation] banner points admins at the Django Admin
+        # scoped-key path (hyperlink target served as data, rendered by the
+        # intake modal) and keeps the non-admin user path.
+        assert body.get("admin_keys_url") == "/admin/scraper/apikey/"
+        assert "Django Admin" in body["message"] and "admin read" in body["message"]
+        assert "non-admin" in body["message"].lower() or "normal" in body["message"].lower()
 
 
 if __name__ == "__main__":
