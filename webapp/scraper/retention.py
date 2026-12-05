@@ -101,6 +101,7 @@ from scraper.models import (
     ScrapeJob,
     SessionLog,
     Step,
+    TeamsDeliveryLog,
     ToolCallLog,
 )
 
@@ -727,6 +728,9 @@ def purge_retention(
     # [mcp-admin W1] The McpAdminAudit window rides the same sweep, same
     # job-independent shape as the McpToolCall fold above.
     report["mcp_admin_audit_purged"] = _purge_mcp_admin_audit(now)
+    # [wave-89] TeamsDeliveryLog (one row per webhook POST attempt) rides the
+    # same job-independent shape — a debugging aid, not audit; short window.
+    report["teams_delivery_log_purged"] = _purge_teams_delivery_log(now)
     # [checkpoint-diet] Delete terminal-completed state BEFORE the reclaim —
     # the diet's fresh deletes are the dead tuples the bloat bar needs to see
     # (autovacuum otherwise races the beat and the vacuum skips as no_bloat).
@@ -827,6 +831,29 @@ def _purge_mcp_admin_audit(now) -> int:
     if total:
         logger.info(
             "retention: purged %d McpAdminAudit row(s) older than %dd",
+            total,
+            days,
+        )
+    return total
+
+
+def _purge_teams_delivery_log(now) -> int:
+    """[wave-89] Age out TeamsDeliveryLog rows past
+    RETENTION_DAYS_TEAMS_DELIVERY_LOG (default 30d; days <= 0 disables —
+    same guard as the mcp sweeps above).
+
+    Delivery outcomes are an admin debugging aid, not audit: a webhook posts
+    a handful of cards per day, but the log is still unbounded without a
+    window, so it rides the same job-independent created_at sweep.
+    """
+    days = int(getattr(settings, "RETENTION_DAYS_TEAMS_DELIVERY_LOG", 30) or 0)
+    if days <= 0:
+        return 0
+    cutoff = now - timezone.timedelta(days=days)
+    total, _ = TeamsDeliveryLog.objects.filter(created_at__lt=cutoff).delete()
+    if total:
+        logger.info(
+            "retention: purged %d TeamsDeliveryLog row(s) older than %dd",
             total,
             days,
         )

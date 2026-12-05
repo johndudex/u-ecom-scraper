@@ -26,6 +26,8 @@ from .models import (  # noqa: E402
     SessionLog,
     Site,
     Step,
+    TeamsDeliveryLog,
+    TeamsWebhook,
     ToolCallLog,
 )
 
@@ -1094,6 +1096,14 @@ class MaintenanceLockAdmin(admin.ModelAdmin):
             lock=obj,
         )
         super().save_model(request, obj, form, change)
+        # [wave-89] Fire-and-forget Teams card on real flips (BOTH
+        # directions) — same contract as the toggle view; queue_teams_
+        # maintenance tolerates a dead broker, so the save still succeeds.
+        from .tasks import queue_teams_maintenance
+
+        queue_teams_maintenance(
+            obj.enabled, request.user.username, posted_reason
+        )
         if was_enabled and not obj.enabled:
             from .tasks import resume_maintenance_held_jobs
 
@@ -1303,3 +1313,138 @@ def scraper_model_report(request):
     return render(
         request, "admin/scraper/scrapejob/model_report.html", context
     )
+
+
+class TeamsWebhookForm(forms.ModelForm):
+    """[wave-89] Secret-safe webhook form.
+
+    The stored URL is a capability secret and is NEVER re-rendered: the
+    change view drops the ``url`` field entirely (the McpTokenAdmin
+    secret-exclusion precedent) and offers ``new_url`` — blank keeps the
+    stored secret, a pasted value rotates it. PasswordInput(render_value=
+    False) so even a half-typed rotation never echoes back through a
+    validation error. The ADD view keeps a plain (empty) ``url`` entry
+    widget — the admin IS the config UI.
+    """
+
+    new_url = forms.CharField(
+        required=False,
+        widget=forms.PasswordInput(render_value=False),
+        label="Rotate URL",
+        help_text=(
+            "Paste a NEW webhook URL to replace the stored secret "
+            "(blank = keep the current one). Never shown again after saving."
+        ),
+    )
+
+    class Meta:
+        model = TeamsWebhook
+        fields = [
+            "name", "url", "enabled", "notify_maintenance",
+            "notify_daily_digest", "notify_health",
+        ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance and self.instance.pk:
+            self.fields.pop("url", None)  # never re-render the stored secret
+
+    def save(self, commit=True):
+        obj = super().save(commit=False)
+        new = (self.cleaned_data.get("new_url") or "").strip()
+        if new:
+            obj.url = new
+        if commit:
+            obj.save()
+        return obj
+
+
+@admin.register(TeamsWebhook)
+class TeamsWebhookAdmin(admin.ModelAdmin):
+    form = TeamsWebhookForm
+    list_display = (
+        "name", "enabled", "notify_maintenance", "notify_daily_digest",
+        "notify_health", "masked_url", "created_at",
+    )
+    list_filter = ("enabled",)
+    search_fields = ("name",)
+    readonly_fields = ("masked_url", "created_at")
+    actions = ("send_digest_now", "send_test_maintenance")
+
+    def get_fields(self, request, obj=None):
+        """Never render the stored secret: on change, ``url`` is dropped at
+        the FIELD level (the form pops it too — belt and braces — but admin
+        renders from get_fields, so this is the load-bearing exclusion)."""
+        fields = list(super().get_fields(request, obj))
+        if obj is not None and "url" in fields:
+            fields.remove("url")
+        return fields
+
+    @admin.action(description="Send digest now (selected webhooks)")
+    def send_digest_now(self, request, queryset):
+        """[wave-89] Manual digest trigger (owner spec point 4): run the
+        daily-digest task for the selected ENABLED webhooks immediately."""
+        from .tasks import teams_daily_digest
+
+        ids = list(queryset.filter(enabled=True).values_list("id", flat=True))
+        if not ids:
+            self.message_user(
+                request, "No enabled webhooks selected.", messages.WARNING
+            )
+            return
+        try:
+            teams_daily_digest.delay(webhook_ids=ids)
+        except Exception:
+            logger.warning("teams digest trigger failed", exc_info=True)
+            self.message_user(
+                request, "Could not queue the digest (broker down?).",
+                messages.ERROR,
+            )
+            return
+        self.message_user(
+            request, f"Digest queued for {len(ids)} webhook(s).",
+            messages.SUCCESS,
+        )
+
+    @admin.action(description="Send test maintenance card (selected webhooks)")
+    def send_test_maintenance(self, request, queryset):
+        """[wave-89 spec-optional] One test card per selected webhook so the
+        owner can prove a freshly pasted URL works without flipping the lock."""
+        from .tasks import teams_send_card
+        from .teams_cards import maintenance_card
+
+        envelope = maintenance_card(
+            enabled=True,
+            actor=request.user.username,
+            reason="admin test send",
+            when=timezone.localtime().strftime("%Y-%m-%d %H:%M %Z"),
+        )
+        sent = 0
+        for webhook in queryset.filter(enabled=True):
+            try:
+                teams_send_card.delay(
+                    webhook_id=webhook.id, kind="maintenance", envelope=envelope
+                )
+                sent += 1
+            except Exception:
+                logger.warning(
+                    "teams test send failed webhook=%s", webhook.id, exc_info=True
+                )
+        self.message_user(
+            request, f"Test card queued for {sent} webhook(s).", messages.SUCCESS
+        )
+
+
+@admin.register(TeamsDeliveryLog)
+class TeamsDeliveryLogAdmin(admin.ModelAdmin):
+    """Read-only debugging aid — rows are written only by the send task."""
+
+    list_display = ("webhook", "kind", "ok", "error_class", "created_at")
+    list_filter = ("kind", "ok")
+    ordering = ("-created_at",)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False

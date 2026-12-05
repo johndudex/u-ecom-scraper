@@ -1681,3 +1681,75 @@ class AgentModelConfig(models.Model):
         if self.model_ref_id:
             self.model = self.model_ref.runtime_model
         super().save(*args, **kwargs)
+
+
+class TeamsWebhook(models.Model):
+    """[wave-89] An MS Teams incoming-webhook destination for platform cards.
+
+    The URL is a CAPABILITY SECRET — anyone holding it can post to the
+    channel (owner-validated Power Automate workflow URL, and the legacy O365
+    connector shape behaves the same). Rules enforced across admin/tasks:
+    the full URL is never rendered on any GET (``masked_url`` only), never
+    logged, never stored in TeamsDeliveryLog; rotation happens through the
+    admin's optional ``new_url`` field (blank = keep). Per-event toggles
+    default True — the owner opts OUT per card type, not in.
+    """
+
+    MASK_PREFIX = 16
+    MASK_SUFFIX = 6
+
+    name = models.CharField(max_length=100)
+    url = models.CharField(max_length=1000)
+    enabled = models.BooleanField(default=True)
+    notify_maintenance = models.BooleanField(default=True)
+    notify_daily_digest = models.BooleanField(default=True)
+    notify_health = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Teams Webhook"
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def masked_url(self) -> str:
+        """prefix…suffix — the ONLY representation any surface may show."""
+        if len(self.url) <= self.MASK_PREFIX + self.MASK_SUFFIX:
+            return "…"
+        return f"{self.url[:self.MASK_PREFIX]}…{self.url[-self.MASK_SUFFIX:]}"
+
+
+class TeamsDeliveryLog(models.Model):
+    """[wave-89] One row per webhook POST attempt (admin debugging aid).
+
+    Deliberately LEAN and CLOSED (McpToolCall precedent): webhook FK, kind,
+    ok, coarse error_class, created_at. No URL, no card payload — the
+    envelope content is reconstructible from the card builders, and the URL
+    must never land in a second table. Purged by
+    ``retention._purge_teams_delivery_log`` (default 30d).
+    """
+
+    KIND_MAINTENANCE = "maintenance"
+    KIND_DAILY_DIGEST = "daily_digest"
+    KIND_HEALTH = "health"
+    KIND_CHOICES = [
+        (KIND_MAINTENANCE, "Maintenance"),
+        (KIND_DAILY_DIGEST, "Daily Digest"),
+        (KIND_HEALTH, "Hourly Health"),
+    ]
+
+    webhook = models.ForeignKey(
+        TeamsWebhook, on_delete=models.CASCADE, related_name="deliveries"
+    )
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
+    ok = models.BooleanField()
+    error_class = models.CharField(max_length=64, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        verbose_name = "Teams Delivery Log"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.webhook_id}/{self.kind}:{'ok' if self.ok else self.error_class}"
