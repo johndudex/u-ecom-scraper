@@ -1349,6 +1349,22 @@ class TeamsWebhookForm(forms.ModelForm):
         if self.instance and self.instance.pk:
             self.fields.pop("url", None)  # never re-render the stored secret
 
+    def _require_scheme(self, raw: str, field: str) -> None:
+        """[wave-89 hotfix] A scheme-less paste stores a URL httpx refuses
+        with UnsupportedProtocol — the delivery log shows the failure but
+        the card never lands. Validate AT the form so the mistake is caught
+        while the URL is still on the clipboard (first live entry tripped
+        exactly this)."""
+        url = (raw or "").strip()
+        if url and not url.startswith(("http://", "https://")):
+            self.add_error(field, "URL must start with http:// or https://.")
+
+    def clean(self):
+        cleaned = super().clean()
+        self._require_scheme(cleaned.get("url"), "url")
+        self._require_scheme(cleaned.get("new_url"), "new_url")
+        return cleaned
+
     def save(self, commit=True):
         obj = super().save(commit=False)
         new = (self.cleaned_data.get("new_url") or "").strip()
