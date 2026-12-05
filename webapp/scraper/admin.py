@@ -129,6 +129,45 @@ class ScrapeJobAdmin(admin.ModelAdmin):
         ("Timing", {"fields": ("created_at", "started_at", "completed_at")}),
         ("Error", {"fields": ("error_message",)}),
     )
+    actions = ["redispatch_ghosts"]
+
+    @admin.action(description="Re-dispatch selected PENDING jobs (deploy ghosts)")
+    def redispatch_ghosts(self, request, queryset):
+        """[wave-90-hotfix] Recover DEPLOY GHOSTS: rows left PENDING with a
+        stale stamp when a celery restart killed their acked-but-unstarted
+        messages (acks_late is off — 2026-12-05 post-merge incident stranded
+        10 such rows no recovery path could see: resume/sweep need "", the
+        restart flow needs terminal). The keystone helper makes this safe:
+        dispatch_scrape_job stamps a FRESH id BEFORE publish, so the orphan
+        stale message (if the broker still holds one) dies at the wave-15
+        entry claim's id-mismatch arm instead of double-running. Explicit
+        human action, never automatic — a stamped PENDING row is
+        indistinguishable from a legitimately queued one from the outside."""
+        from .tasks import _reuse_eligible, dispatch_scrape_job
+
+        ghosts = queryset.filter(status="pending")
+        skipped = queryset.count() - ghosts.count()
+        done = []
+        for job in ghosts:
+            try:
+                dispatch_scrape_job(job.id, rescrape=_reuse_eligible(job))
+                done.append(job.id)
+            except Exception:
+                logger.warning(
+                    "Ghost re-dispatch failed for job %s (left untouched)",
+                    job.id,
+                )
+        if done:
+            self.message_user(
+                request,
+                f"Re-dispatched {len(done)} ghost job(s): {done}"
+                + (f"; skipped {skipped} non-PENDING selection(s)." if skipped else ""),
+            )
+        else:
+            self.message_user(
+                request, "Nothing re-dispatched (no PENDING rows selected).",
+                messages.WARNING,
+            )
 
     def get_urls(self):
         urls = super().get_urls()
