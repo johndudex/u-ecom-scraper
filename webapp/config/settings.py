@@ -252,6 +252,20 @@ CELERY_BEAT_SCHEDULE = {
         "task": "scraper.retention.sweep_workspace_trash",
         "schedule": crontab(hour=3, minute=43),
     },
+    # [wave-89] MS Teams daily digest — 13:30 UTC = 19:00 IST (Railway runs
+    # UTC; CELERY_TIMEZONE=UTC). Last-24h job stats to every webhook opted in
+    # (notify_daily_digest). Webhooks are DB-configured (TeamsWebhook) — no
+    # env vars; a day with zero configured webhooks makes this a no-op.
+    "teams-daily-digest": {
+        "task": "scraper.tasks.teams_daily_digest",
+        "schedule": crontab(hour=13, minute=30),
+    },
+    # [wave-89] Hourly Teams health card — reuses the /api/health/ check
+    # FUNCTIONS in-process (never HTTP-to-self). 60-min cadence.
+    "teams-hourly-health": {
+        "task": "scraper.tasks.teams_hourly_health",
+        "schedule": 3600.0,
+    },
 }
 
 # [wave-35] Retention windows (scraper/retention.py). Defaults match the
@@ -329,6 +343,14 @@ CELERY_TASK_ROUTES = {
     # pinned to the default queue celery-worker consumes. Kept explicit — an
     # unrouted task would follow whatever the default queue is renamed to.
     "scraper.retention.sweep_workspace_trash": "celery",
+    # [wave-89] Teams notification HTTP must never share the scrape workers'
+    # 3-slot pool (same reasoning as delivery HTTP, Fold B5 above): one slow
+    # Teams endpoint would otherwise cost scrape capacity. The fan-out
+    # dispatchers and the single-POST sender all ride the events pool.
+    "scraper.tasks.teams_send_card": "events",
+    "scraper.tasks.teams_notify_maintenance": "events",
+    "scraper.tasks.teams_daily_digest": "events",
+    "scraper.tasks.teams_hourly_health": "events",
 }
 
 # [wave-15 1.2] Master switch for the abandoned-PENDING redispatch sweep.

@@ -2880,8 +2880,12 @@ def _check_maintenance_lock():
     return {"status": status, "latency_ms": 0, "detail": detail}
 
 
-@login_required
-def health_api(request):
+def run_health_checks() -> dict:
+    """[wave-89] The /api/health/ check set as a plain dict, callable outside
+    the view (the hourly Teams card reuses it — never HTTP-to-self). The
+    dict is built AT CALL TIME from the module-level _check_* functions so
+    tests can patch individual checks (test_mcp_health_row.py precedent);
+    output shape is byte-identical to the old inline health_api body."""
     checks = {
         "django": None,
         "postgres": _check_db,
@@ -2913,7 +2917,12 @@ def health_api(request):
         else:
             services[name] = {"status": "up", "latency_ms": 0, "detail": "OK"}
         services[name]["label"] = labels[name]
-    return JsonResponse(services)
+    return services
+
+
+@login_required
+def health_api(request):
+    return JsonResponse(run_health_checks())
 
 
 @login_required
@@ -3969,6 +3978,7 @@ def intake_maintenance(request):
     # the save or the drain below throws, the record of who asked for this
     # flip must already exist (2026-09-07: authorship lost to an overwrite).
     row = MaintenanceLock.load()  # read-only fetch; mutation happens below
+    was_enabled = row.enabled  # [wave-89] prior state — only REAL flips notify
     MaintenanceLockEvent.objects.create(
         enabled=enable, reason=new_reason, updated_by=request.user, lock=row,
     )
@@ -3987,6 +3997,14 @@ def intake_maintenance(request):
         request.user.username,
         f" (reason: {row.reason})" if row.reason else "",
     )
+    # [wave-89] Fire-and-forget Teams card on REAL flips only (a repeat POST
+    # with unchanged state must not double-card — parity with the admin
+    # path). queue_teams_maintenance tolerates a dead broker; Teams can
+    # never break or block this toggle.
+    if was_enabled != enable:
+        from .tasks import queue_teams_maintenance
+
+        queue_teams_maintenance(enable, request.user.username, row.reason)
     state = _maintenance_state()
     state["resumed_job_ids"] = resumed
     return JsonResponse(state)

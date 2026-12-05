@@ -8529,3 +8529,104 @@ def _count_tool_calls(result: dict | None) -> int:
         return 0
     messages = result.get("messages") or []
     return sum(1 for m in messages if m.__class__.__name__ == "ToolMessage")
+
+
+# --- [wave-89] MS Teams notifications -----------------------------------
+# Cards: scraper/teams_cards.py (pure builders). Delivery: scraper/teams.py
+# (single POST site + delivery log). Webhooks: TeamsWebhook rows (DB-config,
+# no env vars) — every task below no-ops when nothing is configured/enabled,
+# so an owner who never configures Teams pays nothing but a beat tick.
+
+
+@shared_task
+def teams_send_card(webhook_id: int, kind: str, envelope: dict) -> None:
+    """Deliver one card to one webhook (the only HTTP POSTer). Raises
+    nothing — send_card logs the outcome to TeamsDeliveryLog."""
+    from .teams import send_card
+
+    send_card(webhook_id, kind, envelope)
+
+
+@shared_task
+def teams_notify_maintenance(enabled: bool, actor: str, reason: str) -> None:
+    """[wave-89] The maintenance-lock flip card — both toggle paths
+    (intake_maintenance + MaintenanceLockAdmin.save_model) fire this via
+    queue_teams_maintenance. Fan-out to every enabled webhook opted in."""
+    from .models import TeamsWebhook
+    from .teams_cards import maintenance_card
+
+    envelope = maintenance_card(
+        enabled=enabled,
+        actor=actor,
+        reason=reason,
+        when=timezone.localtime().strftime("%Y-%m-%d %H:%M %Z"),
+    )
+    for webhook in TeamsWebhook.objects.filter(
+        enabled=True, notify_maintenance=True
+    ).only("id"):
+        teams_send_card.delay(
+            webhook_id=webhook.id, kind="maintenance", envelope=envelope
+        )
+
+
+def queue_teams_maintenance(enabled: bool, actor: str, reason: str) -> None:
+    """Fire-and-forget dispatch for the toggle hooks: a dead broker must
+    never break or block a maintenance toggle (try/except, tolerated)."""
+    try:
+        teams_notify_maintenance.delay(enabled, actor, reason)
+    except Exception:
+        logger.warning(
+            "teams maintenance dispatch failed (tolerated)", exc_info=True
+        )
+
+
+@shared_task
+def teams_daily_digest(webhook_ids: list[int] | None = None) -> None:
+    """[wave-89] Daily digest (beat 13:30 UTC / 19:00 IST): last-24h job
+    stats across ALL users, source split incl. MCP-derived. Sends to every
+    enabled webhook opted in — or, when webhook_ids is passed (the admin
+    "Send digest now" action), to exactly those enabled webhooks regardless
+    of the per-event toggle (explicit user intent outranks the toggle)."""
+    from .models import TeamsWebhook
+    from .teams import compute_digest_stats
+    from .teams_cards import digest_card
+
+    stats = compute_digest_stats()
+    envelope = digest_card(
+        stats=stats,
+        window_label=f"last 24h to {timezone.localtime().strftime('%Y-%m-%d %H:%M %Z')}",
+    )
+    if webhook_ids:
+        targets = TeamsWebhook.objects.filter(
+            enabled=True, id__in=list(webhook_ids)
+        )
+    else:
+        targets = TeamsWebhook.objects.filter(
+            enabled=True, notify_daily_digest=True
+        )
+    for webhook in targets.only("id"):
+        teams_send_card.delay(
+            webhook_id=webhook.id, kind="daily_digest", envelope=envelope
+        )
+
+
+@shared_task
+def teams_hourly_health() -> None:
+    """[wave-89] Hourly health card: calls the /api/health/ CHECK FUNCTIONS
+    in-process (never HTTP-to-self; run_health_checks builds its dict at call
+    time). Green/red per service + queue gauges + maintenance lock state."""
+    from .models import TeamsWebhook
+    from .teams_cards import health_card
+    from .views import run_health_checks
+
+    services = run_health_checks()
+    envelope = health_card(
+        services=services,
+        generated_at=timezone.localtime().strftime("%Y-%m-%d %H:%M %Z"),
+    )
+    for webhook in TeamsWebhook.objects.filter(
+        enabled=True, notify_health=True
+    ).only("id"):
+        teams_send_card.delay(
+            webhook_id=webhook.id, kind="health", envelope=envelope
+        )
