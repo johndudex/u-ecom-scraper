@@ -282,29 +282,63 @@ def sweep_enabled(monkeypatch):
 
 
 class TestRedispatchSweep:
-    def test_disabled_by_default(self):
-        """The sweep MUST ship OFF: prod rows never carried a stamp before
-        wave-15, so "" still covers queued work until the keystone deploys.
+    def test_enabled_by_default(self):
+        """[wave-88] The sweep ships ON: the wave-15 precondition (every
+        dispatch site stamps before publish via dispatch_scrape_job) is long
+        met, and 2026-12-05 proved the cost of the net being cold — 31
+        maintenance-held rows sat stranded ~23h because this sweep was
+        env-gated OFF while the lock was lifted through the admin path.
 
-        [wave-56b] The CODE default is pinned, not the operator's .env —
-        the 6h batch arms REDISPATCH_SWEEP_ENABLED=1 deliberately, and an
-        env-dependent pin would fail every operator-armed full gate."""
+        The CODE default is pinned, not the operator's .env — decouple
+        reads /app/.env, so settings.REDISPATCH_SWEEP_ENABLED reflects the
+        operator, not the contract. The env kill switch still wins."""
         import inspect
 
         import scraper.tasks as wt
 
         from django.test.utils import override_settings
 
-        # 1. the shipped default literal in settings.py is False (decouple
-        #    reads /app/.env, so settings.REDISPATCH_SWEEP_ENABLED reflects
-        #    the operator, not the contract)
+        # 1. the shipped default literal in settings.py is True
         import config.settings as cfg
 
         src = inspect.getsource(cfg)
-        assert 'config("REDISPATCH_SWEEP_ENABLED", default=False' in src
-        # 2. behavior: with the setting off, the sweep refuses
+        assert 'config("REDISPATCH_SWEEP_ENABLED", default=True' in src
+        # 2. behavior: the kill switch still refuses cleanly
         with override_settings(REDISPATCH_SWEEP_ENABLED=False):
             assert wt.redispatch_abandoned_pending() == {"action": "disabled"}
+
+    def test_every_publish_site_is_the_keystone_helper_or_fresh_stamp_rescue(self):
+        """[wave-88] Permanent guard for the sweep's soundness: the ONLY
+        ``run_scrape_task.apply_async`` call sites allowed are (a) the
+        keystone helper dispatch_scrape_job (stamps the id BEFORE publish)
+        and (b) the wave-67 micro-rescue _rescue_micro_stranded_jobs, which
+        deliberately bypasses the helper but stamps a FRESH id before
+        republishing and never selects "" rows — so it cannot feed the
+        sweep's signature. A third publish site must be scrutinized, not
+        silently added."""
+        import re
+
+        import scraper.tasks as wt_mod
+
+        src = __import__("inspect").getsource(wt_mod)
+        publish_positions = [
+            m.start() for m in re.finditer(r"run_scrape_task\.apply_async", src)
+        ]
+        defs = [(m.start(), m.group(1)) for m in re.finditer(r"def\s+(\w+)", src)]
+        # enclosing scope = the last def BEFORE each publish site
+        enclosing = []
+        for pos in publish_positions:
+            prev = [name for start, name in defs if start < pos]
+            enclosing.append(prev[-1] if prev else "<module-level>")
+        assert publish_positions, "scan found no publish sites — broke?"
+        allowed = {"dispatch_scrape_job", "_rescue_micro_stranded_jobs"}
+        unexpected = sorted(set(enclosing) - allowed)
+        assert not unexpected, (
+            f"new run_scrape_task.apply_async site(s) outside the keystone "
+            f"helper and the fresh-stamp micro-rescue: {unexpected} — route "
+            f"through dispatch_scrape_job or extend this allow-list "
+            f"deliberately."
+        )
 
     @pytest.mark.django_db
     def test_recovers_one_abandoned_pending_row(self, sweep_enabled, monkeypatch):
@@ -433,9 +467,12 @@ class TestSettingsWiring:
             '"schedule-next-site"'
         )
 
-    def test_sweep_master_switch_defaults_off(self):
+    def test_sweep_master_switch_defaults_on(self):
+        """[wave-88 retarget] The sweep ships ON — the wave-15 precondition
+        (every dispatch site stamps before publish) is met, and the 2026-12-05
+        freeze proved the cost of the net being cold."""
         src = open(os.path.join(ROOT, "webapp", "config", "settings.py")).read()
-        assert 'config("REDISPATCH_SWEEP_ENABLED", default=False' in src
+        assert 'config("REDISPATCH_SWEEP_ENABLED", default=True' in src
 
     def test_redispatch_count_field_and_migration_exist(self):
         model_src = open(os.path.join(ROOT, "webapp", "scraper", "models.py")).read()

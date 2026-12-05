@@ -7861,11 +7861,14 @@ def redispatch_abandoned_pending() -> dict:
 
     Signature (sound only with the 1.0 keystone, which stamps celery_task_id
     BEFORE publishing): ``status=PENDING ∧ celery_task_id=""`` means "created
-    but the publish never happened or was rolled back". Without the keystone
-    "" also covers "queued, waiting for a same-site slot", so this task ships
-    env-gated OFF (REDISPATCH_SWEEP_ENABLED) — enabling it before every
-    dispatch site goes through dispatch_scrape_job() would double-dispatch
-    healthy queued rows.
+    but the publish never happened or was rolled back". [wave-88] Ships
+    default ON (REDISPATCH_SWEEP_ENABLED=false to kill): the wave-15
+    precondition is met — every dispatch site goes through
+    dispatch_scrape_job(), so "" is decidable and enabling cannot
+    double-dispatch healthy queued rows. (The one deliberate non-helper
+    publish, the wave-67 micro-rescue at _rescue_micro_stranded_jobs, stamps
+    a FRESH id before republishing and never selects "" rows, so it cannot
+    feed this signature.)
 
     Claims on the redispatch_count COUNTER, not the status: claiming by
     flipping status to RUNNING here would make the republished task's own

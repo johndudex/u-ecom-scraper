@@ -189,9 +189,9 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": 300.0,
     },
     # [wave-15 1.2] Recover never-dispatched PENDING rows (keystone signature:
-    # celery_task_id=""). Env-gated OFF until every dispatch site stamps before
-    # publish — scheduled BEFORE schedule-next-site so a recovered row is
-    # visible to the same-site serializer in the same tick.
+    # celery_task_id=""). [wave-88] default ON (precondition met: every
+    # dispatch site stamps before publish) — scheduled BEFORE schedule-next-site
+    # so a recovered row is visible to the same-site serializer in the same tick.
     "redispatch-abandoned-pending": {
         "task": "scraper.tasks.redispatch_abandoned_pending",
         "schedule": 300.0,
@@ -336,7 +336,11 @@ CELERY_TASK_ROUTES = {
 # sound once every dispatch path stamps the task id BEFORE publishing
 # (dispatch_scrape_job). Flip on per-deploy after verifying the keystone is
 # live (prod rows never carried a stamp before wave-15).
-REDISPATCH_SWEEP_ENABLED = config("REDISPATCH_SWEEP_ENABLED", default=False, cast=bool)
+# [wave-88] default ON: the wave-15 precondition is long met (every dispatch
+# site routes through dispatch_scrape_job, which stamps celery_task_id BEFORE
+# publish), and 2026-12-05 proved the cost of the net being cold — 31 held
+# rows sat stranded ~23h. Kill switch: REDISPATCH_SWEEP_ENABLED=false.
+REDISPATCH_SWEEP_ENABLED = config("REDISPATCH_SWEEP_ENABLED", default=True, cast=bool)
 
 # [wave-16 B3] Dependency-park resumer master switch. DEFAULT ON (unlike the
 # sweep above): the resumer only acts when browser_service /health reports

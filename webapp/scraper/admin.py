@@ -1064,6 +1064,41 @@ class MaintenanceLockAdmin(admin.ModelAdmin):
     list_display = ("enabled", "reason", "updated_by", "updated_at")
     inlines = [MaintenanceLockEventInline]
 
+    def save_model(self, request, obj, form, change):
+        """[wave-88] The admin edit is a FIRST-CLASS lock door — same contract
+        as the toggle view (views.py intake_maintenance), no bypass.
+
+        2026-12-05 incident: the Dec-04 lock was lifted by unticking the
+        singleton here, which (a) wrote NO MaintenanceLockEvent (audit hole)
+        and (b) skipped resume_maintenance_held_jobs (drain hole) — 31 held
+        jobs sat PENDING ~23h while dispatch worked for NEW intake. Now a
+        real flip appends the audit row BEFORE the mutation (wave-24 W24-8
+        ordering — authorship survives a mid-save crash), stamps
+        ``updated_by``, and a True→False lift drains the held rows."""
+        prior = MaintenanceLock.objects.filter(pk=obj.pk).first()
+        was_enabled = prior.enabled if prior is not None else False
+        if not change or obj.enabled == was_enabled:
+            # add path or a save that doesn't flip the flag: plain save —
+            # not a toggle, so no audit row and no drain (no event spam).
+            super().save_model(request, obj, form, change)
+            return
+
+        posted_reason = obj.reason or ""
+        obj.updated_by = request.user
+        if not obj.enabled:
+            obj.reason = ""  # lift semantics: clear reason (toggle parity)
+        MaintenanceLockEvent.objects.create(
+            enabled=obj.enabled,
+            reason=posted_reason,  # the lift note survives in the audit
+            updated_by=request.user,
+            lock=obj,
+        )
+        super().save_model(request, obj, form, change)
+        if was_enabled and not obj.enabled:
+            from .tasks import resume_maintenance_held_jobs
+
+            resume_maintenance_held_jobs()
+
 
 _MODEL_ROW_PREFIX = "[MODEL] "
 _MODEL_ROW_DEFAULTS = {
