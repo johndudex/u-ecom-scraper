@@ -7,7 +7,7 @@ Auth (critique m7 — the FULL state machine, not hash-lookup-only):
   ?token=<single-use stream token>  (browser clients; GETDEL on Redis)
   subprotocol header X-API-Key      (non-browser; revoked/inactive
                                      rejected; [wave-87] an ADMIN-owned
-                                     key authenticates admin-read)
+                                     key authenticates with the admin bit)
 Job scoping mirrors _api_get_job: own job or job_not_found (never a
 tenant oracle) — [wave-87] owner-admin is a cross-user READ wildcard
 (read-only parity with the API's ?all_users; the gateway has no
@@ -71,9 +71,10 @@ class Principal(NamedTuple):
     """The authenticated party: user_id + the [wave-87] admin bit.
 
     admin=True is a cross-user READ wildcard for _job_row/build_snapshot
-    (owner-admin ⇒ admin-read, the same grant the API gives via
-    ?all_users). The gateway has no mutating routes, so the wildcard is
-    read-only by construction."""
+    (owner-admin — [wave-87b] the same owner-role grant the API's
+    ?all_users enforces; the legacy admin_read column is gone). The
+    gateway has no mutating routes, so the wildcard is read-only by
+    construction."""
 
     user_id: int
     admin: bool

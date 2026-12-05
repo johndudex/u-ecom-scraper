@@ -1,16 +1,15 @@
-"""Wave-86 workstream B (B.2/C1 companion) — ApiKey.admin_read admin surface.
+"""Wave-86 workstream B (B.2/C1 companion) — ApiKey admin surface.
 
-[wave-87 RE-TARGET] The two-tier permission model made admin_read a legacy
-transition column: cross-user reads now derive from owner.is_superuser (OR
-this grant, which keeps pre-wave keys working). The column stays visible as
-a changelist column/filter (transition display) but is NO LONGER a form
-decision — get_exclude removes it from the add/change forms. This file pins:
+[wave-87b RE-TARGET] the legacy ``admin_read`` column is REMOVED outright
+(migration 0061 RemoveField; cross-user reads derive from the key owner's
+superuser role). This file pins the column's ABSENCE:
 
-  1. the flag is still visible as a changelist column/filter, but the
-     change form no longer renders an editable checkbox and posting it
-     cannot flip the row;
+  1. the changelist renders NO "admin read" column and the change form has
+     no such field; POSTing a stale ``admin_read`` value cannot flip
+     anything (the form has no such widget — the row saves unchanged);
   2. keys minted by the create_api_key management command (the deploy
-     runbook mint path) default to NOT admin-read (unchanged legacy pin).
+     runbook mint path) belong to an active, non-superuser user (the mint
+     path grants no role).
 """
 
 from io import StringIO
@@ -31,8 +30,8 @@ def _make_key(**kw):
     return ApiKey.objects.create(**kw)
 
 
-class TestApiKeyAdminReadInAdmin(TestCase):
-    """Legacy display only — no longer grantable from the form."""
+class TestApiKeyAdminColumnRemoved(TestCase):
+    """[wave-87b] the legacy column is gone from every admin surface."""
 
     @classmethod
     def setUpTestData(cls):
@@ -43,26 +42,26 @@ class TestApiKeyAdminReadInAdmin(TestCase):
     def setUp(self):
         self.client.force_login(self.superuser)
 
-    def test_field_display_only_not_grantable(self):
-        key = _make_key()
-
+    def test_changelist_has_no_admin_read_column(self):
         changelist = self.client.get(reverse("admin:scraper_apikey_changelist"))
         self.assertEqual(changelist.status_code, 200)
-        # Column header renders (list_display row) — case-insensitive so
-        # the admin's verbose-name capitalization can't false-fail.
+        # Case-insensitive so verbose-name capitalization can't false-pass.
         lowered = changelist.content.decode("utf-8").lower()
-        self.assertIn("admin read", lowered)
+        self.assertNotIn("admin read", lowered)
+
+    def test_change_form_has_no_field_and_stale_post_is_ignored(self):
+        key = _make_key()
 
         change = self.client.get(
             reverse("admin:scraper_apikey_change", args=[key.pk])
         )
         self.assertEqual(change.status_code, 200)
         form = change.content.decode("utf-8")
-        # [wave-87] get_exclude: no editable checkbox on the form at all.
         self.assertNotIn('name="admin_read"', form)
 
-        # Posting the (now unknown) field cannot flip the row — the form
-        # has no such widget, so the value is ignored.
+        # Posting the (no longer existing) field cannot flip anything —
+        # the form has no such widget, so the value is ignored and the
+        # row saves with its own fields untouched.
         resp = self.client.post(
             reverse("admin:scraper_apikey_change", args=[key.pk]),
             {
@@ -74,16 +73,17 @@ class TestApiKeyAdminReadInAdmin(TestCase):
         )
         self.assertEqual(resp.status_code, 302)
         key.refresh_from_db()
-        self.assertFalse(key.admin_read)
+        self.assertEqual(key.user_id, key.user.pk)
+        self.assertEqual(key.prefix, "pk_w86ab")
+        self.assertEqual(key.label, "wave-86 CI key")
 
 
-class TestMintedKeysDefaultNotAdminRead(TestCase):
-    """The command mint path (runbook step 5) never grants admin-read."""
+class TestMintedPlainKeyDefaults(TestCase):
+    """The command mint path (runbook step 5) mints a plain key."""
 
-    def test_minted_key_defaults_not_admin_read(self):
+    def test_minted_key_plain_defaults(self):
         out = StringIO()
         call_command("create_api_key", "--user", "w86-minted", stdout=out)
         key = ApiKey.objects.get(user__username="w86-minted")
-        self.assertFalse(key.admin_read)
         self.assertTrue(key.user.is_active)
         self.assertFalse(key.user.is_superuser)

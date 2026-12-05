@@ -1,12 +1,14 @@
-"""Wave-86 workstream B — the admin-read note on the MCP usage docs page.
+"""Wave-86 workstream B — the cross-user read note on the MCP usage docs page.
 
-The /mcp/docs/ page gains a short note inside the EXISTING "Tool
+The /mcp/docs/ page carries a short note inside the EXISTING "Tool
 visibility & limits" section (no new TOC anchor — test_mcp_docs_page's
 test_toc_lists_all_seven_sections pins seven) documenting the
 ``all_users`` read-widening switch: which tools carry it, the
-``forbidden`` refusal for ordinary tokens, the admin-read flag, and the
-live per-call pairing check.
+``forbidden`` refusal for ordinary tokens, the admin-owner requirement,
+and the live per-call pairing check.
 
+[wave-87b RE-TARGET] the "admin-read flag" wording is gone with the
+column — the prose now says the token's OWNER must be an administrator.
 Mirrors test_mcp_docs_page.py's client pattern (the shared app shell
 authenticates the default test client) and re-pins the D6 discipline over
 the page's own markup so the new prose stays leakage-clean.
@@ -16,11 +18,13 @@ from django.test import TestCase
 from django.urls import reverse
 
 # The phrases the note must render (kept in one place so template and
-# assertion can't drift apart silently).
+# assertion can't drift apart silently). The third marker pins the
+# wave-87b owner-role prose specifically — "administrator" alone already
+# renders elsewhere in this section, so it can't discriminate.
 NOTE_MARKERS = (
     "all_users",
     "forbidden",
-    "admin-read",
+    "owner is an administrator",
 )
 
 

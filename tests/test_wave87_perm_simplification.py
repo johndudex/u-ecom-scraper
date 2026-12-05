@@ -1,22 +1,27 @@
 """Wave 87 Phase A: permission simplification — true two-tier (admin/non-admin).
 
+[wave-87b RE-TARGET] the legacy ``admin_read`` OR-leg is REMOVED (hard
+cutover, migration 0061) — S2/S9 below are now single-leg (owner-role)
+pins, and TestW87bLegacyColumnRemoved pins the column's absence.
+
 Normative: docs/plans/2026-12-04-permission-simplification-design.md.
 Surfaces under test (Phase A only):
 
 S1  ``webapp/scraper/api/auth.py`` — an admin (superuser)-owned ``pk_`` key
     AUTHENTICATES; the "Superuser accounts may not hold API keys." 403 is
     gone. Inactive-owner 403 stays.
-S2  ``webapp/scraper/api/views.py:_wants_all_users`` — the admin_read gate
-    becomes the OR-rule: key owner is admin OR legacy ``admin_read=True``.
-    Non-admin wire behavior is BYTE-IDENTICAL (403 message + 422 grammar
-    pinned here again, mirroring tests/test_wave86_admin_reads.py).
+S2  ``webapp/scraper/api/views.py:_wants_all_users`` — the admin gate is ONE
+    leg: the key's OWNER is a superuser ([wave-87b] the legacy ``admin_read``
+    OR-leg was removed with the column — migration 0061). Non-admin wire
+    behavior is BYTE-IDENTICAL (403 message + 422 grammar pinned here again,
+    mirroring tests/test_wave86_admin_reads.py).
 S3  ``webapp/scraper/api/tokens.py:_ajax`` — superuser refusal removed; an
     admin session lists/creates/revokes keys via the intake token-manager
     endpoints like any user.
 S9  ``webapp/scraper/api/sse.py`` — token-path superuser mirror removed
     (a stream token minted for an admin works); the inline all_users gate
-    becomes ``api_user.is_superuser OR (_key is not None and
-    _key.admin_read)``.
+    becomes ``api_user.is_superuser`` ONLY ([wave-87b] the legacy
+    ``_key.admin_read`` leg went away with the column).
 S16 ``create_api_key`` management command — superuser username succeeds.
 
 RED-FIRST NOTE: written BEFORE the implementation — the refusals still
@@ -61,13 +66,12 @@ def _user(username, superuser=False):
     return User.objects.create_user(username=username, password="x", is_superuser=superuser)
 
 
-def _key(user, admin_read=False):
+def _key(user):
     from scraper import models
 
     raw = "pk_test_" + os.urandom(16).hex()
     models.ApiKey.objects.create(
         user=user, prefix=raw[:8], key_hash=models.ApiKey.hash_key(raw),
-        admin_read=admin_read,
     )
     return raw
 
@@ -149,17 +153,17 @@ class TestS1AdminOwnedKeyAuthenticates:
         assert e.value.status == 403
 
 
-# ─────────────────────── S2: all_users OR-rule ─────────────────────────────
+# ─────────────────────── S2: all_users admin gate ──────────────────────────
 
 
 class TestS2AdminOwnedKeyAllUsers:
-    def test_admin_key_no_admin_read_widens_cross_user(self):
-        """S2 OR-rule: key owner is admin (admin_read NOT set) + truthy
-        all_users → foreign job fetchable via job_status."""
+    def test_admin_key_widens_cross_user(self):
+        """S2 single-leg rule: key owner is a superuser + truthy all_users
+        → foreign job fetchable via job_status."""
         from scraper.api.readers import job_status
 
         su = _user("_t_w87_su2", superuser=True)
-        raw = _key(su)  # admin_read=False — the OWNER role is the grant
+        raw = _key(su)  # the OWNER role is the grant
         other = _user("_t_w87_other")
         foreign = _job(other)
         r = job_status(_get(raw, f"/api/v1/jobs/{foreign.id}?all_users=1"), foreign.id)
@@ -191,28 +195,33 @@ class TestS2AdminOwnedKeyAllUsers:
         assert r.status_code == 404
         assert json.loads(r.content)["code"] == "not_found"
 
-    def test_legacy_admin_read_non_admin_still_widens(self):
-        """The OR second leg: legacy non-admin key with admin_read=True
-        keeps working (migration promise — column stays, OR-rule)."""
+    def test_legacy_shaped_non_admin_key_403(self):
+        """[wave-87b] the OR second leg is GONE with the column: a non-admin
+        key can no longer carry any cross-user grant of its own — truthy
+        all_users → the same explicit 403 (the only admin leg is the owner's
+        role; migrate such consumers to an admin-owned key, see runbook)."""
         from scraper.api.readers import job_status
 
         me = _user("_t_w87_legacy")
-        raw = _key(me, admin_read=True)
+        raw = _key(me)
         other = _user("_t_w87_other4")
         foreign = _job(other)
         r = job_status(_get(raw, f"/api/v1/jobs/{foreign.id}?all_users=1"), foreign.id)
-        assert r.status_code == 200, r.content
+        assert r.status_code == 403, r.content
+        body = json.loads(r.content)
+        assert body["code"] == FORBIDDEN_BODY["code"]
+        assert body["message"] == FORBIDDEN_BODY["message"]
 
 
 class TestS2NonAdminByteIdentityPin:
     """Regression pin (mirrors test_wave86_admin_reads): non-admin key
-    WITHOUT admin_read keeps the EXACT 403 body and 422 grammar."""
+    keeps the EXACT 403 body and 422 grammar."""
 
-    def test_non_admin_no_admin_read_403_exact_body(self):
+    def test_non_admin_403_exact_body(self):
         from scraper.api.readers import job_status
 
         me = _user("_t_w87_plain")
-        raw = _key(me)  # admin_read=False, non-admin owner
+        raw = _key(me)  # non-admin owner
         other = _user("_t_w87_other5")
         foreign = _job(other)
         r = job_status(_get(raw, f"/api/v1/jobs/{foreign.id}?all_users=1"), foreign.id)
@@ -293,8 +302,8 @@ class TestS3SuperuserTokenManager:
 
 class TestS9SseAdminPaths:
     def test_sse_header_admin_key_all_users_widens(self):
-        """S9 key path: admin-owned key (no admin_read) + truthy all_users
-        → foreign job's event stream reachable (owner-admin wildcard)."""
+        """S9 key path: admin-owned key + truthy all_users → foreign job's
+        event stream reachable (the owner's role is the wildcard)."""
         from scraper.api.sse import job_events_sse
 
         su = _user("_t_w87_su7", superuser=True)
@@ -324,8 +333,8 @@ class TestS9SseAdminPaths:
         assert r["Content-Type"] == "text/event-stream"
 
     def test_sse_admin_stream_token_all_users_widens(self):
-        """S9 token path + all_users: api_user.is_superuser leg of the
-        OR-rule widens the tenant filter for token-auth'd admins."""
+        """S9 token path + all_users: api_user.is_superuser — the single
+        admin leg — widens the tenant filter for token-auth'd admins."""
         from scraper.api.sse import job_events_sse, mint_stream_token
 
         su = _user("_t_w87_su9", superuser=True)
@@ -404,6 +413,39 @@ class TestS16CreateApiKeyCommand:
         assert "pk_" in printed
         raw = [ln for ln in printed.splitlines() if "pk_" in ln][0].strip().split()[-1]
         assert models.ApiKey.hash_key(raw) == key.key_hash
+
+
+# ─────────────────── wave-87b: legacy column removal ───────────────────────
+
+
+class TestW87bLegacyColumnRemoved:
+    """[wave-87b] hard cutover — the wave-86 ``ApiKey.admin_read`` column is
+    REMOVED (migration 0061 RemoveField) and the all_users gate collapses to
+    ONE leg (owner is_superuser). These pins fail RED on the pre-cutover
+    tree and guard against the column ever silently returning."""
+
+    def test_migration_0061_removes_the_field(self):
+        import re
+
+        path = os.path.join(
+            ROOT, "webapp", "scraper", "migrations",
+            "0061_remove_apikey_admin_read.py",
+        )
+        assert os.path.exists(path), "0061_remove_apikey_admin_read.py missing"
+        with open(path) as fh:
+            src = fh.read()
+        assert re.search(
+            r"RemoveField\(\s*model_name=[\"']apikey[\"'],\s*name=[\"']admin_read[\"']",
+            src,
+        ), "0061 must RemoveField apikey.admin_read"
+
+    def test_model_has_no_admin_read_attribute(self):
+        from scraper import models
+
+        assert not hasattr(models.ApiKey, "admin_read"), (
+            "ApiKey.admin_read must be gone — cross-user reads derive from "
+            "the owner's role only (wave-87b hard cutover)"
+        )
 
 
 if __name__ == "__main__":

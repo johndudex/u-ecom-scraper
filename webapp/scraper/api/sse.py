@@ -141,10 +141,10 @@ def job_events_sse(request, job_id: int):
 
     # ── [wave-86] ?all_users gate — same grammar as _wants_all_users ──
     # Absent/falsy = treated absent (byte-identical today); unknown → 422;
-    # truthy without admin powers → 403. [wave-87 two-tier] admin powers
-    # = the authenticated user is a superuser (stream tokens have no key
-    # object; header-key path) OR a legacy admin_read grant on the key.
-    # Admin powers + truthy drop the tenant filter below.
+    # truthy without admin powers → 403. [wave-87b] admin powers = the
+    # authenticated user is a superuser — ONE leg (the wave-87 legacy
+    # admin_read grant on the key went away with its column, migration
+    # 0061). Admin powers + truthy drop the tenant filter below.
     all_users = False
     raw_all = (request.GET.get("all_users") or "").strip().lower()
     if raw_all:
@@ -156,10 +156,7 @@ def job_events_sse(request, job_id: int):
             )
             return JsonResponse(e.body(), status=e.status)
         if raw_all in _ALL_USERS_TRUTHY:
-            if not (
-                getattr(api_user, "is_superuser", False)
-                or (_key is not None and getattr(_key, "admin_read", False))
-            ):
+            if not getattr(api_user, "is_superuser", False):
                 e = errors.forbidden("all_users requires an admin-read key.")
                 return JsonResponse(e.body(), status=e.status)
             all_users = True

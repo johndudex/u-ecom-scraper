@@ -644,9 +644,8 @@ class ApiKey(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     last_used_at = models.DateTimeField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
-    # [wave-86] Admin-read scope: allows cross-user READ views via the
-    # all_users param. Granted in Django admin only.
-    admin_read = models.BooleanField(default=False)
+    # [wave-87b] the wave-86 admin_read flag is REMOVED (migration 0061):
+    # cross-user reads derive from the OWNER's superuser role only.
 
     def __str__(self):
         return f"{self.prefix}… ({self.user.username})"

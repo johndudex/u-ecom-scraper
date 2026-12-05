@@ -282,17 +282,13 @@ from .models import ApiKey, EventOutbox, JobCallback  # noqa: E402
 
 @admin.register(ApiKey)
 class ApiKeyAdmin(admin.ModelAdmin):
-    list_display = ("prefix", "user", "label", "admin_read", "created_at", "last_used_at", "revoked_at", "is_active")
+    # [wave-87b] the legacy admin_read column is REMOVED (migration 0061) —
+    # it is gone from display, filters and the form alike; cross-user reads
+    # derive from the key owner's superuser role.
+    list_display = ("prefix", "user", "label", "created_at", "last_used_at", "revoked_at", "is_active")
     search_fields = ("prefix", "user__username", "label")
-    list_filter = ("revoked_at", "admin_read")
+    list_filter = ("revoked_at",)
     readonly_fields = ("key_hash", "created_at", "last_used_at")
-
-    def get_exclude(self, request, obj=None):
-        # [wave-87] admin_read is legacy: cross-user reads now derive from
-        # owner.is_superuser (OR this legacy grant for pre-wave keys). The
-        # column stays for transition display, but is no longer a decision
-        # anyone makes on the form.
-        return ["admin_read"]
 
     @admin.display(boolean=True, description="Active")
     def is_active(self, obj):

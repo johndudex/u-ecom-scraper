@@ -3,8 +3,9 @@
 Locks:
 - creates user + key together, prints the RAW key exactly once
 - idempotent-ish: --rotate revokes the old key and issues a new one
-- [wave-87] superuser accounts are ALLOWED (two-tier: admin-owned keys are
-  admin-read by design) — see tests/test_wave87_perm_simplification.py S16
+- [wave-87] superuser accounts are ALLOWED (two-tier: admin-owned keys get
+  cross-user reads from the owner's role) — see
+  tests/test_wave87_perm_simplification.py S16
 """
 from __future__ import annotations
 

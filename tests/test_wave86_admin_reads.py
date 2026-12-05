@@ -1,22 +1,24 @@
 """Wave 86: admin cross-user READ access on the partner API (workstream A).
 
-Source: user decision — an ``ApiKey.admin_read`` scope (Django admin grant
-only) lets a key read OTHER users' jobs/sites via an explicit ``all_users``
-query param on the 9 GET surfaces. Without the param every surface is
-byte-identical to today (the no-oracle 404 stands); with the param and no
-admin-read scope the answer is an explicit 403 (param present+truthy is the
-one sanctioned departure from no-oracle). Mutating routes NEVER widen.
+[wave-87b RE-TARGET] the grant is the key OWNER'S ROLE: a key whose owner
+is a superuser reads OTHER users' jobs/sites via an explicit ``all_users``
+query param on the 9 GET surfaces. (Wave 86 shipped this as an
+``ApiKey.admin_read`` flag; the wave-87 two-tier derived the grant from the
+owner role, and wave-87b removed the legacy column outright — migration
+0061.) Without the param every surface is byte-identical to today (the
+no-oracle 404 stands); with the param and a non-admin key the answer is an
+explicit 403 (param present+truthy is the one sanctioned departure from
+no-oracle). Mutating routes NEVER widen.
 
 Param grammar (closed sets, case-insensitive):
-  truthy  {"1","true","yes","on"}   → widen (admin-read keys only)
+  truthy  {"1","true","yes","on"}   → widen (admin-owned keys only)
   falsy   {"0","false","no",""}     → treated as ABSENT (never 403)
   unknown                            → 422 invalid_request
 
-RED-FIRST NOTE: written BEFORE the implementation — ApiKey has no
-``admin_read``, the views have no ``all_users`` handling, and SSE has no
-gate. Assertions target behavior that does not exist yet; imports are LAZY
-inside tests so RED means assertion failures, never a collection error.
-Guardian runs RED → GREEN verification (this implementer never runs pytest).
+RED-FIRST NOTE (historical, wave 86): written BEFORE the implementation —
+the views had no ``all_users`` handling and SSE had no gate. Assertions
+target behavior that does not exist yet; imports are LAZY inside tests so
+RED means assertion failures, never a collection error.
 
 Run (NEXT PHASE ONLY — never concurrently with the full gate):
 docker compose exec -T django bash -c 'cd /app/webapp && python -m pytest ../tests/test_wave86_admin_reads.py -q'
@@ -63,11 +65,11 @@ def _partner(db, username="_t_w86", admin=False):
 
     from scraper import models
 
-    u = User.objects.create_user(username=username, password="x")
+    # [wave-87b] admin = the OWNER is a superuser (the legacy flag is gone).
+    u = User.objects.create_user(username=username, password="x", is_superuser=admin)
     raw = "pk_test_" + os.urandom(16).hex()
     models.ApiKey.objects.create(
         user=u, prefix=raw[:8], key_hash=models.ApiKey.hash_key(raw),
-        admin_read=admin,
     )
     return u, raw
 
@@ -239,7 +241,7 @@ class TestAllUsersWithoutFlag:
         ]
     )
     def test_all_users_without_flag_is_403_forbidden(self, db, surface):
-        """Param present + truthy + key WITHOUT admin_read → the explicit
+        """Param present + truthy + NON-admin key → the explicit
         403 (the one sanctioned departure from no-oracle) on all 9 surfaces."""
         me, raw = _partner(db)
         other = _partner(db, "_t_w86_other")
@@ -258,7 +260,7 @@ class TestAllUsersWithoutFlag:
 
 class TestParamGrammar:
     def test_all_users_truthy_falsy_unknown(self, db):
-        """truthy widens (admin key); every falsy value behaves as ABSENT
+        """truthy widens (admin-owned key); every falsy value behaves as ABSENT
         (byte-identical, NEVER 403); unknown → 422 invalid_request."""
         me, raw = _partner(db, admin=True)
         other = _partner(db, "_t_w86_other")
@@ -332,7 +334,7 @@ class TestAdminCrossUser:
 
 class TestMutatingRoutesIgnoreParam:
     def test_all_users_ignored_on_mutating_routes(self, db):
-        """admin key + all_users=1 on cancel/restart/patch_callback/
+        """admin-owned key + all_users=1 on cancel/restart/patch_callback/
         patch_extractor/archive against a FOREIGN target → still 404
         not_found (the param is ignored — mutating routes never widen)."""
         me, raw = _partner(db, admin=True)
@@ -387,8 +389,8 @@ class TestMutatingRoutesIgnoreParam:
 class TestAdminCrossUserArtifacts:
     def test_admin_cross_user_artifacts(self, db):
         """sample / output / download (streaming) / scraper-code cross-user
-        with admin_read + all_users → 200 (artifact keys derive from the
-        job's own fields, so the stream is THAT job's file)."""
+        with an admin-owned key + all_users → 200 (artifact keys derive from
+        the job's own fields, so the stream is THAT job's file)."""
         from unittest.mock import patch
 
         me, raw = _partner(db, admin=True)
@@ -483,8 +485,9 @@ class TestWritePathUnaffected:
 class TestSseAllUsersGate:
     def test_sse_all_users_gate(self, db):
         """GET /api/v1/jobs/{id}/events: same grammar — non-admin + truthy
-        → 403 forbidden envelope; admin_read + truthy widens the tenant
-        filter (foreign job streams); absent/falsy = today (404 foreign)."""
+        → 403 forbidden envelope; an admin-owned key + truthy widens the
+        tenant filter (foreign job streams); absent/falsy = today (404
+        foreign)."""
         me, raw = _partner(db)
         admin_u, admin_raw = _partner(db, "_t_w86_admin", admin=True)
         other = _partner(db, "_t_w86_other")
@@ -515,8 +518,9 @@ class TestSseAllUsersGate:
         assert body["code"] == UNKNOWN_BODY["code"]
         assert body["message"] == UNKNOWN_BODY["message"]
 
-        # admin_read + truthy → tenancy widened (foreign job streams; the
-        # stream response itself is enough — no generator iteration needed).
+        # admin-owned key + truthy → tenancy widened (foreign job streams;
+        # the stream response itself is enough — no generator iteration
+        # needed).
         # The global stream budget is a redis counter (sse:open:global,
         # budget 1) taken at stream start and released on generator close —
         # a non-iterated response never releases, so clear it before the
@@ -530,7 +534,7 @@ class TestSseAllUsersGate:
         assert r.status_code == 200, r.content
         assert r["Content-Type"] == "text/event-stream"
 
-        # admin_read WITHOUT the param stays tenant-scoped → 404
+        # admin-owned key WITHOUT the param stays tenant-scoped → 404
         r = job_events_sse(
             _get(admin_raw, f"/api/v1/jobs/{foreign.id}/events"), foreign.id
         )

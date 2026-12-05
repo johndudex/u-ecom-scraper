@@ -8,8 +8,9 @@ resolve_api_key() enforces the full auth-state machine:
 [wave-87 two-tier] Admin-owned keys are ALLOWED and admin-read by design:
 the old "superusers may not hold API keys" 403 is deleted — a superuser's
 key authenticates, and the ``all_users`` gate (views._wants_all_users)
-derives cross-user reads from the owner's role OR a legacy admin_read
-grant. Non-admin keys behave exactly as before.
+derives cross-user reads from the owner's role alone ([wave-87b] the
+legacy admin_read grant went away with its column, migration 0061).
+Non-admin keys behave exactly as before.
 Success returns (user, api_key); the view's job ownership checks do the rest
 (cross-tenant job reads are 404 via _api_get_job, never 403).
 """

@@ -204,8 +204,9 @@ class TestAuth:
         assert e.value.status == 403
 
     def test_superuser_key_allowed(self, db):
-        # [wave-87] two-tier: an admin-owned key AUTHENTICATES (admin-read
-        # by design) — the old code-level superuser mandate is gone.
+        # [wave-87] two-tier: an admin-owned key AUTHENTICATES (cross-user
+        # reads by the owner's role) — the old code-level superuser mandate
+        # is gone.
         su = User.objects.create_user(username="_t_su", password="x", is_superuser=True)
         raw = "pk_test_" + os.urandom(8).hex()
         key = models.ApiKey.objects.create(
