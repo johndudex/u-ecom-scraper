@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from scraper.models import (
@@ -347,6 +347,84 @@ class TestHourlyHealth(TestCase):
         assert any(el.get("color") == "Attention" for el in content["body"]), (
             "a down service must turn the card red"
         )
+
+    def _patch_all(self, status="up", detail="OK"):
+        up = {"status": status, "latency_ms": 1, "detail": detail}
+        return [
+            patch("scraper.views._check_db", return_value=up),
+            patch("scraper.views._check_redis", return_value=up),
+            patch("scraper.views._check_celery_worker", return_value=up),
+            patch("scraper.views._check_celery_beat", return_value=up),
+            patch("scraper.views._check_browser_service", return_value=up),
+            patch("scraper.views._check_file_master", return_value=up),
+            patch("scraper.views._check_mcp_service", return_value=up),
+            patch(
+                "scraper.views._check_queue",
+                return_value={
+                    "status": "up",
+                    "latency_ms": 1,
+                    "gauges": {"celery_queue_depth": 0},
+                },
+            ),
+            patch(
+                "scraper.views._check_maintenance_lock",
+                return_value={"status": "up", "latency_ms": 0, "detail": "off"},
+            ),
+        ]
+
+    @override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})
+    def test_steady_state_green_sends_nothing(self):
+        """[wave-90] quiet-unless-bad: an all-green tick sends NO card."""
+        _webhook(name="hook", notify_health=True)
+        from django.core.cache import cache
+
+        cache.clear()
+        from contextlib import ExitStack
+
+        from scraper.tasks import teams_hourly_health
+
+        with ExitStack() as st:
+            for p_ in self._patch_all():
+                st.enter_context(p_)
+            with patch("scraper.tasks.teams_send_card") as send_task:
+                teams_hourly_health()
+        send_task.delay.assert_not_called()
+
+    @override_settings(CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}})
+    def test_bad_then_recovery_then_silence(self):
+        """[wave-90] one alert while bad, ONE recovery card on the bad→good
+        transition, silence after — the standard ops cadence."""
+        _webhook(name="hook2", notify_health=True)
+        from django.core.cache import cache
+
+        cache.clear()
+        from contextlib import ExitStack
+
+        from scraper.tasks import teams_hourly_health
+
+        with ExitStack() as st:
+            for p_ in self._patch_all(status="down", detail="boom"):
+                st.enter_context(p_)
+            with patch("scraper.tasks.teams_send_card") as send_task:
+                teams_hourly_health()
+        self.assertEqual(send_task.delay.call_count, 1)  # the alert
+
+        with ExitStack() as st:
+            for p_ in self._patch_all():
+                st.enter_context(p_)
+            with patch("scraper.tasks.teams_send_card") as send_task:
+                teams_hourly_health()
+        self.assertEqual(send_task.delay.call_count, 1)  # the recovery card
+        envelope = send_task.delay.call_args.kwargs["envelope"]
+        title = envelope["attachments"][0]["content"]["body"][0]["text"]
+        self.assertIn("recovered", title)
+
+        with ExitStack() as st:
+            for p_ in self._patch_all():
+                st.enter_context(p_)
+            with patch("scraper.tasks.teams_send_card") as send_task:
+                teams_hourly_health()
+        send_task.delay.assert_not_called()  # steady green: silence
 
 
 class TestBeatAndRouting(TestCase):

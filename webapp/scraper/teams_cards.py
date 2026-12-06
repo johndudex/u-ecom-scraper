@@ -136,9 +136,10 @@ def digest_card(*, stats: dict, window_label: str) -> dict:
     return _card(body)
 
 
-def health_card(*, services: dict, generated_at: str) -> dict:
-    """The hourly health card — one fact per /api/health/ service check,
-    the queue gauges, and the maintenance lock state."""
+def health_card(*, services: dict, generated_at: str, recovered: bool = False) -> dict:
+    """The hourly health card — alert-only since wave-90 (sent when a service
+    is off-green, plus ONE card on the bad→good transition). One fact per
+    /api/health/ service check, the queue gauges, and the maintenance state."""
     facts: list[tuple[str, str]] = []
     any_down = False
     queue_gauges = {}
@@ -162,10 +163,15 @@ def health_card(*, services: dict, generated_at: str) -> dict:
         facts.append(("Queue depth", str(depth)))
     if oldest is not None:
         facts.append(("Oldest pending", f"{oldest}s"))
-    accent = "Attention" if any_down else None
+    if recovered:
+        accent = "Good"
+        title = f"Health recovered — {generated_at}"
+    else:
+        accent = "Attention" if any_down else None
+        title = f"Hourly health — {generated_at}"
     return _card(
         [
-            _title(f"Hourly health — {generated_at}", accent),
+            _title(title, accent),
             _facts(facts),
         ]
     )

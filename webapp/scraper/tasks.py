@@ -8610,19 +8610,45 @@ def teams_daily_digest(webhook_ids: list[int] | None = None) -> None:
         )
 
 
+HEALTH_QUIET_CACHE_KEY = "teams:health:prev_bad"
+
+
 @shared_task
 def teams_hourly_health() -> None:
-    """[wave-89] Hourly health card: calls the /api/health/ CHECK FUNCTIONS
-    in-process (never HTTP-to-self; run_health_checks builds its dict at call
-    time). Green/red per service + queue gauges + maintenance lock state."""
+    """[wave-89/90] Hourly health check — QUIET UNLESS BAD (owner ask
+    2026-12-06: hourly green cards are noise). The checks still run every
+    tick; a card is sent ONLY when something is not as expected (any service
+    not "up", or the queue firing alerts). One green card is sent on the
+    bad→good TRANSITION ("recovered") so nobody is left wondering whether
+    the alert cleared; steady-state green sends nothing at all. The
+    transition bit lives in the Redis cache (best-effort: a lost bit costs
+    either one redundant recovery card or one missed recovery card — never
+    a missed ALERT)."""
+    from django.core.cache import cache
+
     from .models import TeamsWebhook
     from .teams_cards import health_card
     from .views import run_health_checks
 
     services = run_health_checks()
+    bad = any(
+        (check or {}).get("status") not in (None, "up")
+        for name, check in services.items()
+        if name != "maintenance_lock"
+    ) or (services.get("queue", {}) or {}).get("alerts")
+    was_bad = cache.get(HEALTH_QUIET_CACHE_KEY) is True
+    if not bad:
+        cache.set(HEALTH_QUIET_CACHE_KEY, False, 3600)
+        if not was_bad:
+            return  # steady-state green: silence
+        recovered = True
+    else:
+        cache.set(HEALTH_QUIET_CACHE_KEY, True, 3600)
+        recovered = False
     envelope = health_card(
         services=services,
         generated_at=timezone.localtime().strftime("%Y-%m-%d %H:%M %Z"),
+        recovered=recovered,
     )
     for webhook in TeamsWebhook.objects.filter(
         enabled=True, notify_health=True
