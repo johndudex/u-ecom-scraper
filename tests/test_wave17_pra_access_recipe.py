@@ -259,13 +259,23 @@ class TestProbeRungSettle:
 
     def test_challenge_settle_present_in_both_browser_rungs(self):
         """Both playwright and cloak rungs read through the settle (the flat
-        2s snapshot was shared)."""
+        2s snapshot was shared).
+
+        [wave-92] the settle core moved into the shared
+        ``_browser_fetch_on_page`` sustain core — both rungs must go through
+        it, so EVERY fetch (initial + sustained refetches) reads via the
+        settle."""
         src = open(PROBE_PATH, encoding="utf-8").read()
+        m = re.search(r"^def _browser_fetch_on_page\(.*?(?=^def )", src, re.M | re.S)
+        assert m, "_browser_fetch_on_page not found"
+        assert "_settle_past_challenge(page)" in m.group(0), (
+            "shared browser core must read content via _settle_past_challenge"
+        )
         for fn in ("_try_playwright", "_try_cloak"):
             m = re.search(rf"^def {fn}\(.*?(?=^def )", src, re.M | re.S)
             assert m, f"{fn} not found"
-            assert "_settle_past_challenge(page)" in m.group(0), (
-                f"{fn} must read content via _settle_past_challenge"
+            assert "_browser_fetch_on_page(" in m.group(0), (
+                f"{fn} must read content via the shared settle core"
             )
 
 

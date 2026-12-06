@@ -224,6 +224,13 @@ class TestUcRungLadder:
 
 class TestTryUcResidential:
     def test_try_uc_returns_cloak_shaped_result(self, monkeypatch):
+        # [wave-92] Belt-and-braces kill switch (plan §5.1): the CLEAN_HTML
+        # success half below stays a 1-session key-shape pin instead of
+        # sustaining to 3 SB sessions. The PX_HTML half in this same method
+        # (and test_try_uc_single_session's session pin) fail the initial
+        # gate, so sustain never engages there either way; the new
+        # session-per-fetch model is wave-92's S5 surface.
+        monkeypatch.setenv(probe.SUSTAIN_ENV, "0")
         _arm_uc_rung(monkeypatch, CLEAN_HTML)
         result = probe._try_uc_residential(
             "https://example.com/p/1", "residential", timeout=60

@@ -179,6 +179,16 @@ class TestCountItemLinks:
 
 
 class TestRungsReportItemLinkCount:
+    @pytest.fixture(autouse=True)
+    def _single_shot_only(self, monkeypatch):
+        """[wave-92] Belt-and-braces kill switch (plan §5.2): these pins
+        assert the item_link_count VERDICT, not the sustain seam — no
+        assertion here counts transport-seam calls (verified), so keep them
+        single-shot instead of paying the real inter-fetch sleeps and to
+        stay a pin for the single-shot dict shape. Sustain behavior itself
+        is wave-92's S1/S9 surface."""
+        monkeypatch.setenv(probe.SUSTAIN_ENV, "0")
+
     def test_direct_http_success_carries_count(self, monkeypatch):
         monkeypatch.setattr(
             "httpx.Client", lambda **kw: _Client(200, ASTRO_SHELL_HTML)

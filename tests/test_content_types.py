@@ -416,9 +416,22 @@ class TestNodeFunctions:
         msg = build_site_analyzer_message(state)
         assert len(msg) == 1
 
-    def test_build_product_analyzer_message_with_ct(self):
+    def test_build_product_analyzer_message_with_ct(self, monkeypatch):
         from agents.subagents import build_product_analyzer_message
         from src.content_types import get_content_type
+
+        # [wave-92] the builder's Heavy-SPA persist-arm calls the LIVE
+        # browser_service /render for the sample URL; on an unrenderable URL
+        # (test.com) the render ladder walks to its 120s wall PER content type
+        # — 5 iterations ≈ 600s, a guaranteed pytest-timeout kill (wave-91's
+        # uc rung lengthened the walk past the wall). The network seam is not
+        # what this test verifies — per-content-type message assembly is.
+        # Mock the seam (as-if the render yielded no parsed data).
+        import agents.subagents as _subagents_mod
+
+        monkeypatch.setattr(
+            _subagents_mod, "_fetch_rendered_jsonld", lambda *a, **k: ""
+        )
 
         for ct_name in [
             "product",

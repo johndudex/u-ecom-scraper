@@ -124,6 +124,12 @@ class TestT33_4LaunchPidAndHooks:
         assert ctx.root_pid == 424242
 
     def test_try_playwright_invokes_launch_hook(self, probe, monkeypatch):
+        # [wave-92] Belt-and-braces kill switch (plan §5.3): this pin asserts
+        # the launch hook + root pid, not the sustain seam (no goto-count
+        # assertions exist here — verified). Today the short settle stub
+        # already fails the rung's byte floor so sustain cannot engage; the
+        # switch keeps the test single-shot regardless of stub content.
+        monkeypatch.setenv(probe.SUSTAIN_ENV, "0")
         seen = []
         fake_browser = types.SimpleNamespace(
             new_page=lambda: _FakePage(),
