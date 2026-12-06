@@ -2504,6 +2504,11 @@ BEAT_MIN_GRACE_SECONDS = 60.0
 # An entry whose schedule cannot be read falls back to the legacy fixed
 # threshold rather than silently reading fresh forever.
 BEAT_FALLBACK_PERIOD_SECONDS = 300.0
+# [wave-90] django_celery_beat's DatabaseScheduler.sync_every (180s default):
+# the DB last_run_at lags the scheduler's in-memory state by up to this much,
+# so the check's grace must absorb one sync period or healthy fast-period
+# tasks read as stale forever. Keep in sync with CELERY_BEAT_SYNC_EVERY.
+BEAT_SCHEDULER_SYNC_LAG_SECONDS = 180.0
 
 
 def _beat_age_text(seconds: float) -> str:
@@ -2570,8 +2575,14 @@ def _check_celery_beat():
                 period = _beat_period_seconds(task.schedule, task.last_run_at)
             except Exception:
                 period = BEAT_FALLBACK_PERIOD_SECONDS
-            grace = max(
-                period * BEAT_STALE_GRACE_MULTIPLIER, BEAT_MIN_GRACE_SECONDS
+            # [wave-90] DatabaseScheduler.sync_every defaults to 180s: the DB
+            # last_run_at lags the scheduler's in-memory state by up to that,
+            # so a HEALTHY fast-period task can show minutes of DB staleness
+            # (2026-12-06 prod: beat sent every 30s, DB said 2-3min, hourly
+            # card flagged degraded forever). Grace absorbs one sync period.
+            grace = (
+                max(period * BEAT_STALE_GRACE_MULTIPLIER, BEAT_MIN_GRACE_SECONDS)
+                + BEAT_SCHEDULER_SYNC_LAG_SECONDS
             )
             if age > grace:
                 stale.append(

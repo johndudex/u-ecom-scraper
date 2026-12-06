@@ -121,6 +121,11 @@ CELERY_RESULT_BACKEND = REDIS_URL
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
+# [wave-90] DatabaseScheduler syncs last_run_at to the DB every beat_sync_every
+# seconds (default 180). 30s keeps the DB within one fastest-period tick so the
+# beat health check reads near-real-time staleness (the check's grace also
+# absorbs the lag — views.BEAT_SCHEDULER_SYNC_LAG_SECONDS — belt and braces).
+CELERY_BEAT_SYNC_EVERY = 30
 CELERY_TIMEZONE = "UTC"
 CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
 # Explicit (Celery 5.0+ defaults True; make it loud so a future version flip

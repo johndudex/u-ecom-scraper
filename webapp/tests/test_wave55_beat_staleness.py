@@ -91,7 +91,8 @@ class TestPerEntryStaleness:
         assert _check_celery_beat()["status"] == "up"
 
     def test_just_past_three_periods_flags(self):
-        period, grace = 600, 3 * 600
+        # [wave-90] grace = 3×period + scheduler sync lag (180s)
+        period, grace = 600, 3 * 600 + 180
         _task("cleanup-stuck-jobs", period, grace + 5)
         assert _check_celery_beat()["status"] == "degraded"
 
@@ -311,3 +312,25 @@ class TestCrontabPeriodIsThePeriod:
 
         assert result["status"] == "degraded", result
         assert dead.name in result["detail"], result
+
+
+class TestSchedulerSyncLag:
+    def test_sync_lag_is_not_staleness(self):
+        """[wave-90] DatabaseScheduler.sync_every defaults to 180s: the DB
+        last_run_at lags the scheduler's in-memory state by up to that, so a
+        HEALTHY 30s task shows 2-3min of DB staleness (the 2026-12-06 prod
+        shape: beat sent every 30s per its own log, DB row said 2-3min, the
+        check flagged it degraded every hour). Sync lag must not read as
+        staleness — grace absorbs one sync period."""
+        _task("dispatch-pending-callbacks", 30, 100)  # past 3×period grace
+        assert _check_celery_beat()["status"] == "up"
+
+    def test_true_death_still_flags_past_sync_lag(self):
+        _task("dispatch-pending-callbacks", 30, 400)  # dead well past grace+lag
+        result = _check_celery_beat()
+        assert result["status"] == "degraded", result
+        assert "dispatch-pending-callbacks" in result["detail"]
+
+    def test_beat_sync_every_pinned(self):
+        import config.settings as cfg
+        assert getattr(cfg, "CELERY_BEAT_SYNC_EVERY", None) == 30
