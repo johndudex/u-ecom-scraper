@@ -1,3 +1,4 @@
+import contextvars
 import json
 import logging
 import os
@@ -111,6 +112,408 @@ FINGERPRINT_STEP_ENV = "SCRAPER_PROBE_FINGERPRINT_STEP"
 
 def fingerprint_step_enabled() -> bool:
     return os.environ.get(FINGERPRINT_STEP_ENV, "1").strip().lower() != "0"
+
+
+# ── [wave-92] sustained-fetch verification (verify-on-success-only) ────────
+# A probe tier may only be declared GOOD (become ``method_that_worked``
+# upstream) if it SUSTAINS: the same URL fetched N× consecutively (default 3,
+# incl. the initial), each fetch passing the rung's OWN existing single-shot
+# success predicate — NO new detector anywhere (the i18n false-positive
+# guard: this loop only re-applies what each rung's gate already applies).
+# PX-class sites serve the first request and block sustained crawling, so a
+# single-shot success can LIE (job 2425: ``fingerprint_chrome_none`` probed
+# SUCCEEDED → strategy ``http_requests`` → extraction 0/156; job 2427 lied
+# one rung higher on ``fingerprint_chrome_residential``).
+#
+# Cost discipline: verify-on-success-only — a rung failing its initial gate
+# pays ZERO extra fetches (most rungs 403 immediately; the loop is entered
+# only after the rung's own gate PASSED). Kill switch
+# ``SCRAPER_PROBE_SUSTAIN=0`` restores single-shot behavior byte for byte:
+# no extra fetches, no sleeps, no new dict keys anywhere.
+#
+# The verdict's strength is bounded by its session model (stated, not
+# oversold): direct_http/fingerprint proxy tiers fetch from N independent
+# exit IPs; the none-tier rungs share one egress IP; playwright/cloak reuse
+# ONE browser ctx for N gotos (the crawl model of the generated navigation
+# scrapers); uc opens N COLD SB sessions (W91-11 forbids an in-session
+# second uc_open) — "3 cold sessions each got one page" does not prove one
+# session gets N pages (documented, owner-accepted residual risk). Same-URL
+# tolerance is necessary-not-sufficient for crawl tolerance, and CDN edge
+# caches can serve refetches without touching origin.
+SUSTAIN_ENV = "SCRAPER_PROBE_SUSTAIN"
+SUSTAIN_N_ENV = "SCRAPER_PROBE_SUSTAIN_N"
+SUSTAIN_DELAY_ENV = "SCRAPER_PROBE_SUSTAIN_DELAY_S"
+SUSTAIN_BUDGET_ENV = "SCRAPER_PROBE_SUSTAIN_BUDGET_S"
+
+# Wall-clock cap for the whole sustain phase when no caller budget is known.
+# Sits below every known binding wall for the three probe endpoints (their
+# server deadlines are request.timeout+30/+60 with request.timeout ≥ 90 in
+# the django-ladder shapes); the /navigate uc arm wraps its own budget, so
+# this fallback only serves genuinely unknown callers.
+_SUSTAIN_NO_CALLER_BUDGET_FALLBACK_S = 85.0
+# Subtracted from the caller budget: absorbs serialization + response
+# transport + clock skew (plan §3b budget safety).
+_SUSTAIN_BUDGET_MARGIN_S = 10.0
+# A sustain phase left with less than this cannot fit even one refetch —
+# floored honestly at LOOP ENTRY (see _sustained_verify), never short-
+# circuited to the single-shot success dict.
+_SUSTAIN_MIN_REFETCH_S = 2.0
+_SUSTAIN_MAX_N = 5
+_SUSTAIN_MAX_DELAY_S = 30.0
+# Measured-block status set — the same "measured block only" spirit as
+# graph.py _BLOCK_STATUS_CODES/_is_block_signature: a probe failure is not a
+# measured block; these five are.
+_SUSTAIN_BLOCK_STATUS_CODES = (401, 403, 407, 429, 503)
+# Refetch 404/410 → the page WENT MISSING mid-sequence (geo-wall class). The
+# django terminal not_found gate reads the TOP-LEVEL status_code, so the
+# failure dict scrubs it (§3c) — the django gate itself stays untouched.
+_SUSTAIN_NOT_FOUND_CODES = (404, 410)
+# The sustained_fail_reason vocabulary (§3c class map).
+SUSTAIN_FAIL_REASONS = (
+    "", "blocked", "transport", "budget", "capacity", "status",
+    "refetch_not_found",
+)
+
+# Caller budget for the sustain phase, set INSIDE the executor worker by the
+# server endpoints that reach the _try_* rungs (server._run_with_sustain_
+# budget). Default 0 = unknown caller → the 85s hard fallback. loop.run_in_
+# executor does NOT propagate the caller's context into the worker thread,
+# and the PROBE/NAVIGATE executor threads are long-lived and pooled, so
+# every setter MUST token-reset in a finally (a leaked budget would flow
+# into the NEXT request that pooled thread runs).
+sustain_caller_budget_s: contextvars.ContextVar = contextvars.ContextVar(
+    "sustain_caller_budget_s", default=0.0
+)
+
+
+def sustained_probe_enabled() -> bool:
+    """Kill switch for the whole sustain phase. Mirrors
+    ``fingerprint_step_enabled()`` — call-time read, flip in Railway env
+    without redeploy. "0" → single-shot behavior byte-identical to today."""
+    return os.environ.get(SUSTAIN_ENV, "1").strip().lower() != "0"
+
+
+def _sustain_count() -> int:
+    """TOTAL sustained fetches incl. the initial. Tolerant parse (_env_int
+    style); <2 means single-shot (the wiring treats it as off); clamped to
+    ≤5 (cost bound)."""
+    try:
+        n = int(os.environ.get(SUSTAIN_N_ENV, "") or 3)
+    except (TypeError, ValueError):
+        return 3
+    return max(1, min(_SUSTAIN_MAX_N, n))
+
+
+def _sustain_delay_s() -> float:
+    """Sleep between consecutive fetches. Float ≥0, clamped ≤30; malformed
+    → default 1.5."""
+    try:
+        d = float(os.environ.get(SUSTAIN_DELAY_ENV, "") or 1.5)
+    except (TypeError, ValueError):
+        return 1.5
+    return max(0.0, min(_SUSTAIN_MAX_DELAY_S, d))
+
+
+def _sustain_sleep(seconds: float) -> None:
+    """Indirection seam: tests record instead of stalling; never inline
+    time.sleep at the call sites."""
+    time.sleep(seconds)
+
+
+def _sustain_budget_s(caller_budget_s: float, elapsed_s: float) -> float:
+    """Wall-clock cap for the whole sustain phase (fetches 2..N + delays).
+
+    Auto (env unset/0/garbage) = DERIVED from the actual caller budget:
+    ``caller_budget − elapsed_since_rung_start − margin``, floored at 0.
+    ``elapsed_s`` is measured from BEFORE the initial fetch, so fetch 1's
+    cost is inside the subtraction — the auto cap is what remains for
+    fetches 2..N after the initial fetch has already been paid (the initial
+    fetch is covered by the formula, not forgotten by it). An explicit env
+    value can only TIGHTEN (clamped to the derived cap when a caller budget
+    is known; it can never exceed it); with no known caller budget the
+    explicit value is hard-capped at 85. A floored-or-insufficient cap
+    fails the tier honestly at LOOP ENTRY — it never short-circuits to the
+    single-shot success dict.
+    """
+    try:
+        explicit = float(os.environ.get(SUSTAIN_BUDGET_ENV, "") or 0.0)
+    except (TypeError, ValueError):
+        explicit = 0.0
+    if explicit < 0:
+        explicit = 0.0
+    if caller_budget_s and caller_budget_s > 0:
+        derived = max(
+            0.0,
+            float(caller_budget_s) - float(elapsed_s) - _SUSTAIN_BUDGET_MARGIN_S,
+        )
+        return min(explicit, derived) if explicit > 0 else derived
+    fallback = _SUSTAIN_NO_CALLER_BUDGET_FALLBACK_S
+    return min(explicit, fallback) if explicit > 0 else fallback
+
+
+def _sustain_failure_dict(
+    *,
+    reason: str,
+    statuses: list,
+    elapsed_s: list,
+    initial: dict,
+    observed: Optional[dict],
+    extras: Optional[dict] = None,
+    omit_status: bool = False,
+    error: str = "",
+    scrub_not_found: bool = False,
+    evaluate_akamai: bool = False,
+) -> dict:
+    """Build the mid-sustain FAILURE dict.
+
+    The ``_failure_result`` DICT SHAPE with per-class ``blocked`` — NOT the
+    helper verbatim (it hardcodes ``blocked=True``; a probe failure is not a
+    measured block). When a fetch observation exists, the failing fetch's
+    OWN dict is the base (right rung shape: uc's needs_uc/no-status_code,
+    fingerprint's profile, playwright/cloak's akamai flag); only synthesized
+    dicts (transport/budget/capacity — no observation) fall back to the bare
+    shape plus the rung's ``extras``.
+    """
+    if observed is not None:
+        out = dict(observed)
+        out["success"] = False
+        out["error"] = error or str(observed.get("error") or "")
+    else:
+        out = {
+            "success": False,
+            "method": initial.get("method", ""),
+            "proxy_tier": initial.get("proxy_tier", "none"),
+            "status_code": 0,
+            "title": "",
+            "body_length": 0,
+            "needs_browser": True,
+            "blocked": False,
+            "jsonld": [],
+            "meta": {},
+            "selector_results": {},
+            "error": error,
+        }
+        if extras:
+            out.update(extras)
+        if omit_status:
+            out.pop("status_code", None)
+    out["blocked"] = reason == "blocked"
+    if evaluate_akamai and out["blocked"]:
+        # Measured block: copy _detect_akamai evaluated on the FAILING fetch
+        # (the rung captured it via _capture_html_for_render on every fetch).
+        # Preserves today's same-tier bypass arm contract. The uc rung keeps
+        # its pinned D12 always-False — this flag is never forced for it.
+        out["needs_akamai_bypass"] = _detect_akamai(
+            _render_captured_html or "", int(out.get("status_code") or 0)
+        )
+    if scrub_not_found:
+        # TOP-LEVEL status scrub: the last observed non-404/410 status (the
+        # initial fetch's, typically 200; 0 if none). The django 404/410
+        # terminal gate reads THIS field — the gate is untouched; the server
+        # dict just stops advertising a mid-sustain 404 as the rung's status.
+        scrubbed = 0
+        for s in reversed(statuses):
+            if s not in _SUSTAIN_NOT_FOUND_CODES:
+                scrubbed = int(s)
+                break
+        if "status_code" in out or not omit_status:
+            out["status_code"] = scrubbed
+    out.update(
+        {
+            "sustained_verify": True,
+            "sustained_fetches": len(statuses),
+            "sustained_ok": False,
+            "sustained_fail_reason": reason,
+            "sustained_status_codes": list(statuses),
+            "sustained_fetch_elapsed_s": list(elapsed_s),
+        }
+    )
+    return out
+
+
+def _sustained_verify(
+    refetch,
+    *,
+    initial: dict,
+    initial_status: int,
+    initial_elapsed_s: float,
+    rung_started_mono: float,
+    rung_timeout: float,
+    classify_measured_block,
+    extras: Optional[dict] = None,
+    omit_status: bool = False,
+    none_reason: str = "transport",
+    akamai_on_block: bool = True,
+) -> dict:
+    """Shared sustain driver: fetch 2..N with the rung's OWN gate, verbatim,
+    per fetch (no new detector). Only called when the initial gate PASSED.
+
+    ``refetch(fetch_timeout)`` performs ONE transport-specific fetch and
+    returns the rung's own single-shot dict for it (its ``success`` key IS
+    the rung's gate verdict), returns None when the transport is
+    unavailable (classified as ``none_reason``: capacity for uc, transport
+    otherwise), or raises on a dead session/ctx (classified as transport,
+    or budget when the kill was the budget-derived per-fetch timeout).
+    Returns the dict the rung returns: the success dict (contents from the
+    LAST fetch — freshest) + observability fields, or the per-class failure
+    dict, or the LOOP-ENTRY budget failure with sustained_fetches=1 — never
+    the single-shot success dict unproven.
+    """
+    n = _sustain_count()
+    delay = _sustain_delay_s()
+    statuses = [int(initial_status or 0)]
+    elapsed_s = [round(float(initial_elapsed_s), 3)]
+    last = initial
+
+    # LOOP-ENTRY budget floor (§3c — exactly where the lie would return):
+    # an insufficient cap FAILS the tier honestly with only the initial
+    # fetch recorded. NEVER the single-shot success dict; NEVER
+    # success=True unproven. Reachable: advisory cloak goto45+settle ≈ 55s
+    # vs budget 60 → remaining −5; uc fetch 1 alone can exceed its timeout.
+    total_elapsed = time.monotonic() - rung_started_mono
+    phase_cap = _sustain_budget_s(
+        sustain_caller_budget_s.get() or 0.0, total_elapsed
+    )
+    if phase_cap <= 0 or phase_cap < delay + _SUSTAIN_MIN_REFETCH_S:
+        return _sustain_failure_dict(
+            reason="budget",
+            statuses=statuses,
+            elapsed_s=elapsed_s,
+            initial=initial,
+            observed=None,
+            extras=extras,
+            omit_status=omit_status,
+            error=(
+                f"sustain budget exhausted at loop entry "
+                f"(cap {phase_cap:.1f}s after {total_elapsed:.1f}s elapsed)"
+            ),
+        )
+
+    def _observed_failure(reason: str, observed: Optional[dict], error: str,
+                          scrub: bool = False, akamai: bool = False) -> dict:
+        return _sustain_failure_dict(
+            reason=reason,
+            statuses=statuses,
+            elapsed_s=elapsed_s,
+            initial=initial,
+            observed=observed,
+            extras=extras,
+            omit_status=omit_status,
+            error=error,
+            scrub_not_found=scrub,
+            evaluate_akamai=akamai,
+        )
+
+    loop_started = time.monotonic()
+    for i in range(2, n + 1):
+        phase_remaining = phase_cap - (time.monotonic() - loop_started)
+        if phase_remaining <= 0 or phase_remaining < delay + _SUSTAIN_MIN_REFETCH_S:
+            # Budget expiry mid-sequence: honest UNPROVEN ≠ GOOD.
+            return _observed_failure(
+                "budget",
+                None,
+                (
+                    f"sustain budget expired before fetch {i}/{n} "
+                    f"(remaining {phase_remaining:.1f}s of {phase_cap:.1f}s)"
+                ),
+            )
+        fetch_timeout = min(rung_timeout, phase_remaining)
+        _sustain_sleep(delay)
+        fetch_started = time.monotonic()
+        try:
+            observed = refetch(fetch_timeout)
+        except Exception as exc:
+            fetch_wall = time.monotonic() - fetch_started
+            elapsed_s.append(round(fetch_wall, 3))
+            statuses.append(0)
+            # A refetch KILLED BY its budget-derived per-fetch timeout is a
+            # budget class, not transport (the kill was the clock).
+            budget_killed = (
+                fetch_timeout < rung_timeout
+                and fetch_wall >= fetch_timeout * 0.98
+            )
+            reason = "budget" if budget_killed else "transport"
+            return _observed_failure(
+                reason,
+                None,
+                (
+                    f"refetch {i}/{n} failed: {type(exc).__name__}: "
+                    f"{str(exc)[:120]}"
+                ),
+            )
+        elapsed_s.append(round(time.monotonic() - fetch_started, 3))
+        if observed is None:
+            statuses.append(0)
+            # Same budget-kill discrimination for the None-returning
+            # transports (fingerprint/direct_http swallow transport errors
+            # into None — today's contract): a fetch-once that burned its
+            # whole budget-derived wall before dying is a budget death.
+            fetch_wall = time.monotonic() - fetch_started
+            budget_killed = (
+                fetch_timeout < rung_timeout
+                and fetch_wall >= fetch_timeout * 0.98
+            )
+            reason = "budget" if budget_killed else none_reason
+            return _observed_failure(
+                reason,
+                None,
+                f"refetch {i}/{n} returned no result ({reason})",
+            )
+        statuses.append(int(observed.get("status_code") or 0))
+        last = observed
+        if observed.get("success"):
+            continue
+        # The rung's own gate failed on fetch i — classify PER CLASS.
+        status = int(observed.get("status_code") or 0)
+        if status in _SUSTAIN_NOT_FOUND_CODES:
+            # 404/410 STATUS takes PRECEDENCE over the block classifier for
+            # refetches: styled/SPA 404 shells carry generic block-shaped
+            # substrings, and a mis-classified "blocked" 404 would re-open
+            # the django terminal not_found arm for geo-wall 404s (the
+            # job-1643 class). blocked=False; top-level status scrubbed.
+            return _observed_failure(
+                "refetch_not_found",
+                observed,
+                f"refetch {i}/{n}: URL went missing mid-sequence "
+                f"(HTTP {status})",
+                scrub=True,
+            )
+        captured = _render_captured_html or ""
+        measured = (
+            status in _SUSTAIN_BLOCK_STATUS_CODES
+            or bool(observed.get("blocked"))
+            or (
+                bool(captured)
+                and classify_measured_block(captured, status) is not None
+            )
+        )
+        if measured:
+            return _observed_failure(
+                "blocked",
+                observed,
+                f"refetch {i}/{n} measured block "
+                f"(status {status}, body {observed.get('body_length', 0)}B)",
+                akamai=akamai_on_block,
+            )
+        return _observed_failure(
+            "status",
+            observed,
+            f"refetch {i}/{n} rejected (non-block status {status})",
+        )
+
+    # ALL N PASS — success from the LAST fetch (freshest) + observability.
+    out = dict(last)
+    out.update(
+        {
+            "sustained_verify": True,
+            "sustained_fetches": len(statuses),
+            "sustained_ok": True,
+            "sustained_fail_reason": "",
+            "sustained_status_codes": list(statuses),
+            "sustained_fetch_elapsed_s": list(elapsed_s),
+        }
+    )
+    return out
 
 
 def _fingerprint_steps_for_tier(proxy_tier: str) -> list[tuple[str, str]]:
@@ -1350,7 +1753,11 @@ def _classify_uc_block(html: str) -> Optional[str]:
     return None
 
 
-def _try_direct_http(url: str, timeout: int = 15, proxy_tier: str = "none", country: Optional[str] = None) -> Optional[dict]:
+def _direct_http_fetch_once(
+    url: str, timeout: int = 15, proxy_tier: str = "none", country: Optional[str] = None
+) -> Optional[dict]:
+    """ONE direct-HTTP fetch + the rung's own gate → its own single-shot
+    dict (wave-92: the per-fetch unit of the sustain loop)."""
     try:
         import httpx
 
@@ -1463,6 +1870,42 @@ def _try_direct_http(url: str, timeout: int = 15, proxy_tier: str = "none", coun
         return None
 
 
+def _try_direct_http(url: str, timeout: int = 15, proxy_tier: str = "none", country: Optional[str] = None) -> Optional[dict]:
+    """Probe via plain HTTP — one fetch + [wave-92] sustained verification.
+
+    A GOOD declaration requires the rung to SUSTAIN: N total fetches (default
+    3 incl. the initial), each re-applying this rung's own single-shot gate
+    verbatim (2xx + >2000 bytes + not ``is_blocked(html[:5000])`` — no new
+    detector). Verify-on-success-only: a rung failing its initial gate pays
+    ZERO extra fetches. ``SCRAPER_PROBE_SUSTAIN=0`` → single-shot, byte for
+    byte today's behavior.
+    """
+    started = time.monotonic()
+    result = _direct_http_fetch_once(url, timeout=timeout, proxy_tier=proxy_tier, country=country)
+    if (
+        result is not None
+        and result.get("success")
+        and sustained_probe_enabled()
+        and _sustain_count() >= 2
+    ):
+        return _sustained_verify(
+            lambda fetch_timeout: _direct_http_fetch_once(
+                url, timeout=fetch_timeout, proxy_tier=proxy_tier, country=country
+            ),
+            initial=result,
+            initial_status=int(result.get("status_code") or 0),
+            initial_elapsed_s=time.monotonic() - started,
+            rung_started_mono=started,
+            rung_timeout=timeout,
+            # this rung's own block signal, verbatim (its gate IS
+            # is_blocked(html[:5000]) — nothing new here).
+            classify_measured_block=lambda html, status: (
+                "antibot" if is_blocked(html[:5000]) else None
+            ),
+        )
+    return result
+
+
 def _fingerprint_session(
     profile: str,
     proxy_url: Optional[str],
@@ -1487,28 +1930,18 @@ def _fingerprint_session(
     return curl_requests.Session(**kwargs)
 
 
-def _try_fingerprint(
+def _fingerprint_fetch_once(
     url: str,
     proxy_tier: str = "none",
     profile: str = "chrome",
     timeout: int = 20,
     country: Optional[str] = None,
 ) -> Optional[dict]:
-    """Probe via curl_cffi browser-TLS impersonation (HTTP client, NOT a browser).
+    """ONE curl_cffi fetch + the rung's own gate → its own single-shot dict
+    (wave-92: the per-fetch unit of the sustain loop).
 
-    Sits after the plain-HTTP step in each proxy tier (see
-    :func:`active_escalation_steps`). Deliberately a *profile sub-ladder*
-    rather than a single impersonate value — a fresh Session per profile, each
-    attempt individually guarded, so one raising profile (unknown alias, TLS
-    negotiation failure) returns instead of killing the step.
-
-    Success uses the same bar as the neighbouring steps: a real status plus
-    meaningful content (:func:`_classify_block` + the 2000-byte floor). A 200
-    whose body is a tiny challenge page is a FAIL here just as it is for
-    ``direct_http``.
-
-    Returns ``None`` only when the library itself is unavailable (the rung
-    then costs nothing); a fetched-but-rejected page returns
+    Returns ``None`` only when the library itself is unavailable or the
+    fetch raised (transport); a fetched-but-rejected page returns
     ``success=False`` so the escalation log records why the rung failed.
     """
     method_name = f"{FINGERPRINT_METHOD_PREFIX}{profile}_{proxy_tier}"
@@ -1604,6 +2037,63 @@ def _try_fingerprint(
         "error": f"fingerprint fetch rejected (block={block_class or 'unknown'})",
         "fingerprint_profile": profile,
     }
+
+
+def _try_fingerprint(
+    url: str,
+    proxy_tier: str = "none",
+    profile: str = "chrome",
+    timeout: int = 20,
+    country: Optional[str] = None,
+) -> Optional[dict]:
+    """Probe via curl_cffi browser-TLS impersonation (HTTP client, NOT a browser).
+
+    Sits after the plain-HTTP step in each proxy tier (see
+    :func:`active_escalation_steps`). Deliberately a *profile sub-ladder*
+    rather than a single impersonate value — a fresh Session per profile, each
+    attempt individually guarded, so one raising profile (unknown alias, TLS
+    negotiation failure) returns instead of killing the step.
+
+    Success uses the same bar as the neighbouring steps: a real status plus
+    meaningful content (:func:`_classify_block` + the 2000-byte floor). A 200
+    whose body is a tiny challenge page is a FAIL here just as it is for
+    ``direct_http``.
+
+    [wave-92] A GOOD declaration requires the rung to SUSTAIN: N total
+    fetches (default 3 incl. the initial), each re-applying this rung's own
+    structured classifier verbatim (``_classify_block`` + the 2000-byte
+    floor — the defect rungs fingerprint_chrome_none/residential are
+    precisely this class, jobs 2425/2427). Verify-on-success-only; the kill
+    switch restores single-shot byte for byte. The rung's single-shot dicts
+    deliberately carry NO ``needs_akamai_bypass``; the one exception is a
+    mid-sustain measured block, where the driver copies
+    ``_detect_akamai(failing fetch)`` per plan §3c.
+    """
+    started = time.monotonic()
+    result = _fingerprint_fetch_once(
+        url, proxy_tier, profile=profile, timeout=timeout, country=country
+    )
+    if (
+        result is not None
+        and result.get("success")
+        and sustained_probe_enabled()
+        and _sustain_count() >= 2
+    ):
+        return _sustained_verify(
+            lambda fetch_timeout: _fingerprint_fetch_once(
+                url, proxy_tier, profile=profile, timeout=fetch_timeout,
+                country=country,
+            ),
+            initial=result,
+            initial_status=int(result.get("status_code") or 0),
+            initial_elapsed_s=time.monotonic() - started,
+            rung_started_mono=started,
+            rung_timeout=timeout,
+            # the rung's OWN structured classifier, verbatim per fetch.
+            classify_measured_block=_classify_block,
+            extras={"fingerprint_profile": profile},
+        )
+    return result
 
 
 def _extract_body_text(html: str, limit: int = 1500) -> str:
@@ -1726,6 +2216,87 @@ def _safe_title(page) -> str:
     return ""
 
 
+def _browser_fetch_on_page(
+    ctx,
+    url: str,
+    timeout: float,
+    method_name: str,
+    proxy_tier: str,
+    needs_stealth: bool,
+) -> dict:
+    """ONE goto + settle + the browser rungs' OWN gate → their own
+    single-shot dict (wave-92: the per-fetch unit of the sustain loop — the
+    caller owns the ctx lifecycle; a dead ctx raises to the driver as a
+    transport failure). The initial fetch and every refetch run the exact
+    same code path. """
+    page = ctx.page
+
+    resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
+    page.wait_for_timeout(2000)
+
+    html = _settle_past_challenge(page)
+    _capture_html_for_render(html)
+    title = _safe_title(page)
+    blocked = is_blocked(html[:5000])
+    jsonld = extract_jsonld(html)
+    meta = extract_meta_tags(html)
+    status_code = resp.status if resp else 0
+
+    body_text = ""
+    try:
+        body_text = page.evaluate("() => document.body?.innerText?.substring(0, 1500) || ''")[:1500]
+    except Exception:
+        pass
+
+    # [wave-21 T4] 2xx gate — same rationale as _try_direct_http.
+    has_content = (
+        200 <= status_code < 300 and len(html) > 2000 and not blocked
+    )
+    if has_content:
+        from src.page_analysis import run_selector_tests
+
+        selector_results = run_selector_tests(page)
+        payload = {
+            "success": True,
+            "method": method_name,
+            "proxy_tier": proxy_tier,
+            "status_code": status_code,
+            "title": title[:200],
+            "body_length": len(html),
+            "body_text": body_text,
+            "needs_browser": True,
+            "blocked": False,
+            "jsonld": jsonld,
+            "meta": meta,
+            "selector_results": selector_results,
+            "error": "",
+        }
+        if needs_stealth:
+            payload["needs_stealth"] = True
+        return payload
+
+    payload = {
+        "success": False,
+        "method": method_name,
+        "proxy_tier": proxy_tier,
+        "status_code": status_code,
+        "title": title[:200],
+        "body_length": len(html),
+        "body_text": body_text,
+        "needs_browser": True,
+        # [wave-21 T4] honest blocked — a 404/5xx miss is not a block.
+        "blocked": blocked,
+        "needs_akamai_bypass": _detect_akamai(html, status_code),
+        "jsonld": jsonld,
+        "meta": meta,
+        "selector_results": "Skipped — page blocked or empty",
+        "error": "Page blocked or empty content",
+    }
+    if needs_stealth:
+        payload["needs_stealth"] = True
+    return payload
+
+
 def _try_playwright(
     url: str,
     proxy_tier: str,
@@ -1733,7 +2304,18 @@ def _try_playwright(
     country: Optional[str] = None,
     launch_hook=None,
 ) -> Optional[dict]:
+    """Probe via ephemeral Playwright Chrome — one launch + [wave-92]
+    sustained verification.
+
+    The sustain REUSES the ctx (ONE launch, N gotos): the job's generated
+    navigation scraper crawls sustained from ONE browser session (launch
+    once, paginate) — "one session gets N pages" is exactly the operational
+    pattern PX rate-limits, so it is the strongest end-to-end claim. A ctx
+    death mid-sequence IS a sustained failure and fails the tier honestly
+    (transport). Verify-on-success-only; kill switch → single-shot.
+    """
     ctx = None
+    started = time.monotonic()
     try:
         ctx = _launch_page(method="playwright", proxy_tier=proxy_tier, country=country, stealth="none", timeout=timeout)
         if launch_hook is not None:
@@ -1741,66 +2323,32 @@ def _try_playwright(
                 launch_hook(ctx)
             except Exception as hook_exc:
                 logger.warning("launch_hook failed: %s: %s", type(hook_exc).__name__, str(hook_exc)[:120])
-        page = ctx.page
-
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
-        page.wait_for_timeout(2000)
-
-        html = _settle_past_challenge(page)
-        _capture_html_for_render(html)
-        title = _safe_title(page)
-        blocked = is_blocked(html[:5000])
-        jsonld = extract_jsonld(html)
-        meta = extract_meta_tags(html)
-        status_code = resp.status if resp else 0
-
-        body_text = ""
-        try:
-            body_text = page.evaluate("() => document.body?.innerText?.substring(0, 1500) || ''")[:1500]
-        except Exception:
-            pass
-
-        # [wave-21 T4] 2xx gate — same rationale as _try_direct_http.
-        has_content = (
-            200 <= status_code < 300 and len(html) > 2000 and not blocked
+        method_name = f"playwright_{proxy_tier}"
+        result = _browser_fetch_on_page(
+            ctx, url, timeout, method_name, proxy_tier, needs_stealth=False
         )
-        if has_content:
-            from src.page_analysis import run_selector_tests
-
-            selector_results = run_selector_tests(page)
-            return {
-                "success": True,
-                "method": f"playwright_{proxy_tier}",
-                "proxy_tier": proxy_tier,
-                "status_code": status_code,
-                "title": title[:200],
-                "body_length": len(html),
-                "body_text": body_text,
-                "needs_browser": True,
-                "blocked": False,
-                "jsonld": jsonld,
-                "meta": meta,
-                "selector_results": selector_results,
-                "error": "",
-            }
-
-        return {
-            "success": False,
-            "method": f"playwright_{proxy_tier}",
-            "proxy_tier": proxy_tier,
-            "status_code": status_code,
-            "title": title[:200],
-            "body_length": len(html),
-            "body_text": body_text,
-            "needs_browser": True,
-            # [wave-21 T4] honest blocked — a 404/5xx miss is not a block.
-            "blocked": blocked,
-            "needs_akamai_bypass": _detect_akamai(html, status_code),
-            "jsonld": jsonld,
-            "meta": meta,
-            "selector_results": "Skipped — page blocked or empty",
-            "error": "Page blocked or empty content",
-        }
+        if (
+            result.get("success")
+            and sustained_probe_enabled()
+            and _sustain_count() >= 2
+        ):
+            return _sustained_verify(
+                lambda fetch_timeout: _browser_fetch_on_page(
+                    ctx, url, fetch_timeout, method_name, proxy_tier,
+                    needs_stealth=False,
+                ),
+                initial=result,
+                initial_status=int(result.get("status_code") or 0),
+                initial_elapsed_s=time.monotonic() - started,
+                rung_started_mono=started,
+                rung_timeout=timeout,
+                # this rung's own block signal, verbatim (its gate IS
+                # is_blocked(html[:5000]) — nothing new here).
+                classify_measured_block=lambda html, status: (
+                    "antibot" if is_blocked(html[:5000]) else None
+                ),
+            )
+        return result
 
     except Exception as exc:
         logger.info("Playwright (%s) failed: %s", proxy_tier, exc)
@@ -1820,8 +2368,13 @@ def _try_cloak(
     """Probe with CloakBrowser — a stealth Chromium with C++-level fingerprint
     patches that defeats Akamai/anti-bot where vanilla Playwright and UC mode fail.
     Mirror of ``_try_playwright`` but drives cloak's stealth binary directly
-    via :func:`_launch_page` (Option 2 — NOT the ``.pth`` monkeypatch)."""
+    via :func:`_launch_page` (Option 2 — NOT the ``.pth`` monkeypatch).
+
+    [wave-92] sustained verification with ctx reuse, same model as
+    ``_try_playwright`` (ONE launch, N gotos — the crawl model of the
+    generated navigation scrapers)."""
     ctx = None
+    started = time.monotonic()
     try:
         ctx = _launch_page(method="cloak", proxy_tier=proxy_tier, country=country, stealth="cloak", timeout=timeout)
         if launch_hook is not None:
@@ -1829,65 +2382,32 @@ def _try_cloak(
                 launch_hook(ctx)
             except Exception as hook_exc:
                 logger.warning("launch_hook failed: %s: %s", type(hook_exc).__name__, str(hook_exc)[:120])
-        page = ctx.page
-
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
-        page.wait_for_timeout(2000)
-
-        html = _settle_past_challenge(page)
-        _capture_html_for_render(html)
-        title = _safe_title(page)
-        blocked = is_blocked(html[:5000])
-        jsonld = extract_jsonld(html)
-        meta = extract_meta_tags(html)
-        status_code = resp.status if resp else 0
-        body_text = ""
-        try:
-            body_text = page.evaluate("() => document.body?.innerText?.substring(0, 1500) || ''")[:1500]
-        except Exception:
-            pass
-
-        # [wave-21 T4] 2xx gate — same rationale as _try_direct_http.
-        has_content = (
-            200 <= status_code < 300 and len(html) > 2000 and not blocked
+        method_name = f"cloak_{proxy_tier}"
+        result = _browser_fetch_on_page(
+            ctx, url, timeout, method_name, proxy_tier, needs_stealth=True
         )
-        if has_content:
-            from src.page_analysis import run_selector_tests
-
-            return {
-                "success": True,
-                "method": f"cloak_{proxy_tier}",
-                "proxy_tier": proxy_tier,
-                "status_code": status_code,
-                "title": title[:200],
-                "body_length": len(html),
-                "body_text": body_text,
-                "needs_browser": True,
-                "blocked": False,
-                "needs_stealth": True,
-                "jsonld": jsonld,
-                "meta": meta,
-                "selector_results": run_selector_tests(page),
-                "error": "",
-            }
-        return {
-            "success": False,
-            "method": f"cloak_{proxy_tier}",
-            "proxy_tier": proxy_tier,
-            "status_code": status_code,
-            "title": title[:200],
-            "body_length": len(html),
-            "body_text": body_text,
-            "needs_browser": True,
-            # [wave-21 T4] honest blocked — a 404/5xx miss is not a block.
-            "blocked": blocked,
-            "needs_stealth": True,
-            "needs_akamai_bypass": _detect_akamai(html, status_code),
-            "jsonld": jsonld,
-            "meta": meta,
-            "selector_results": "Skipped — page blocked or empty",
-            "error": "Page blocked or empty content",
-        }
+        if (
+            result.get("success")
+            and sustained_probe_enabled()
+            and _sustain_count() >= 2
+        ):
+            return _sustained_verify(
+                lambda fetch_timeout: _browser_fetch_on_page(
+                    ctx, url, fetch_timeout, method_name, proxy_tier,
+                    needs_stealth=True,
+                ),
+                initial=result,
+                initial_status=int(result.get("status_code") or 0),
+                initial_elapsed_s=time.monotonic() - started,
+                rung_started_mono=started,
+                rung_timeout=timeout,
+                # this rung's own block signal, verbatim (its gate IS
+                # is_blocked(html[:5000]) — nothing new here).
+                classify_measured_block=lambda html, status: (
+                    "antibot" if is_blocked(html[:5000]) else None
+                ),
+            )
+        return result
 
     except Exception as exc:
         logger.info("Cloak (%s) failed: %s", proxy_tier, exc)
@@ -1950,22 +2470,23 @@ def _uc_capacity_available() -> bool:
     return True
 
 
-def _try_uc_residential(
+def _uc_fetch_once(
     url: str,
     proxy_tier: str,
     timeout: int = 60,
     country: str | None = None,
     launch_hook=None,
 ) -> dict | None:
-    """Probe via SeleniumBase UC mode through the local auth relay.
+    """ONE complete SB session + relay lifecycle → one probe result.
 
-    [wave-91 D4/D12] LAST rung of the ladder (only reached after
-    cloak_residential failed): UC Chromium pointed at the ``src.uc_relay``
-    relay on 127.0.0.1 — the relay injects Proxy-Authorization toward the
-    residential upstream, so Chrome never sees a 407 (all extension-based
-    auth is dead on Chrome 158). Per-page session discipline: ONE
-    ``uc_open_with_reconnect`` per SB session (W91-11: a second uc_open in
-    one session dies after an error page).
+    [wave-92 S5] The per-fetch unit of the uc sustain loop: each sustained
+    fetch is its OWN complete SB session + relay (W91-11 forbids a 2nd
+    ``uc_open`` in-session — a second open in one session dies after an
+    error page), with the availability gates re-checked per fetch. Returns
+    None only when the rung is unavailable (kill switch, unconfigured tier,
+    capacity, no relay — classified ``capacity`` by the sustain driver);
+    raises on session/transport death (classified ``transport``), with the
+    orphan-kill hygiene running BEFORE the raise.
 
     Result mirrors ``_try_cloak`` (``needs_browser``/``needs_stealth`` True,
     plus ``needs_uc: True``) minus ``status_code`` (no response object on
@@ -1976,8 +2497,7 @@ def _try_uc_residential(
 
     ``country`` is accepted for dispatch-shape parity with the sibling rungs
     but deliberately unused: relay credentials are tier-level (D3), not
-    geo-suffixed. Returns None only when the rung is unavailable (kill
-    switch, unconfigured tier, capacity, no relay) or the session raised.
+    geo-suffixed.
     """
     method_name = f"uc_{proxy_tier}"
     if not uc_transport_enabled():
@@ -2109,7 +2629,78 @@ def _try_uc_residential(
                     "UC rung: SIGKILLed %d process(es) under driver PID %d",
                     killed, driver_pid,
                 )
+        raise
+
+
+def _try_uc_residential(
+    url: str,
+    proxy_tier: str,
+    timeout: int = 60,
+    country: str | None = None,
+    launch_hook=None,
+) -> dict | None:
+    """Probe via SeleniumBase UC mode through the local auth relay.
+
+    [wave-91 D4/D12] LAST rung of the ladder (only reached after
+    cloak_residential failed): UC Chromium pointed at the ``src.uc_relay``
+    relay on 127.0.0.1 — the relay injects Proxy-Authorization toward the
+    residential upstream, so Chrome never sees a 407 (all extension-based
+    auth is dead on Chrome 158).
+
+    [wave-92] A GOOD declaration requires the rung to SUSTAIN: N total
+    fetches (owner-directed N=3), each a COMPLETE new SB session via
+    :func:`_uc_fetch_once` — the WEAKEST session model of the five rungs
+    ("3 cold sessions each got one page" does not prove one session gets N
+    pages; documented, owner-accepted residual risk ~60s total). The
+    availability gates re-check per fetch (no hammering on refusal).
+    Verify-on-success-only; kill switch → single-shot byte for byte. A
+    mid-sustain measured block keeps the uc D12 contract
+    (``needs_akamai_bypass`` always False); session death is transport
+    (never a block); capacity refusal is its own honest class.
+    """
+    started = time.monotonic()
+    try:
+        result = _uc_fetch_once(
+            url, proxy_tier, timeout=timeout, country=country,
+            launch_hook=launch_hook,
+        )
+    except Exception:
+        # session death on the INITIAL fetch — today's contract (None).
+        # _uc_fetch_once already logged + orphan-killed before raising.
         return None
+    if (
+        result is not None
+        and result.get("success")
+        and sustained_probe_enabled()
+        and _sustain_count() >= 2
+    ):
+        return _sustained_verify(
+            lambda fetch_timeout: _uc_fetch_once(
+                url, proxy_tier, timeout=fetch_timeout, country=country,
+                launch_hook=launch_hook,
+            ),
+            initial=result,
+            initial_status=0,  # uc: no status by design
+            initial_elapsed_s=time.monotonic() - started,
+            rung_started_mono=started,
+            rung_timeout=timeout,
+            # the rung's OWN content-aware classifier, verbatim per fetch.
+            classify_measured_block=lambda html, status: _classify_uc_block(html),
+            extras={
+                "needs_browser": True,
+                "needs_stealth": True,
+                "needs_uc": True,
+                "needs_akamai_bypass": False,  # D12 — never from uc
+            },
+            omit_status=True,
+            none_reason="capacity",
+            # D12: the uc rung NEVER asks for the cloak bypass (the bypass
+            # arm re-runs cloak at this tier, which already failed before uc
+            # ran) — a mid-sustain measured block keeps needs_akamai_bypass
+            # False, exactly like a fetch-1 block does today.
+            akamai_on_block=False,
+        )
+    return result
 
 
 def _navigate_uc_fetch(url: str, proxy_tier: str = "residential", timeout: int = 60):
