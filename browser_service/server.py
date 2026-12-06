@@ -40,6 +40,7 @@ from .probe import (
     launch_window_stats,
     run_probe,
     render_page,
+    sustain_caller_budget_s,
 )
 from .recycle_policy import (
     BROWSER_PROACTIVE_RECYCLE,
@@ -132,6 +133,23 @@ RESTART_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="restart
 # within one cycle instead of silent.
 MAINT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="maint")
 PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="probe")
+
+
+# ── [wave-92] sustained-probe caller budget ────────────────────────────────
+# The sustain phase's wall-clock cap DERIVES from the actual caller budget
+# (request.timeout), never a constant: the phase cap =
+# caller_budget − elapsed_since_rung_start − 10s margin (probe._sustain_
+# budget_s). The var MUST be set INSIDE the worker callable — loop.run_in_
+# executor does NOT propagate the caller's context into the worker thread —
+# and PROBE_EXECUTOR/NAVIGATE_EXECUTOR threads are long-lived and pooled,
+# so the set is token-reset in a finally: a missing reset would leak one
+# request's budget into the NEXT request that pooled thread runs.
+def _run_with_sustain_budget(caller_timeout_s: float, fn):
+    token = sustain_caller_budget_s.set(float(caller_timeout_s or 0))
+    try:
+        return fn()
+    finally:
+        sustain_caller_budget_s.reset(token)
 
 # ── [wave-33 D2] probe-slot admission ────────────────────────────────────────
 # [wave-91] PROBE_MAX_CONCURRENT + the slot counter/acquire/release moved to
@@ -2393,17 +2411,22 @@ async def probe(request: ProbeRequest):
                 result = await asyncio.wait_for(
                     loop.run_in_executor(
                         PROBE_EXECUTOR,
-                        lambda: run_probe(
-                            url=request.url,
-                            render_js=request.render_js,
-                            timeout=request.timeout,
-                            start_method=request.start_method,
-                            country=request.country,
-                            proxy_tier=request.proxy_tier,
-                            launch_hook=lambda ctx: _ephemeral_track(
-                                call_id, [ctx.root_pid]
+                        # [wave-92] budget set INSIDE the worker (see
+                        # _run_with_sustain_budget).
+                        lambda: _run_with_sustain_budget(
+                            request.timeout,
+                            lambda: run_probe(
+                                url=request.url,
+                                render_js=request.render_js,
+                                timeout=request.timeout,
+                                start_method=request.start_method,
+                                country=request.country,
+                                proxy_tier=request.proxy_tier,
+                                launch_hook=lambda ctx: _ephemeral_track(
+                                    call_id, [ctx.root_pid]
+                                ),
+                                should_stop=lambda: _ephemeral_is_abandoned(call_id),
                             ),
-                            should_stop=lambda: _ephemeral_is_abandoned(call_id),
                         ),
                     ),
                     timeout=request.timeout + 60,
@@ -2636,7 +2659,16 @@ async def probe_single(request: SingleProbeRequest):
         loop = asyncio.get_event_loop()
         start = time.monotonic()
         result = await asyncio.wait_for(
-            loop.run_in_executor(PROBE_EXECUTOR, method_map[method]),
+            loop.run_in_executor(
+                PROBE_EXECUTOR,
+                # [wave-92] the django ladder's binding wall is
+                # request.timeout + 30 and request.timeout ≤ every verified
+                # client timeout — the sustain phase derives its cap from
+                # request.timeout, set INSIDE the worker.
+                lambda: _run_with_sustain_budget(
+                    request.timeout, method_map[method]
+                ),
+            ),
             timeout=request.timeout + 30,
         )
         elapsed = round(time.monotonic() - start, 2)
@@ -2718,12 +2750,16 @@ async def render(request: RenderRequest):
             result = await asyncio.wait_for(
                 loop.run_in_executor(
                     PROBE_EXECUTOR,
-                    lambda: render_page(
-                        url=request.url,
-                        timeout=request.timeout,
-                        start_method=request.start_method,
-                        country=request.country,
-                        accept_language=request.accept_language,
+                    # [wave-92] budget set INSIDE the worker.
+                    lambda: _run_with_sustain_budget(
+                        request.timeout,
+                        lambda: render_page(
+                            url=request.url,
+                            timeout=request.timeout,
+                            start_method=request.start_method,
+                            country=request.country,
+                            accept_language=request.accept_language,
+                        ),
                     ),
                 ),
                 timeout=request.timeout + 60,
@@ -3620,10 +3656,21 @@ async def navigate(request: NavigateRequest):
                     result = await asyncio.wait_for(
                         loop.run_in_executor(
                             NAVIGATE_EXECUTOR,
-                            _navigate_uc_fetch,
-                            request.url,
-                            request.proxy_tier,
-                            request.timeout,
+                            # [wave-92] the uc arm MUST carry its own caller
+                            # budget: NavigateRequest.timeout can be as low
+                            # as 5s (wall request.timeout + 30), so an
+                            # unwrapped sustain phase would fall to the 85s
+                            # unknown-caller fallback ON TOP of fetch-1
+                            # elapsed and orphan the caller. Set INSIDE the
+                            # worker (see _run_with_sustain_budget).
+                            lambda: _run_with_sustain_budget(
+                                request.timeout,
+                                lambda: _navigate_uc_fetch(
+                                    request.url,
+                                    request.proxy_tier,
+                                    request.timeout,
+                                ),
+                            ),
                         ),
                         timeout=request.timeout + 30,
                     )
