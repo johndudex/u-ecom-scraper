@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -45,6 +46,46 @@ NODES = [
     "skill_learner",
     "dagster_converter",
 ]
+
+# [wave-92] Same 4h freshness probe_tools applies to its own reads
+# (agents/tools/probe_tools.py CACHE_EXPIRY_HOURS). Imported rather than
+# duplicated so the two gates can't drift.
+try:
+    from agents.tools.probe_tools import CACHE_EXPIRY_HOURS as PROBE_CACHE_TTL_HOURS
+except Exception:  # pragma: no cover — probe_tools needs the full webapp env
+    PROBE_CACHE_TTL_HOURS = 4
+
+
+def _fresh_probe_cache(host: str):
+    """[wave-92] The TTL-gated ProbeCache read for the run_node hint.
+
+    Mirrors probe_tools._get_cached_method's freshness check: a row older
+    than ``PROBE_CACHE_TTL_HOURS`` behaves exactly as NO row — the hint is
+    missed and the run proceeds without it. Before this gate a pre-wave-92
+    (single-shot-provenance) row would keep minting
+    ``connectivity.method_that_worked`` forever.
+    """
+    if not host:
+        return None
+    from django.utils import timezone
+
+    from scraper.models import ProbeCache
+
+    pc = (
+        ProbeCache.objects.filter(domain__icontains=host)
+        .order_by("-last_used_at")
+        .first()
+    )
+    if not pc:
+        return None
+    if timezone.now() > pc.cached_at + timedelta(hours=PROBE_CACHE_TTL_HOURS):
+        print(
+            f"  probe-cache hint for {host} is stale "
+            f"(> {PROBE_CACHE_TTL_HOURS}h) — ignored"
+        )
+        return None
+    return pc
+
 
 # Artifacts copied from scrapers/<slug>/analysis/ into workspace/<slug>/ so the
 # file-scoped agent tools can read prior-phase output. (workspace is normally
@@ -86,7 +127,7 @@ class Command(BaseCommand):
     def handle(self, *args, **opts):
         from agents import graph
 
-        from scraper.models import ProbeCache, ScrapeJob, Site
+        from scraper.models import ScrapeJob, Site
         from src.content_types import get_content_type
 
         slug = opts["site_slug"]
@@ -153,11 +194,10 @@ class Command(BaseCommand):
             or str(sa_method).startswith(("uc_chrome", "cloak"))
         )
         if host:
-            pc = (
-                ProbeCache.objects.filter(domain__icontains=host)
-                .order_by("-last_used_at")
-                .first()
-            )
+            # [wave-92] TTL-gated read: a stale (>4h) row — e.g. a legacy
+            # pre-wave-92 single-shot-provenance row — behaves exactly as no
+            # row (hint missed, run proceeds). Fresh rows work as before.
+            pc = _fresh_probe_cache(host)
             if pc:
                 method = opts["probe_method"] or pc.method
                 anti_bot_detected = anti_bot_detected or bool(

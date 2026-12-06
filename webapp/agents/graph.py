@@ -2988,6 +2988,11 @@ def check_accessibility(state: ScrapeState, config: RunnableConfig) -> Command:
             "anti_bot_detected": bool(data.get("blocked", False)),
             "spa_detected": bool(data.get("spa_detected", False)),
             "spa_framework": data.get("spa_framework", ""),
+            # [wave-92] additive observability copies (§3e): WHY this method
+            # won — a single-shot win that never sustained is unverifiable.
+            # Absent server keys (older browser_service) → False/0 honestly.
+            "sustained_ok": bool(data.get("sustained_ok", False)),
+            "sustained_fetches": int(data.get("sustained_fetches") or 0),
         },
         "platform": "unknown",
         "captcha_verified": True,
@@ -13806,6 +13811,11 @@ def _persist_probe_summary(
         anti_bot = conn.get("anti_bot_detected", False)
         http_method = conn.get("http_method")
         browser_method = conn.get("browser_method")
+        # [wave-92] additive observability (§3e): whether the winning rung
+        # SUSTAINED (3 consecutive gate-passing fetches) — a single-shot win
+        # that lied is exactly the job-2425 class this column exists to expose.
+        sustained_ok = conn.get("sustained_ok", False)
+        sustained_fetches = conn.get("sustained_fetches", 0)
 
         summary_lines = [
             f"Probe result for {url[:80]}",
@@ -13815,6 +13825,7 @@ def _persist_probe_summary(
             f"  Status code: {status_code}",
             f"  JS rendering needed: {needs_browser}",
             f"  Anti-bot detected: {anti_bot}",
+            f"  Sustained verify: {sustained_ok} ({sustained_fetches} fetches)",
         ]
         if raw_data.get("captcha_type"):
             summary_lines.append(f"  Captcha type: {raw_data['captcha_type']}")

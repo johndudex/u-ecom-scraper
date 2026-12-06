@@ -1225,6 +1225,11 @@ def run_listing_probe_advisory(
                 "status_code": data.get("status_code"),
                 "body_length": data.get("body_length"),
                 "blocked": bool(data.get("blocked")),
+                # [wave-92] additive observability (§3e): did this rung
+                # SUSTAIN? Absent server keys (older browser_service) →
+                # False/0 — an unverified win, never a fabricated pass.
+                "sustained_ok": bool(data.get("sustained_ok", False)),
+                "sustained_fetches": int(data.get("sustained_fetches") or 0),
             }
         )
         if ok:
