@@ -6496,6 +6496,7 @@ _REVERIFY_RUNG_PREFIXES = (
     "playwright_",
     "cloak_",
     "uc_chrome_",
+    "uc_",
 )
 
 # [wave-67 S2] The zero-URL discovery family — a verdict in this set carried
@@ -6601,6 +6602,13 @@ def _reverify_probe_rung(analysis: dict[str, Any], method_that_worked: str) -> s
             return meth
         return "direct_http" if tier == "none" else f"direct_http_{tier}"
     if strategy == "http_navigation":
+        # [wave-91] A uc rung re-measures ITSELF: uc_residential IS the
+        # transport this pick presupposes (a cloak re-measure would re-run a
+        # rung the ladder already failed before uc ever launched). The
+        # uc_chrome_ exclusion preserves the legacy alias arm below — those
+        # names are cloak aliases server-side.
+        if meth.startswith("uc_") and not meth.startswith("uc_chrome_"):
+            return meth
         if meth.startswith(STEALTH_METHOD_PREFIXES):
             # /navigate applies the cloak fingerprint server-side — the
             # cloak rung is the transport this pick presupposes.
@@ -7878,14 +7886,25 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
     _stealth_proven = method.startswith(STEALTH_METHOD_PREFIXES) or (
         _listing_method.startswith(STEALTH_METHOD_PREFIXES)
     )
+    # [wave-91 D6] The uc flavor travels in the recipe: "uc" ONLY when the
+    # PDP's measured rung is a uc_ rung AND its tier is residential (the
+    # relay is residential-only; uc_residential is the only uc rung). ANY
+    # other combination — PDP cloak + listing uc, uc listing + PDP
+    # cloak_datacenter — keeps the cloak expression below; a uc flavor with a
+    # non-residential tier is forbidden. The uc branch sits FIRST so the
+    # widening (uc_* is now stealth-proven) cannot fold uc into cloak.
     _recipe_stealth = (
-        "cloak"
-        if (
-            _stealth_proven
-            or (_listing_needs_browser and _browser_shaped)
-            or (anti_bot and _browser_shaped)
+        "uc"
+        if (method.startswith("uc_") and proxy_tier == "residential")
+        else (
+            "cloak"
+            if (
+                _stealth_proven
+                or (_listing_needs_browser and _browser_shaped)
+                or (anti_bot and _browser_shaped)
+            )
+            else "none"
         )
-        else "none"
     )
     analysis: dict[str, Any] = {
         "strategy": strategy,
@@ -11887,7 +11906,7 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
             _te_draft
             and int(state.get("ladder_repairs") or 0) < 1
         ):
-            from .draft_safety import repair_ladder_violation
+            from .draft_safety import repair_ladder_violation, uc_probe_signal
 
             _lr_sa = state.get("scraper_analysis")
             _lr_strategy = (
@@ -11895,7 +11914,11 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
             )
             with open(_te_draft, encoding="utf-8", errors="replace") as _lr_fh:
                 _lr_src = _lr_fh.read()
-            _lr_new = repair_ladder_violation(_lr_src, _lr_strategy)
+            # [wave-91] the uc exemption rides the explicit probe_method kwarg
+            # (the gate functions take no state — uc_probe_signal derives it).
+            _lr_new = repair_ladder_violation(
+                _lr_src, _lr_strategy, probe_method=uc_probe_signal(state)
+            )
             if _lr_new and _lr_new != _lr_src:
                 with open(_te_draft, "w", encoding="utf-8") as _lr_fh:
                     _lr_fh.write(_lr_new)
@@ -12735,10 +12758,16 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
         _violation_kind = "cli" if _cli_violation else None
         if not _cli_violation:
             try:
-                from .draft_safety import ladder_preservation_violation
+                from .draft_safety import (
+                    ladder_preservation_violation,
+                    uc_probe_signal,
+                )
 
                 _cli_violation = ladder_preservation_violation(
-                    _draft, state.get("input_mode", ""), _strategy_t
+                    _draft,
+                    state.get("input_mode", ""),
+                    _strategy_t,
+                    probe_method=uc_probe_signal(state),
                 )
                 if _cli_violation:
                     _violation_kind = "ladder"

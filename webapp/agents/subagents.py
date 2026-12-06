@@ -2700,7 +2700,7 @@ def build_site_analyzer_message(state: dict) -> list:
         f"Include a `connectivity` section in your site_analysis.json:\n"
         f"```json\n"
         f'"connectivity": {{\n'
-        f'  "method_that_worked": "direct_http|browser_none|uc_chrome_none|...",\n'
+        f'  "method_that_worked": "direct_http|browser_none|uc_chrome_none|uc_residential|...",\n'
         f'  "proxy_tier": "none",\n'
         f'  "js_rendering_needed": true,\n'
         f'  "anti_bot_detected": false\n'
@@ -3447,7 +3447,7 @@ def build_product_analyzer_message(state: dict) -> list:
         f"Include a `connectivity` section in your product_analysis.json:\n"
         f"```json\n"
         f'"connectivity": {{\n'
-        f'  "method_that_worked": "direct_http|browser_none|uc_chrome_none|...",\n'
+        f'  "method_that_worked": "direct_http|browser_none|uc_chrome_none|uc_residential|...",\n'
         f'  "proxy_tier": "none",\n'
         f'  "js_rendering_needed": true\n'
         f"}}\n"
@@ -4246,7 +4246,7 @@ def _summarize_test_report(state: dict) -> str:
                         f"strategy for this and do not chase selectors."
                     )
             elif _probe_method.startswith(
-                ("playwright", "cloak", "uc_chrome", "browser", "stealth")
+                ("playwright", "cloak", "uc_chrome", "browser", "stealth", "uc_")
             ):
                 lines.append(
                     f"\n**🚧 TRANSPORT WALL — selector edits cannot fix this:** "
@@ -5036,7 +5036,34 @@ def build_code_writer_message(state: dict) -> list:
                     _listing_seed_template = "requests_scraper.py"
         except Exception:
             _listing_seed_template = ""
-    if _listing_seed_template:
+    # [wave-91 D6] uc-ness travels via method_that_worked + recipe.stealth
+    # (the derivation still emits http_navigation), so BOTH the template hint
+    # and the writer note must read the uc flavor here: a uc-flavored draft
+    # gets the UC template + the uc contract note, never the cloak playbook
+    # (whose "do NOT import playwright or selenium" is the exact opposite of
+    # the UC template's contract). State-derived, never tools.context globals.
+    _uc_recipe = (
+        scraper_analysis.get("access_recipe")
+        if isinstance(scraper_analysis, dict)
+        else None
+    ) or {}
+    if not isinstance(_uc_recipe, dict):
+        _uc_recipe = {}
+    _uc_probe = state.get("probe_result") or {}
+    if not isinstance(_uc_probe, dict):
+        _uc_probe = {}
+    _uc_conn = _uc_probe.get("connectivity") or {}
+    if not isinstance(_uc_conn, dict):
+        _uc_conn = {}
+    _uc_measured = str(
+        _uc_probe.get("method") or _uc_conn.get("method_that_worked") or ""
+    )
+    _uc_flavored = str(_uc_recipe.get("stealth") or "") == "uc" or (
+        _uc_measured.startswith("uc_")
+    )
+    if _uc_flavored:
+        template_file = "undetected_chromedriver_scraper.py"
+    elif _listing_seed_template:
         template_file = _listing_seed_template
     elif (
         input_mode in ("navigation", "list_page", "search_term")
@@ -5058,10 +5085,34 @@ def build_code_writer_message(state: dict) -> list:
             template_file = "undetected_chromedriver_scraper.py"
     if template_file:
         _cloak_note = ""
+        if _uc_flavored:
+            # [wave-91 BLOCKER-1 fix] The uc-flavored draft IS the UC template:
+            # handing it the http_navigation cloak playbook (whose "do NOT
+            # import playwright or selenium" is the template's opposite) would
+            # guarantee a conflicting brief. State the uc contract instead.
+            _cloak_note = (
+                "\n**STEALTH (uc transport):** The UC template "
+                "(undetected_chromedriver_scraper.py) IS selected — keep it. Each "
+                "product page runs in its OWN fresh SeleniumBase SB() session "
+                "(the per-page session rule: a second uc_open in one session dies "
+                "after a block). The proxy is a LOCAL AUTH RELAY: read the "
+                "SCRAPER_UC_RELAY_PORT env var (a 127.0.0.1:PORT string) and "
+                "point Chrome at it via --proxy-server with NO credentials — "
+                "never inline user:pass, never a proxy-auth extension (Chrome "
+                "158 cannot authenticate either, and a 407 raises a native "
+                "dialog that deadlocks UC). If the env var is absent or dead, "
+                "self-start the relay from src.uc_relay with the src.proxy "
+                "residential config — the template's _make_sb_kwargs already "
+                "does this. Do NOT build a src.http_fetch ladder for the uc "
+                "extraction phase — the relay is the fetch path. For "
+                "navigation/list_page jobs pair a plain-HTTP phase-1 (discovery "
+                "ran fine over HTTP on this site class) with the UC phase-2 "
+                "extraction.\n"
+            )
         try:
             from agents.tools.context import is_anti_bot_detected
 
-            if is_anti_bot_detected():
+            if is_anti_bot_detected() and not _uc_flavored:
                 if mechanism == "http_navigation":
                     # http_navigation: the scraper calls browser_service's /navigate
                     # endpoint per page. Cloak is applied SERVER-SIDE — the scraper

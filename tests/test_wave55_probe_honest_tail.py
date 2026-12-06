@@ -129,7 +129,7 @@ class TestHonestAllFailTail:
             f"https://{_domain()}/p/x", job_id=0
         )
 
-        assert "[PROBE-FAILED 0/15 captcha]" in result["error"], result["error"]
+        assert "[PROBE-FAILED 0/16 captcha]" in result["error"], result["error"]
         assert "direct_http http=403" in result["error"]
         assert "cloak_residential http=403" in result["error"]
         assert result.get("rung_outcomes"), "per-rung census must be machine-readable too"
@@ -184,9 +184,9 @@ class TestHonestAllFailTail:
         assert result.get("captcha_detected") is True
         assert result.get("captcha_hits") == 1
         assert result.get("captcha_type") == "turnstile"
-        assert len(result.get("methods_tried", [])) == 15, (
+        assert len(result.get("methods_tried", [])) == 16, (
             "the ladder kept walking after the captcha rung — the census "
-            "stays complete"
+            "stays complete ([wave-91] 16 = 15 pre-wave rungs + uc_residential)"
         )
 
     def test_error_prefix_matches_the_retry_board_seam(self, monkeypatch):
@@ -230,9 +230,9 @@ class TestHonestAllFailTail:
 
         assert result.get("probe_failed") is not True
         assert result.get("akamai_detected") is True
-        assert result.get("akamai_method_count") == 15, (
+        assert result.get("akamai_method_count") == 16, (
             "one akamai verdict per ladder rung (bypass rungs are retries, "
-            "not extra rungs)"
+            "not extra rungs; [wave-91] 16 = 15 pre-wave + uc_residential)"
         )
         assert "cloak_residential" in result.get("methods_tried", [])
 

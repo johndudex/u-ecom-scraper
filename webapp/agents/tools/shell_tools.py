@@ -624,7 +624,23 @@ def get_shell_tools(
         try:
             from agents.tools.context import is_anti_bot_detected
 
-            if is_anti_bot_detected():
+            # [wave-91] The uc transport arm comes FIRST: a uc-proven identity
+            # stages UC mode (the UC template consumes the staged relay port),
+            # never the cloak patch — the SAME flavor rule execution uses
+            # (run_execution._stealth_browser_flavor). Without this arm the
+            # anti-bot flag below (armed by the uc rung via the widened
+            # STEALTH_METHOD_PREFIXES) would stage cloak over the uc draft.
+            try:
+                from agents.nodes.run_execution import _stealth_browser_flavor
+
+                if _stealth_browser_flavor(_ts) == "uc":
+                    env_overrides = {"STEALTH_BROWSER": "uc"}
+                    logger.info("run_scraper: uc transport → STEALTH_BROWSER=uc")
+            except Exception:
+                pass
+            if is_anti_bot_detected() and not (env_overrides or {}).get(
+                "STEALTH_BROWSER"
+            ):
                 env_overrides = {"STEALTH_BROWSER": "cloak"}
                 logger.info("run_scraper: anti-bot detected → STEALTH_BROWSER=cloak")
             # [wave-17 S4/S14] LISTING/recipe evidence — the same identity

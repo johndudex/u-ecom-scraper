@@ -46,6 +46,49 @@ _LADDER_CALLEES = frozenset({
     "get_proxy_dict",
 })
 
+# [wave-91] The uc transport's draft fetches through the LOCAL AUTH RELAY
+# (templates/undetected_chromedriver_scraper.py), never the src.http_fetch
+# ladder — gating it would demand the exact wiring the uc contract forbids
+# (critique F1). The gates take no state, so the uc proof travels through the
+# optional ``probe_method`` kwarg: the measured rung ("uc_residential") or
+# the bare resume marker below when access_recipe.stealth=="uc" is the proof
+# (:func:`uc_probe_signal` — never tools.context globals, they are untestable
+# hidden state).
+_UC_RESUME_MARKER = "uc"
+
+
+def _uc_transport_exempt(probe_method: str) -> bool:
+    pm = (probe_method or "").strip().lower()
+    return pm.startswith("uc_") or pm == _UC_RESUME_MARKER
+
+
+def uc_probe_signal(state: dict) -> str:
+    """[wave-91] The ``probe_method`` kwarg value for the ladder gates,
+    derived from state: the measured rung when it starts ``uc_``, else the
+    bare resume marker when access_recipe.stealth=="uc" proves the transport
+    (the S14 resume source — a resumed job's probe_result may be sparse),
+    else "" (the gate keeps today's behavior for every other shape)."""
+    if not isinstance(state, dict):
+        return ""
+    probe = state.get("probe_result") or {}
+    method = ""
+    if isinstance(probe, dict):
+        conn = probe.get("connectivity") or {}
+        method = str(
+            probe.get("method")
+            or (conn.get("method_that_worked") if isinstance(conn, dict) else "")
+            or ""
+        )
+    if not method:
+        method = str(state.get("probe_method") or "")
+    if method.startswith("uc_"):
+        return method
+    sa = state.get("scraper_analysis") or {}
+    recipe = sa.get("access_recipe") if isinstance(sa, dict) else None
+    if isinstance(recipe, dict) and str(recipe.get("stealth") or "") == "uc":
+        return _UC_RESUME_MARKER
+    return ""
+
 
 def draft_path_for(root: str, slug: str) -> str:
     return os.path.join(root, "workspace", slug, DRAFT_FILENAME)
@@ -153,7 +196,10 @@ def extract_fenced_python(text: str) -> str | None:
 
 
 def ladder_preservation_violation(
-    scraper_path: str, input_mode: str, strategy: str = ""
+    scraper_path: str,
+    input_mode: str,
+    strategy: str = "",
+    probe_method: str = "",
 ) -> str | None:
     """AST check: a nav-mode HTTP-family draft must keep a proxy-aware fetch
     path. [wave-19 T1.1 — the wall against the 324 draft class]
@@ -173,7 +219,9 @@ def ladder_preservation_violation(
     Absent all three → a violation description for the writer fix directive
     and the run_execution refusal. Never blocks an unparseable draft (the
     syntax fixer owns those) or a missing file, and browser-only strategies
-    are exempt (their fetching rides a real browser).
+    are exempt (their fetching rides a real browser). [wave-91] A uc-proven
+    draft is exempt too: its fetch path is the local auth relay, not the
+    shared ladder.
     """
     from .constants import NAV_INPUT_MODES
 
@@ -183,6 +231,8 @@ def ladder_preservation_violation(
     if not scraper_path or not os.path.isfile(scraper_path):
         return None
     if (strategy or "").strip().lower() in LADDER_EXEMPT_STRATEGIES:
+        return None
+    if _uc_transport_exempt(probe_method):
         return None
     try:
         with open(scraper_path, encoding="utf-8", errors="replace") as fh:
@@ -239,12 +289,15 @@ _LADDER_REPAIR_PREAMBLE = (
 )
 
 
-def _ladder_gate_on_text(text: str, strategy: str) -> str | None:
+def _ladder_gate_on_text(
+    text: str, strategy: str, probe_method: str = ""
+) -> str | None:
     """Run the REAL ladder gate over source text (temp-file round-trip).
 
     ``list_page`` is the nav-mode applicability key — the gate's checks are
     mode-independent beyond that. Reusing the gate (vs re-implementing L1-L3)
-    means repair and veto can never drift apart.
+    means repair and veto can never drift apart. ``probe_method`` pass-through
+    keeps the uc exemption shared (wave-91).
     """
     import tempfile
 
@@ -252,7 +305,9 @@ def _ladder_gate_on_text(text: str, strategy: str) -> str | None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-        return ladder_preservation_violation(path, "list_page", strategy)
+        return ladder_preservation_violation(
+            path, "list_page", strategy, probe_method=probe_method
+        )
     finally:
         try:
             os.unlink(path)
@@ -260,7 +315,9 @@ def _ladder_gate_on_text(text: str, strategy: str) -> str | None:
             pass
 
 
-def repair_ladder_violation(text: str, strategy: str) -> str | None:
+def repair_ladder_violation(
+    text: str, strategy: str, probe_method: str = ""
+) -> str | None:
     """[wave-37 W37-NEW-D] Deterministic ladder re-injection; repaired source
     or None when the draft is unrepairable.
 
@@ -285,7 +342,7 @@ def repair_ladder_violation(text: str, strategy: str) -> str | None:
         tree = ast.parse(text)
     except SyntaxError:
         return None
-    if _ladder_gate_on_text(text, strategy) is None:
+    if _ladder_gate_on_text(text, strategy, probe_method) is None:
         return None  # exempt / non-nav / already wired
     rewrites = 0
     for node in ast.walk(tree):
@@ -313,7 +370,7 @@ def repair_ladder_violation(text: str, strategy: str) -> str | None:
         ast.parse(src)
     except SyntaxError:
         return None
-    if _ladder_gate_on_text(src, strategy) is not None:
+    if _ladder_gate_on_text(src, strategy, probe_method) is not None:
         return None
     return src
 

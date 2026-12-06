@@ -3032,11 +3032,19 @@ def route_after_testing(state: ScrapeState) -> str:
                     ):
                         _contract_bad = True
                 if not _contract_bad:
-                    from ..draft_safety import ladder_preservation_violation
+                    from ..draft_safety import (
+                        ladder_preservation_violation,
+                        uc_probe_signal,
+                    )
 
                     _contract_bad = (
                         ladder_preservation_violation(
-                            _draft_cb, _im_cb, _st_cb
+                            _draft_cb,
+                            _im_cb,
+                            _st_cb,
+                            # [wave-91] uc exemption rides the kwarg (the gate
+                            # functions take no state).
+                            probe_method=uc_probe_signal(state),
                         )
                         is not None
                     )

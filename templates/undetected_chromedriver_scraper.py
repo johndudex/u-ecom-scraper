@@ -29,9 +29,7 @@ import logging
 import os
 import re
 import sys
-import tempfile
 import time
-import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -265,93 +263,93 @@ SESSION_KWARGS = {
 }
 
 
-def _make_proxy_auth_extension(
-    proxy_host: str, proxy_port: str, proxy_user: str, proxy_pass: str
-) -> str:
-    """Create a Chrome extension ZIP for proxy authentication.
+def _relay_port_alive(port: int) -> bool:
+    """[wave-91 F14] Liveness-probe a staged relay port.
 
-    SeleniumBase UC Mode cannot pass proxy credentials directly to Chrome.
-    They must be handled via a Chrome extension loaded with the
-    ``extension_zip`` SB() kwarg.
+    browser_service stages ``SCRAPER_UC_RELAY_PORT`` at draft launch; the
+    service may restart between staging and this read. A dead port must fall
+    through to the self-relay (or no proxy), never hang the first page open.
     """
-    manifest_json = """
-{
-    "version": "1.0.0",
-    "manifest_version": 2,
-    "name": "Proxy Auth",
-    "permissions": [
-        "proxy",
-        "tabs",
-        "unlimitedStorage",
-        "storage",
-        "<all_urls>",
-        "webRequest",
-        "webRequestBlocking"
-    ],
-    "background": {
-        "scripts": ["background.js"]
-    }
-}
-"""
-    background_js = """
-var config = {
-    mode: "fixed_servers",
-    rules: {
-        singleProxy: {
-            scheme: "http",
-            host: "%s",
-            port: parseInt(%s)
-        },
-        bypassList: ["localhost"]
-    }
-};
-chrome.proxy.settings.set({value: config, scope: "regular"}, function() {});
-function callbackFn(details) {
-    return {
-        authCredentials: {
-            username: "%s",
-            password: "%s"
-        }
-    };
-}
-chrome.webRequest.onAuthRequired.addListener(
-    callbackFn,
-    {urls: ["<all_urls>"]},
-    ['blocking']
-);
-""" % (proxy_host, proxy_port, proxy_user, proxy_pass)
+    import socket
 
-    tmp_dir = tempfile.mkdtemp(prefix="proxy_ext_")
-    ext_path = os.path.join(tmp_dir, "proxy_auth_extension.zip")
-    with zipfile.ZipFile(ext_path, "w") as zf:
-        zf.writestr("manifest.json", manifest_json)
-        zf.writestr("background.js", background_js)
-    return ext_path
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(1.0)
+    try:
+        return sock.connect_ex(("127.0.0.1", int(port))) == 0
+    except Exception:
+        return False
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _self_relay_port() -> int:
+    """Draft-side fallback relay start (plan D2).
+
+    Only reached when ``SCRAPER_UC_RELAY_PORT`` was NOT staged by the runner
+    (a draft run outside browser_service, e.g. a local manual run). Uses the
+    repo-root src.proxy residential config — the runner staging exists
+    precisely so the normal path never needs this. Proxy values are never
+    logged.
+    """
+    try:
+        from src import uc_relay
+
+        def _residential_loader():
+            cfg = ProxyConfig().config.get("residential") or {}
+            return (
+                cfg.get("host"),
+                cfg.get("port"),
+                cfg.get("username"),
+                cfg.get("password"),
+            )
+
+        uc_relay.set_credential_loader(_residential_loader)
+        return uc_relay.get_relay_port() or 0
+    except Exception as e:
+        logger.warning(f"uc self-relay unavailable: {type(e).__name__}: {str(e)[:120]}")
+        return 0
 
 
 def _make_sb_kwargs(extra: dict | None = None, no_proxy: bool = False) -> dict[str, Any]:
     kwargs = dict(SESSION_KWARGS)
 
     if not no_proxy:
-        _proxy_config = ProxyConfig()
-        tier = _proxy_config.config.get("residential") or {}
-        proxy_host = tier.get("host", "")
-        proxy_port = tier.get("port", "")
-        proxy_user = tier.get("username", "")
-        proxy_pass = tier.get("password", "")
-
-        if proxy_host and proxy_user:
-            kwargs["proxy"] = f"{proxy_host}:{proxy_port}"
+        # [wave-91] UC transport proxying: Chrome points at the LOCAL AUTH
+        # RELAY on 127.0.0.1 with NO credentials — the relay injects
+        # Proxy-Authorization toward the residential upstream. Inline
+        # user:pass and proxy-auth extensions NEVER authenticate on Chrome
+        # 158, and a 407 raises a native auth dialog that deadlocks UC's
+        # reconnect — the relay is the only working auth path (the old MV2
+        # extension path is deleted, not gated). Port source, in order: the
+        # staged SCRAPER_UC_RELAY_PORT (liveness-probed), else the
+        # draft-side self-relay; neither available → no proxy flags at all
+        # (direct connection, exactly like the old no-creds path).
+        port = 0
+        staged = (os.environ.get("SCRAPER_UC_RELAY_PORT") or "").strip()
+        if staged.isdigit():
+            port = int(staged)
+            if not _relay_port_alive(port):
+                logger.warning(
+                    f"Staged relay port {port} is dead — falling back to the self-relay"
+                )
+                port = 0
+        if not port:
+            port = _self_relay_port()
+        if port:
+            kwargs["proxy"] = f"127.0.0.1:{port}"
             kwargs["chromium_arg"] = [
-                f"--proxy-server=http://{proxy_host}:{proxy_port}",
+                f"--proxy-server=http://127.0.0.1:{port}",
                 "--disable-blink-Features=AutomationControlled",
             ]
-            ext_path = _make_proxy_auth_extension(
-                proxy_host, str(proxy_port), proxy_user, proxy_pass
+            logger.info(f"Proxy configured: local auth relay 127.0.0.1:{port}")
+        else:
+            logger.warning(
+                "No uc relay available (no staged port, self-relay failed) — "
+                "connecting without a proxy"
             )
-            if ext_path:
-                kwargs["extension_zip"] = ext_path
-            logger.info(f"Proxy configured: {proxy_host}:{proxy_port}")
 
     if extra:
         kwargs.update(extra)

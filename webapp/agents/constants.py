@@ -63,8 +63,11 @@ SCRAPER_ENV_LISTING: str = "SCRAPER_LISTING_URL"
 # before, 6 hand-maintained `("uc_chrome", "cloak")` tuples drifted (the
 # drift is exactly how akamai_*-suffixed successes fell out of the
 # anti-bot/override logic). Widening-only: the non-stealth branch of every
-# consumer is byte-identical under this tuple.
-STEALTH_METHOD_PREFIXES: tuple[str, ...] = ("uc_chrome", "cloak")
+# consumer is byte-identical under this tuple. [wave-91] "uc_" joins the
+# tuple (subsuming the kept "uc_chrome", which stays for self-documentation):
+# uc_residential — the SeleniumBase UC + local-relay rung — is stealth-proven
+# everywhere the cloak family is.
+STEALTH_METHOD_PREFIXES: tuple[str, ...] = ("uc_chrome", "cloak", "uc_")
 
 # [wave-28/job-524 revolve] The curl_cffi TLS-impersonation probe family.
 # Deliberately NOT folded into STEALTH_METHOD_PREFIXES despite the T3.1

@@ -20,6 +20,8 @@ from urllib.parse import urlparse
 import httpx
 from langchain_core.tools import tool
 
+from src.uc_relay import uc_transport_enabled
+
 from .browser_http import throttle_retry_after
 
 logger = logging.getLogger(__name__)
@@ -41,7 +43,14 @@ CACHE_EXPIRY_HOURS = 4
 # rungs are gone: they are deprecated aliases for cloak_* server-side, and the
 # honest name is now sent directly. All HTTP rungs precede all browser rungs —
 # a site passable without a browser must not pay for 30-90s browser launches
-# before a single cheap rung is tried.
+# before a single cheap rung is tried. [wave-91] uc_residential joins LAST
+# (politeness: a PX-class SeleniumBase UC launch only after every cheaper
+# identity failed). It is NOT a restore of the removed uc_chrome_* rungs: new
+# name, new auth mechanism (the src/uc_relay.py local auth relay — every
+# in-browser auth path is dead on Chrome 158), new position. Server-side the
+# rung is tier-guarded (residential creds) and kill-switched via
+# SCRAPER_UC_TRANSPORT; the django-side _walk filter below keeps a
+# kill-switched rollback ladder-identical.
 ESCALATION_STEPS = [
     # HTTP-flavoured (curl_cffi fingerprint = browser TLS, no JS)
     ("direct_http", "none"),
@@ -60,6 +69,7 @@ ESCALATION_STEPS = [
     ("cloak_datacenter", "datacenter"),
     ("playwright_residential", "residential"),
     ("cloak_residential", "residential"),
+    ("uc_residential", "residential"),
 ]
 
 HTTP_METHODS = {"direct_http", "direct_http_datacenter", "direct_http_residential"}
@@ -106,6 +116,10 @@ BROWSER_METHODS = {
     "cloak_none",
     "cloak_datacenter",
     "cloak_residential",
+    # [wave-91] the new uc rung. The legacy uc_chrome_* entries stay — old
+    # ProbeCache rows must keep classifying as browser steps until they age
+    # out of the 4h TTL.
+    "uc_residential",
 }
 
 
@@ -804,6 +818,15 @@ def run_probe_with_captcha_check(
         nonlocal phase1, phase2_type, attempts
         for i in range(start, stop):
             step_name, proxy_tier = ESCALATION_STEPS[i]
+
+            # [wave-91 F5] kill-switch parity: with SCRAPER_UC_TRANSPORT=0 the
+            # django-side walk never SENDS the uc rung. Unlike the fingerprint
+            # rungs (which run unconditionally django-side), the uc rung
+            # launches a full browser — the rollback must be ladder-identical.
+            # Skipped BEFORE the attempts budget and the methods_tried census
+            # so a switch-off walk is byte-identical to the pre-wave ladder.
+            if step_name.startswith("uc_") and not uc_transport_enabled():
+                continue
 
             # In phase 2, skip methods of same type as method_1
             if not phase1 and _classify_method(step_name) == phase2_type:

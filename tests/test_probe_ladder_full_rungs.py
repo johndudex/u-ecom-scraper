@@ -59,6 +59,22 @@ class TestLadderContents:
             assert f"fingerprint_safari184_{tier}" in _NAMES
             assert f"playwright_{tier}" in _NAMES
             assert f"cloak_{tier}" in _NAMES
+        # [wave-91] the uc rung: SeleniumBase UC mode + the local auth relay,
+        # residential tier only (the relay is residential-only).
+        assert ("uc_residential", "residential") in ESCALATION_STEPS
+
+    def test_uc_residential_is_last_and_browser_classified(self):
+        """[wave-91] uc_residential sits LAST (politeness: a full PX-class
+        browser launch only after every cheaper identity failed), classifies
+        as a browser step, and is NOT an HTTP method (the http/browser split
+        drives phase-2's "find a second method of the OTHER type" pass)."""
+        assert _NAMES[-1] == "uc_residential"
+        assert "uc_residential" in BROWSER_METHODS
+        assert not any(
+            "uc_residential".startswith(p) for p in _HTTP_METHOD_PREFIXES
+        )
+        # exactly one uc rung in the django ladder
+        assert sum(1 for n in _NAMES if n.startswith("uc_")) == 1
 
     def test_deprecated_uc_chrome_aliases_are_gone(self):
         assert not any(n.startswith("uc_chrome") for n in _NAMES), (
@@ -155,6 +171,35 @@ class TestLadderWiring:
         )
         assert result.get("success") is True
         assert result.get("method") == "cloak_none"
+
+    @pytest.mark.django_db
+    def test_kill_switch_off_keeps_the_walk_uc_free(self, monkeypatch):
+        """[wave-91 F5] SCRAPER_UC_TRANSPORT=0 in the django container: the
+        accessibility walk never SENDS the uc rung and the census is the
+        pre-wave ladder — the rollback is ladder-identical. Counterfactual:
+        with the switch unset the rung IS sent (the httpx.post here is faked,
+        so no browser ever launches)."""
+        from agents.tools import probe_tools
+
+        def fake_post(url, json=None, timeout=None):
+            return _resp({"success": False, "status_code": 403})
+
+        monkeypatch.setattr(probe_tools.httpx, "post", fake_post)
+        monkeypatch.setattr(probe_tools, "_verify_captcha_free",
+                            lambda data: {"captcha_detected": False})
+
+        monkeypatch.setenv("SCRAPER_UC_TRANSPORT", "0")
+        result = probe_tools.run_probe_with_captcha_check(
+            "https://example.com/p/9", job_id=0
+        )
+        assert "uc_residential" not in result.get("methods_tried", [])
+        assert set(result.get("methods_tried", [])) == set(_NAMES) - {"uc_residential"}
+
+        monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
+        result = probe_tools.run_probe_with_captcha_check(
+            "https://example.com/p/10", job_id=0
+        )
+        assert "uc_residential" in result.get("methods_tried", [])
 
     @pytest.mark.django_db
     def test_all_blocked_declares_probe_failed_with_full_census(self, monkeypatch):

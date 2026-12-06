@@ -454,8 +454,52 @@ def _staged_fingerprint_exit_env(state: ScrapeState) -> dict[str, str]:
     return {"SCRAPER_FINGERPRINT_TIER_EXIT": tier}
 
 
+def _stealth_browser_flavor(state: ScrapeState) -> str:
+    """[wave-91] The stealth browser flavor staged as ``STEALTH_BROWSER``:
+    ``"uc"`` or ``"cloak"`` (``""`` = no stealth).
+
+    ``"uc"`` (SeleniumBase UC mode + the local auth relay) ONLY when the uc
+    transport is the measured working identity:
+      (a) the PDP's measured probe method is a ``uc_`` rung AND that rung's
+          tier is residential (the relay is residential-only;
+          ``uc_residential`` is the only uc rung), or
+      (b) ``access_recipe.stealth=="uc"`` AND
+          ``access_recipe.proxy_tier=="residential"`` — the S14 resume
+          source: a resumed job may carry a sparse probe_result with no
+          measured methods at all (the round-2 resume hole).
+    Every other stealth-proven shape stages cloak exactly as before
+    (:func:`_needs_cloak`). Listing rungs never create the uc flavor (D6).
+    """
+    method = state.get("probe_method") or ""
+    if not method:
+        probe = state.get("probe_result") or {}
+        if isinstance(probe, dict):
+            conn = probe.get("connectivity") or {}
+            method = (
+                probe.get("method")
+                or (conn.get("method_that_worked") if isinstance(conn, dict) else "")
+                or ""
+            )
+    method = method if isinstance(method, str) else ""
+    if method.startswith("uc_") and method.endswith("_residential"):
+        return "uc"
+    sa = state.get("scraper_analysis") or {}
+    recipe = sa.get("access_recipe") if isinstance(sa, dict) else None
+    recipe = recipe if isinstance(recipe, dict) else {}
+    if (
+        str(recipe.get("stealth") or "") == "uc"
+        and str(recipe.get("proxy_tier") or "") == "residential"
+    ):
+        return "uc"
+    return "cloak" if _needs_cloak(state) else ""
+
+
 def _stealth_env(state: ScrapeState) -> dict[str, str]:
-    env = {"STEALTH_BROWSER": "cloak"} if _needs_cloak(state) else {}
+    # [wave-91] The flavor helper owns uc-vs-cloak: a uc-proven identity
+    # stages UC mode (the UC template consumes SCRAPER_UC_RELAY_PORT or
+    # self-relays); everything else stages cloak exactly as before.
+    flavor = _stealth_browser_flavor(state)
+    env = {"STEALTH_BROWSER": flavor} if flavor else {}
     tier = _scraper_proxy_tier(state)
     if tier:
         env["SCRAPER_PROXY_TIER"] = tier
@@ -1512,7 +1556,7 @@ def run_execution(state: ScrapeState, config: RunnableConfig | None = None) -> d
     # throttles the direct egress IP (job 324 myhouse) — refuse before any
     # launch, like the parse and sha walls above.
     try:
-        from ..draft_safety import ladder_preservation_violation
+        from ..draft_safety import ladder_preservation_violation, uc_probe_signal
 
         _ladder_violation = ladder_preservation_violation(
             scraper_path,
@@ -1520,6 +1564,9 @@ def run_execution(state: ScrapeState, config: RunnableConfig | None = None) -> d
             (state.get("scraper_analysis") or {}).get("strategy", "")
             if isinstance(state.get("scraper_analysis"), dict)
             else "",
+            # [wave-91] uc exemption rides the kwarg (the gate functions take
+            # no state) — a uc draft fetches through the relay, not the ladder.
+            probe_method=uc_probe_signal(state),
         )
     except Exception as _exc:
         logger.warning("run_execution: ladder gate errored: %s", _exc)

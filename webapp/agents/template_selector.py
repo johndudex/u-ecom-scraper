@@ -45,6 +45,25 @@ def select_template_file(state: dict[str, Any] | None) -> str:
         if str(_nav_fm).upper() == "POST":
             return "navigation_scraper.py"
         return "requests_scraper.py"
+    # [wave-91] uc transport: a uc-flavored recipe (or a measured uc_ rung)
+    # selects the UC template — the UC draft fetches through the local auth
+    # relay, never the /navigate ladder. This sits BEFORE the http_navigation
+    # branch because the uc derivation EMITS http_navigation (D6): uc-ness
+    # travels via method_that_worked + recipe.stealth, not the strategy name.
+    _uc_recipe = (
+        sa.get("access_recipe") if isinstance(sa, dict) else None
+    ) or {}
+    if not isinstance(_uc_recipe, dict):
+        _uc_recipe = {}
+    _uc_probe = state.get("probe_result") or {}
+    _uc_probe = _uc_probe if isinstance(_uc_probe, dict) else {}
+    _uc_conn = _uc_probe.get("connectivity") or {}
+    _uc_conn = _uc_conn if isinstance(_uc_conn, dict) else {}
+    _uc_measured = str(
+        _uc_probe.get("method") or _uc_conn.get("method_that_worked") or ""
+    )
+    if str(_uc_recipe.get("stealth") or "") == "uc" or _uc_measured.startswith("uc_"):
+        return "undetected_chromedriver_scraper.py"
     if strategy == "http_navigation":
         return "http_navigation_scraper.py"
     if strategy == "playwright":

@@ -221,6 +221,14 @@ class TestAntiBotEscalationUnchanged:
                     "status_code": 403,
                     "blocked": True,
                 },
+                # [wave-91] the uc rung sits LAST — an explicit fixture here
+                # documents that the full walk reaches it (unlisted rungs
+                # 403 by default; membership is asserted below).
+                "uc_residential": {
+                    "success": False,
+                    "status_code": 403,
+                    "blocked": True,
+                },
             },
         )
         result = probe_tools.run_probe_with_captcha_check(URL, job_id=0)
