@@ -2,14 +2,14 @@ requests>=2.32.0
 beautifulsoup4>=4.12.0
 lxml>=5.0.0
 html5lib>=1.1
-# PINNED (4.59.1, spike-validated 2026-12-06): UC mode is fingerprint-coupled
-# exactly like curl_cffi below — reconnect/stealth behavior changes between
-# releases, and the wave-91 uc_residential transport depends on the validated
-# pair (4.59.1 + chromedriver 158.0.8127.88). An unpinned bump silently
-# changes the transport. Residual: browser_service/Dockerfile's
-# `seleniumbase install chromedriver` floats with the apt Chrome version.
-seleniumbase==4.59.1
-selenium>=4.20.0
+# [wave-91 build fix] seleniumbase is DELIBERATELY NOT pinned here: the
+# uc_residential transport runs exclusively in browser_service, whose own
+# requirements pin the spike-validated 4.59.1 (+chromedriver 158 pair) in a
+# pytest-free image. Pinning it HERE broke every shared-image build
+# (4.59.1 requires pytest==9.1.1 on py>=3.11; webapp/requirements.txt pins
+# pytest>=8.3,<9.0 → ResolutionImpossible on Railway, 2026-12-06). The
+# django/celery images never execute SB — uc_relay is stdlib-only and the
+# wave-91 tests stub the seam via sys.modules.
 cloudscraper>=1.2.71
 httpx>=0.27.0
 # PINNED (spike-verified 0.16.2): the fingerprint probe rung impersonates a
