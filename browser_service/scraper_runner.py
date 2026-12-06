@@ -490,6 +490,27 @@ def _post_run(result: Any, scraper_path: str, elapsed: float) -> dict[str, Any]:
     }
 
 
+def _stage_uc_relay_port() -> int | None:
+    """[wave-91 D2/D3/D11] Port of the in-process uc relay, for stamping
+    SCRAPER_UC_RELAY_PORT into a uc draft's env.
+
+    Kill-switch + creds aware via browser_service/config.py's residential
+    loader (D3: the SAME loader family as the probe tier guard, so a
+    guard-pass implies relay-creds; PROXY_CONFIG_PATH honored). Starting the
+    relay here means every uc draft inherits a live port. Returns None when
+    the transport is off or unconfigured — the template then falls back to
+    its src.proxy self-relay, then no-proxy. Proxy values are never logged.
+    """
+    try:
+        import src.uc_relay as uc_relay
+
+        from .config import residential_upstream_loader
+    except Exception:
+        return None
+    uc_relay.set_credential_loader(residential_upstream_loader)
+    return uc_relay.get_relay_port()
+
+
 def run_scraper_script(
     scraper_path: str,
     args: list[str] | None = None,
@@ -565,7 +586,17 @@ def _run_scraper_script_impl(
     if env_overrides:
         env.update(env_overrides)
     _stealth = (env.get("STEALTH_BROWSER", "") or "").strip().lower()
-    if _stealth != "cloak":
+    if _stealth in ("cloak", "uc"):
+        # [wave-38/91] cloak AND uc drafts self-launch their own browser —
+        # handing either the shared Scraper Chrome's CDP endpoint is wrong
+        # (a uc draft would ignore it at best, and the pop keeps the relay
+        # transport the only proxy story inside the subprocess).
+        env.pop("BROWSER_CDP_ENDPOINT", None)
+        if _stealth == "uc":
+            port = _stage_uc_relay_port()
+            if port:
+                env["SCRAPER_UC_RELAY_PORT"] = str(port)
+    else:
         # [wave-38 T6] compose's SCRAPER_CDP_PORT env var is the deploy-time
         # source of truth (browser_pool reads the same var) — not a hard-coded
         # 9223 (ECONNREFUSED wherever they differ). Read DIRECTLY: a relative
@@ -576,8 +607,6 @@ def _run_scraper_script_impl(
         env["BROWSER_CDP_ENDPOINT"] = (
             f"http://127.0.0.1:{os.environ.get('SCRAPER_CDP_PORT', '9223')}"
         )
-    else:
-        env.pop("BROWSER_CDP_ENDPOINT", None)
 
     start = time.time()
     backoff = 10  # seconds, doubles each retry (capped at 60)

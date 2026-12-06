@@ -412,5 +412,7 @@ class TestGateWiring:
     def test_global_ratio_default_090(self):
         import pathlib
 
-        src = pathlib.Path(SERVER_PATH).read_text()
+        # [wave-91] the constant moved to fastapi-free capacity.py (probe.py
+        # needs it without fastapi); default unchanged.
+        src = pathlib.Path(SERVER_PATH).with_name("capacity.py").read_text()
         assert 'GLOBAL_MEMORY_GATE_RATIO", "0.90"' in src

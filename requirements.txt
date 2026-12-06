@@ -2,7 +2,13 @@ requests>=2.32.0
 beautifulsoup4>=4.12.0
 lxml>=5.0.0
 html5lib>=1.1
-seleniumbase>=4.30.0
+# PINNED (4.59.1, spike-validated 2026-12-06): UC mode is fingerprint-coupled
+# exactly like curl_cffi below — reconnect/stealth behavior changes between
+# releases, and the wave-91 uc_residential transport depends on the validated
+# pair (4.59.1 + chromedriver 158.0.8127.88). An unpinned bump silently
+# changes the transport. Residual: browser_service/Dockerfile's
+# `seleniumbase install chromedriver` floats with the apt Chrome version.
+seleniumbase==4.59.1
 selenium>=4.20.0
 cloudscraper>=1.2.71
 httpx>=0.27.0

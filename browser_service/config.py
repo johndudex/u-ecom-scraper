@@ -130,3 +130,17 @@ class ProxyConfig:
 
 def get_proxy_config() -> ProxyConfig:
     return ProxyConfig.get()
+
+
+def residential_upstream_loader():
+    """[wave-91 D3] Credential loader for the uc relay singleton: the SAME
+    loader family as the probe tier guard (``get_proxy_config`` → residential
+    tier), so a guard-pass implies relay-creds. Honors PROXY_CONFIG_PATH.
+    Returns ``(host, port, username, password)`` or None; the values are for
+    the relay only — never logged, never echoed."""
+    tier = get_proxy_config().get_tier("residential") or {}
+    host = tier.get("host")
+    username = tier.get("username")
+    if not host or not username:
+        return None
+    return (host, int(tier.get("port") or 0), username, tier.get("password") or "")

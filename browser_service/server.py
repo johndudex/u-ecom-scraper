@@ -22,6 +22,14 @@ from pydantic import BaseModel, Field
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from .browser_pool import browser_pool
+from .capacity import (
+    GLOBAL_MEMORY_GATE_RATIO,
+    PROBE_MAX_CONCURRENT,
+    _cgroup_memory_ratio,
+    _probe_slot_release,
+    _probe_slot_try_acquire,
+    probe_slots_in_use,
+)
 from .config import get_proxy_config
 from .probe import (
     _hard_kill_tree,
@@ -126,30 +134,10 @@ MAINT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="maint")
 PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="probe")
 
 # ── [wave-33 D2] probe-slot admission ────────────────────────────────────────
-# /probe-single capacity via a SECOND slot counter, deliberately NOT
-# PROBE_LOCK: the lock serializes a single-rung listing probe behind a
-# multi-minute /probe ladder (or /render), and the caller reports the
-# lock-wait as a site verdict ("playwright failed" for a site it never
-# actually tried). Slots bound concurrent browser-launching rungs instead;
-# excess callers get the same 429 shape the C1a callers already park on.
-# HTTP-flavoured rungs (direct_http_*, fingerprint_*) stay exempt — cheap
-# diagnostics, no browser, nothing to gate. The counter is only ever touched
-# from the event loop between awaits, so no lock of its own.
-PROBE_MAX_CONCURRENT = int(os.environ.get("PROBE_MAX_CONCURRENT", "2"))
-_probe_slots_in_use = 0
-
-
-def _probe_slot_try_acquire() -> bool:
-    global _probe_slots_in_use
-    if _probe_slots_in_use >= PROBE_MAX_CONCURRENT:
-        return False
-    _probe_slots_in_use += 1
-    return True
-
-
-def _probe_slot_release() -> None:
-    global _probe_slots_in_use
-    _probe_slots_in_use = max(0, _probe_slots_in_use - 1)
+# [wave-91] PROBE_MAX_CONCURRENT + the slot counter/acquire/release moved to
+# fastapi-free browser_service/capacity.py (imported above) so probe.py can
+# mirror the admission line without importing server (fastapi). The acquire/
+# release call sites below are unchanged.
 
 
 # ── [wave-33 E1] windowed rejection counters ─────────────────────────────────
@@ -307,42 +295,10 @@ def _maint_task(label: str, fn):
 # already near its ceiling — Errno 11 (fork EAGAIN) under pressure was the
 # root cause of the prod 502 windows. Falls OPEN when the cgroup files are
 # unreadable (non-Linux cgroup v2 layouts); set ≤0 to disable.
+# [wave-91] GLOBAL_MEMORY_GATE_RATIO (the C1b gate for the OTHER browser
+# surfaces) and the _cgroup_memory_ratio reader both moved to fastapi-free
+# browser_service/capacity.py (imported above); _admit below is unchanged.
 NAVIGATE_MEMORY_GATE_RATIO = float(os.environ.get("NAVIGATE_MEMORY_GATE_RATIO", "0.85"))
-# [wave-33 C1b] capacity admission for the OTHER browser-launching surfaces
-# (/probe-single browser rungs, /scrape). Looser than navigate's 0.85: a
-# timed-out probe caller is re-driven soon after, and /scrape is a bounded
-# pool — both deserve headroom before the ceiling.
-GLOBAL_MEMORY_GATE_RATIO = float(os.environ.get("GLOBAL_MEMORY_GATE_RATIO", "0.90"))
-
-
-def _cgroup_memory_ratio() -> float | None:
-    """Current cgroup memory usage / limit, or None when undeterminable.
-
-    Reads cgroup v2 first (/sys/fs/cgroup/memory.{current,max}), then v1.
-    ``max``/unlimited limits yield None (no meaningful ratio).
-    """
-    try:
-        with open("/sys/fs/cgroup/memory.current") as fh:
-            current = int(fh.read().strip())
-        with open("/sys/fs/cgroup/memory.max") as fh:
-            raw = fh.read().strip()
-        if raw == "max":
-            return None
-        limit = int(raw)
-        return (current / limit) if limit > 0 else None
-    except (OSError, ValueError):
-        pass
-    try:
-        with open("/sys/fs/cgroup/memory/memory.usage_in_bytes") as fh:
-            current = int(fh.read().strip())
-        with open("/sys/fs/cgroup/memory/memory.limit_in_bytes") as fh:
-            limit = int(fh.read().strip())
-        # v1 reports a huge sentinel for "no limit"
-        if limit <= 0 or limit > (1 << 60):
-            return None
-        return current / limit
-    except (OSError, ValueError):
-        return None
 
 
 def _derived_retry_after(base: float | None = None) -> int:
@@ -1954,7 +1910,7 @@ class SingleProbeRequest(BaseModel):
             "fingerprint_chrome_residential, fingerprint_safari184_none, "
             "fingerprint_safari184_datacenter, fingerprint_safari184_residential, "
             "playwright_none, playwright_datacenter, playwright_residential, "
-            "cloak_none, cloak_datacenter, cloak_residential. "
+            "cloak_none, cloak_datacenter, cloak_residential, uc_residential. "
             "(uc_chrome_* are accepted as deprecated aliases for cloak_*.)"
         )
     )
@@ -2028,8 +1984,8 @@ class NavigateRequest(BaseModel):
     url: str
     actions: list[NavigateAction] = Field(default_factory=list)
     extract: dict[str, str] = Field(default_factory=dict)  # name -> CSS selector
-    method_hint: str = "auto"  # "auto" | "playwright" | "cloak"
-    stealth: str = "auto"  # "auto" | "cloak" | "none"
+    method_hint: str = "auto"  # "auto" | "playwright" | "cloak" | "uc"
+    stealth: str = "auto"  # "auto" | "cloak" | "none" | "uc"
     proxy_tier: str = "none"  # "none" | "datacenter" | "residential"
     country: Optional[str] = None
     timeout: int = Field(default=60, ge=5, le=180)  # seconds, per-call
@@ -2365,7 +2321,7 @@ async def health():
             "navigate_slots_total": NAVIGATE_MAX_CONCURRENT,
             "navigate_queued": nav_queued,
             # [wave-33 D2]
-            "probe_slots_busy": min(_probe_slots_in_use, PROBE_MAX_CONCURRENT),
+            "probe_slots_busy": min(probe_slots_in_use(), PROBE_MAX_CONCURRENT),
             "probe_slots_total": PROBE_MAX_CONCURRENT,
             "uptime_seconds": time.time() - PROCESS_START,
             "health_elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
@@ -2487,6 +2443,7 @@ async def probe_single(request: SingleProbeRequest):
         _try_direct_http,
         _try_fingerprint,
         _try_playwright,
+        _try_uc_residential,
     )
     from src.geo import detect_country as _detect_country
 
@@ -2626,6 +2583,20 @@ async def probe_single(request: SingleProbeRequest):
             request.url,
             "residential",
             min(request.timeout, 45),
+            country=country,
+            launch_hook=lambda ctx: _ephemeral_track(call_id, [ctx.root_pid]),
+        ),
+        # [wave-91 D4/D12] UC mode + the local residential auth relay — the
+        # LAST rung of the ladder (politeness: only reached after
+        # cloak_residential failed). Auth flows through src.uc_relay so
+        # Chrome never sees a 407; the rung sets needs_akamai_bypass=False
+        # always (the bypass arm re-runs cloak at this tier, which already
+        # failed), and the driver PID lands in the ephemeral registry via
+        # the launch hook so the deadline arm can still kill it.
+        "uc_residential": lambda: _try_uc_residential(
+            request.url,
+            "residential",
+            timeout=min(request.timeout, 60),
             country=country,
             launch_hook=lambda ctx: _ephemeral_track(call_id, [ctx.root_pid]),
         ),
@@ -3518,18 +3489,21 @@ async def navigate(request: NavigateRequest):
     """
     global _navigate_in_flight
 
-    # Validate stealth: a non-{auto,cloak,none} value (e.g. an unfilled
+    # Validate stealth: a non-{auto,cloak,none,uc} value (e.g. an unfilled
     # "{STEALTH}" placeholder that leaked through) used to fall through silently
     # to playwright (no cloak) and block anti-bot sites. Reject it loudly so the
     # bug surfaces at the first request instead of as a 0-item result.
-    if request.stealth and request.stealth not in ("auto", "cloak", "none"):
+    # [wave-91 D7] "uc" is accepted for the FETCH shape only (see the 400s
+    # below): no actions, residential tier only — the relay is residential-
+    # only and a uc session cannot replay Selenium actions.
+    if request.stealth and request.stealth not in ("auto", "cloak", "none", "uc"):
         return JSONResponse(
             status_code=400,
             content={
                 "success": False,
                 "error": (
                     f"Unsupported stealth: {request.stealth!r}. "
-                    "Use 'auto', 'cloak', or 'none'."
+                    "Use 'auto', 'cloak', 'none', or 'uc'."
                 ),
             },
         )
@@ -3537,18 +3511,49 @@ async def navigate(request: NavigateRequest):
     # Resolve method_hint
     method = request.method_hint
     if method == "auto":
-        method = "cloak" if request.stealth == "cloak" else "playwright"
-    if method not in ("playwright", "cloak"):
+        method = (
+            "uc"
+            if request.stealth == "uc"
+            else ("cloak" if request.stealth == "cloak" else "playwright")
+        )
+    if method not in ("playwright", "cloak", "uc"):
         return JSONResponse(
             status_code=400,
             content={
                 "success": False,
                 "error": (
                     f"Unsupported method_hint: {request.method_hint!r}. "
-                    "Use 'auto', 'playwright', or 'cloak'."
+                    "Use 'auto', 'playwright', 'cloak', or 'uc'."
                 ),
             },
         )
+
+    if method == "uc":
+        # [wave-91 D7] fetch-shape contract — reject loudly BEFORE the gates
+        # so a caller learns the shape is unsupported at request time.
+        if request.actions:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error": (
+                        "uc transport is fetch-only in wave-91 — actions are "
+                        "not supported (SeleniumBase sessions cannot replay "
+                        "the Playwright action adapter)"
+                    ),
+                },
+            )
+        if request.proxy_tier != "residential":
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error": (
+                        "uc transport is residential-only — the auth relay "
+                        f"has no '{request.proxy_tier}' tier"
+                    ),
+                },
+            )
 
     if request.return_what not in ("all", "html", "data", "none"):
         return JSONResponse(
@@ -3602,6 +3607,47 @@ async def navigate(request: NavigateRequest):
     try:
         async with NAVIGATE_SEMAPHORE:
             loop = asyncio.get_event_loop()
+            # [wave-91 D7/F8] minimal uc arm — fetch shape only (validated
+            # above), routed AFTER the W4 memory gate and inside this
+            # semaphore: same admission discipline as the other browser arms.
+            # uc-proven drafts self-launch via the UC template and never call
+            # /navigate; full action support is a follow-up wave if PX-class
+            # listings ever need browser discovery.
+            if method == "uc":
+                from .probe import _navigate_uc_fetch
+
+                try:
+                    result = await asyncio.wait_for(
+                        loop.run_in_executor(
+                            NAVIGATE_EXECUTOR,
+                            _navigate_uc_fetch,
+                            request.url,
+                            request.proxy_tier,
+                            request.timeout,
+                        ),
+                        timeout=request.timeout + 30,
+                    )
+                except asyncio.TimeoutError:
+                    _record_nav_outcome("fail")
+                    _log_nav_outcome(
+                        "fail", 408, request.url, (time.monotonic() - start) * 1000
+                    )
+                    return JSONResponse(
+                        status_code=408,
+                        content={
+                            "success": False,
+                            "error": (
+                                f"navigate timed out after {request.timeout + 30}s"
+                            ),
+                            "elapsed": round(time.monotonic() - start, 2),
+                        },
+                    )
+                result["elapsed"] = round(time.monotonic() - start, 2)
+                # the transport completed (a blocked page is a site verdict,
+                # not a system failure — matches the browser arms)
+                _record_nav_outcome("ok")
+                _log_nav_outcome("ok", 200, request.url, result["elapsed"] * 1000)
+                return JSONResponse(content=result)
             # B2: two attempts. An infra-class failure (Chrome crash, launch
             # failure, resource pressure) gets ONE bounded self-heal round —
             # real CDP probe + restart of any dead persistent Chrome — before

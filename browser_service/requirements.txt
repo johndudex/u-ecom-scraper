@@ -1,6 +1,14 @@
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.32,<1.0
-seleniumbase>=4.30.0
+# PINNED (4.59.1, spike-validated 2026-12-06): UC mode is fingerprint-coupled
+# exactly like curl_cffi/cloakbrowser below — reconnect + stealth behavior
+# changes between releases, and the uc_residential probe rung depends on the
+# validated pair (4.59.1 + chromedriver 158.0.8127.88, W91-04). An unpinned
+# bump silently changes the transport. RESIDUAL DRIFT: the Dockerfile's
+# `seleniumbase install chromedriver` still floats with the apt Chrome
+# version — a base-image Chrome bump re-couples driver+browser and must be
+# re-validated (same doctrine as the cloak/curl_cffi pins).
+seleniumbase==4.59.1
 selenium>=4.20.0
 # PINNED (1.61.0, e2e-verified incl. the ephemeral-launch poison RCA of
 # 2026-09-03): playwright's sync API binds every handle to the creating

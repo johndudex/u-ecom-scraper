@@ -26,6 +26,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 SERVER_PATH = os.path.join(ROOT, "browser_service", "server.py")
+# [wave-91] the capacity primitives (_cgroup_memory_ratio, GLOBAL_MEMORY_
+# GATE_RATIO, probe slots) moved to fastapi-free browser_service/capacity.py.
+CAPACITY_PATH = os.path.join(ROOT, "browser_service", "capacity.py")
 
 
 def _src() -> str:
@@ -152,7 +155,14 @@ class TestNavigateMemoryGate:
         assert 'await _admit("navigate", NAVIGATE_MEMORY_GATE_RATIO)' in src
 
     def test_memory_ratio_reader_handles_v2_v1_and_missing(self):
-        fn = _exec_helper("_cgroup_memory_ratio")
+        # [wave-91] the reader moved to browser_service/capacity.py (probe.py
+        # needs it without fastapi); contract unchanged.
+        src = open(CAPACITY_PATH, encoding="utf-8").read()
+        m = re.search(r"^def _cgroup_memory_ratio\(.*?(?=^def |^class |^[A-Za-z_])", src, re.M | re.S)
+        assert m, "_cgroup_memory_ratio not found in capacity.py"
+        ns: dict = {"__name__": "t_w4"}
+        exec(compile(m.group(0), "<_cgroup_memory_ratio>", "exec"), ns)
+        fn = ns["_cgroup_memory_ratio"]
         ratio = fn()
         # On the test host (cgroup v1 or v2, or neither) any outcome is fine
         # as long as it never raises and stays a plausible ratio.

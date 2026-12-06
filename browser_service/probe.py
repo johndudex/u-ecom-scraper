@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
 
@@ -19,10 +20,26 @@ from src.page_analysis import (
     has_price,
     is_blocked,
 )
+from src.uc_relay import (
+    UC_TRANSPORT_ENV,
+    get_relay_port,
+    set_credential_loader,
+    uc_transport_enabled,
+)
 
-from .config import get_proxy_config
+from .capacity import (
+    GLOBAL_MEMORY_GATE_RATIO,
+    _cgroup_memory_ratio,
+    probe_slots_available,
+)
+from .config import get_proxy_config, residential_upstream_loader
 
 logger = logging.getLogger(__name__)
+
+# [wave-91 D3] the relay singleton resolves creds via the SAME loader family
+# as the tier guard (get_proxy_config → residential tier), so guard-pass
+# implies relay-creds. Injection is inert where no creds are configured.
+set_credential_loader(residential_upstream_loader)
 
 DISPLAY = os.environ.get("DISPLAY", ":98")
 DEFAULT_TIMEOUT = 60
@@ -39,6 +56,15 @@ PROXY_TIERS = ["none", "datacenter", "residential"]
 # ProbeCache ``start_method`` values naming ``uc_chrome_*`` are aliased to
 # ``cloak_*`` via ``_resolve_start_method`` so cached hints keep working.
 # See docs/browser-service-rework-plan.md.
+#
+# [wave-91] ``uc_residential`` is a NEW last rung, NOT a restoration of the
+# removed ``uc_chrome_*`` rungs: new mechanism (a local ``src.uc_relay`` auth
+# relay — ALL extension-based proxy auth is dead on Chrome 158, and a 407
+# that reaches Chrome deadlocks UC's reconnect), new position (LAST — a
+# residential-class Chrome launch is only spent after cloak_residential
+# failed), new target class (PerimeterX-style blocks cloak cannot pass).
+# The legacy aliases above still resolve uc_chrome_* → cloak_*; they are
+# untouched by this rung.
 ESCALATION_STEPS = [
     ("direct_http", "none"),
     ("playwright_none", "none"),
@@ -49,6 +75,7 @@ ESCALATION_STEPS = [
     ("direct_http_residential", "residential"),
     ("playwright_residential", "residential"),
     ("cloak_residential", "residential"),
+    ("uc_residential", "residential"),
 ]
 
 # ── curl_cffi fingerprint sub-ladder (T3.8) ───────────────────────────────
@@ -96,11 +123,23 @@ def _fingerprint_steps_for_tier(proxy_tier: str) -> list[tuple[str, str]]:
 def active_escalation_steps() -> list[tuple[str, str]]:
     """The escalation ladder actually run: ``ESCALATION_STEPS`` with the
     fingerprint rungs spliced in after each tier's plain-HTTP step (or the
-    unmodified base ladder when ``SCRAPER_PROBE_FINGERPRINT_STEP=0``)."""
+    unmodified base ladder when ``SCRAPER_PROBE_FINGERPRINT_STEP=0``).
+
+    [wave-91 D8] the uc rung is additionally filtered out entirely while
+    ``SCRAPER_UC_TRANSPORT=0`` — with the switch on (default) the ladder is
+    the pre-wave behavior plus one last rung."""
+    if not uc_transport_enabled():
+        base = [
+            (name, tier)
+            for name, tier in ESCALATION_STEPS
+            if not name.startswith(UC_METHOD_PREFIX)
+        ]
+    else:
+        base = list(ESCALATION_STEPS)
     if not fingerprint_step_enabled():
-        return list(ESCALATION_STEPS)
+        return base
     steps: list[tuple[str, str]] = []
-    for step_name, proxy_tier in ESCALATION_STEPS:
+    for step_name, proxy_tier in base:
         steps.append((step_name, proxy_tier))
         if step_name.startswith("direct_http"):
             steps.extend(_fingerprint_steps_for_tier(proxy_tier))
@@ -120,6 +159,35 @@ def parse_fingerprint_method(method_name: str) -> Optional[tuple[str, str]]:
     if not sep or profile not in FINGERPRINT_PROFILES or proxy_tier not in PROXY_TIERS:
         return None
     return profile, proxy_tier
+
+
+# ── [wave-91 D4/D8] uc_residential rung (UC mode + residential relay) ─────
+# ONE kill switch for the whole transport (D8), defined ONCE in
+# src/uc_relay.py and consumed here (imported as UC_TRANSPORT_ENV /
+# uc_transport_enabled); exactly "0" turns the rung off at call time.
+UC_METHOD_PREFIX = "uc_"
+# Residential-only (D4): the transport exists for PX-class blocks and
+# politeness says don't spend residential-class launches on lower tiers.
+UC_RUNG_TIERS = ("residential",)
+UC_RUNG_TIMEOUT_CAP = 60
+
+
+def parse_uc_method(method_name: str) -> str | None:
+    """Split a uc method name into its proxy tier.
+
+    ``uc_residential`` → ``"residential"``. Returns None for anything that is
+    not a uc step — NO wildcard ``uc_`` catch (unknown uc_* names fall
+    through dispatch to None, mirroring :func:`parse_fingerprint_method`).
+    Gated to :data:`UC_RUNG_TIERS` so legacy ``uc_chrome_*`` names (which
+    alias to cloak anyway) and any future non-residential flavor never
+    dispatch here by accident.
+    """
+    if not method_name.startswith(UC_METHOD_PREFIX):
+        return None
+    tier = method_name[len(UC_METHOD_PREFIX):]
+    if tier not in UC_RUNG_TIERS:
+        return None
+    return tier
 
 
 # Legacy probe-method aliases. ``uc_chrome`` is gone (consolidated into cloak);
@@ -167,6 +235,15 @@ def _dispatch_step(
         profile, tier = fingerprint
         return _try_fingerprint(
             url, tier, profile=profile, timeout=min(timeout, 20), country=country
+        )
+    uc_tier = parse_uc_method(method_name)
+    if uc_tier:
+        return _try_uc_residential(
+            url,
+            uc_tier,
+            timeout=min(timeout, UC_RUNG_TIMEOUT_CAP),
+            country=country,
+            launch_hook=launch_hook,
         )
     if method_name.startswith("cloak_"):
         tier = method_name.replace("cloak_", "")
@@ -443,6 +520,12 @@ def _refetch_html(
     a lightweight fetch to get the full page source.
     """
     try:
+        if parse_uc_method(step_name):
+            # [wave-91 D12/W91-11] a uc session captures its HTML inline via
+            # _capture_html_for_render; an automatic re-fetch here would be a
+            # SECOND uc_open in the same SB session — the documented death.
+            return ""
+
         if step_name == "direct_http" or step_name.startswith("direct_http_"):
             import httpx
             from src.page_analysis import get_user_agent
@@ -1218,6 +1301,55 @@ def _classify_block(html: str, status_code: int = 0) -> Optional[str]:
     return None
 
 
+# ── [wave-91] uc rung block classification ─────────────────────────────────
+# The shared ``_classify_block`` borrows ``src.page_analysis.BLOCK_PATTERNS``
+# whose generic substrings ("please enable javascript" noscript tags,
+# "blocked" CSP/JS strings, "referenceerror") sit in the head of healthy
+# e-commerce pages: the yeti.com E2E run fetched the FULL 185417-byte PDP
+# (byte-identical to the W91-12 spike) and the borrowed classifier rejected
+# it ``block=antibot``. The uc rung classifies PX-class challenge markers
+# anywhere (zero hits on the real content page — spike-validated marker
+# set), while generic markers apply only to SMALL pages, because a real
+# challenge/interstitial page is tiny and real content is not.
+_UC_CHALLENGE_MARKERS = (
+    "px-captcha",
+    "press & hold",
+    "press and hold",
+    "human challenge",
+    "access denied",
+    "access-denied",
+    "request blocked",
+    "client side authentication",
+    "unusual traffic",
+    "are you a robot",
+    "please verify you are a human",
+    "akamai bot manager",
+)
+_UC_SMALL_PAGE_BYTES = 50_000
+
+
+def _classify_uc_block(html: str) -> Optional[str]:
+    """Classify block state for the uc rung (content-aware).
+
+    Same contract as :func:`_classify_block` minus ``status_code`` (selenium
+    has no response object) and minus the generic-substring false positives
+    on large real content pages (see comment above).
+    """
+    if not html or len(html) < 200:
+        return "empty"
+    lower = html.lower()
+    if "px-captcha" in lower or "press & hold" in lower or "press and hold" in lower:
+        return "captcha"
+    if any(m in lower for m in _UC_CHALLENGE_MARKERS):
+        return "antibot"
+    if len(html) < _UC_SMALL_PAGE_BYTES:
+        if "captcha" in lower:
+            return "captcha"
+        if is_blocked(html):
+            return "antibot"
+    return None
+
+
 def _try_direct_http(url: str, timeout: int = 15, proxy_tier: str = "none", country: Optional[str] = None) -> Optional[dict]:
     try:
         import httpx
@@ -1763,6 +1895,291 @@ def _try_cloak(
     finally:
         if ctx:
             ctx.close()
+
+
+# Bounded challenge/hydration settle for the uc rung — there is no Playwright
+# page object here, only SB's page source. Both knobs are module constants so
+# tests (and impatient operators) can shorten them.
+UC_SETTLE_BUDGET_S = float(os.environ.get("UC_SETTLE_BUDGET_S", "10"))
+_UC_SETTLE_POLL_S = 1.0
+
+
+def _uc_settle_source(sb, budget_s: float) -> str:
+    """Read SB page source once it stops looking blocked/empty.
+
+    Mirror of :func:`_settle_past_challenge` for a SeleniumBase session:
+    polls ``sb.get_page_source()`` bounded — a healthy page returns
+    immediately, while a challenge keeps its LAST read so a persistent block
+    still classifies as blocked, honestly, on settled evidence.
+    """
+    deadline = time.time() + max(0.5, budget_s)
+    html = ""
+    while True:
+        try:
+            html = sb.get_page_source() or ""
+        except Exception:
+            html = ""
+        if len(html) > 2000 and not is_blocked(html[:5000]):
+            return html
+        if time.time() >= deadline:
+            return html
+        time.sleep(_UC_SETTLE_POLL_S)
+
+
+def _uc_capacity_available() -> bool:
+    """[wave-91 F3] The /probe walk has NO per-rung admission (server's
+    ``_admit`` fires only on /probe-single), so the uc rung mirrors the
+    memory+slot gate itself. Slot check is a PEEK, not an acquire: on
+    /probe-single the endpoint already holds this call's slot, and the rung
+    must not double-charge it."""
+    ratio = _cgroup_memory_ratio()
+    if (
+        GLOBAL_MEMORY_GATE_RATIO > 0
+        and ratio is not None
+        and ratio >= GLOBAL_MEMORY_GATE_RATIO
+    ):
+        logger.info(
+            "UC rung: memory gate (ratio=%.2f >= %.2f) — refusing launch",
+            ratio,
+            GLOBAL_MEMORY_GATE_RATIO,
+        )
+        return False
+    if not probe_slots_available():
+        logger.info("UC rung: probe slots exhausted — refusing launch")
+        return False
+    return True
+
+
+def _try_uc_residential(
+    url: str,
+    proxy_tier: str,
+    timeout: int = 60,
+    country: str | None = None,
+    launch_hook=None,
+) -> dict | None:
+    """Probe via SeleniumBase UC mode through the local auth relay.
+
+    [wave-91 D4/D12] LAST rung of the ladder (only reached after
+    cloak_residential failed): UC Chromium pointed at the ``src.uc_relay``
+    relay on 127.0.0.1 — the relay injects Proxy-Authorization toward the
+    residential upstream, so Chrome never sees a 407 (all extension-based
+    auth is dead on Chrome 158). Per-page session discipline: ONE
+    ``uc_open_with_reconnect`` per SB session (W91-11: a second uc_open in
+    one session dies after an error page).
+
+    Result mirrors ``_try_cloak`` (``needs_browser``/``needs_stealth`` True,
+    plus ``needs_uc: True``) minus ``status_code`` (no response object on
+    selenium — consumers use .get, so omitting it is safe) and minus
+    selector_tests (run_selector_tests needs a Playwright page).
+    ``needs_akamai_bypass`` is ALWAYS explicitly False: the bypass arm re-runs
+    cloak at this rung's tier, which already failed by the time uc ran.
+
+    ``country`` is accepted for dispatch-shape parity with the sibling rungs
+    but deliberately unused: relay credentials are tier-level (D3), not
+    geo-suffixed. Returns None only when the rung is unavailable (kill
+    switch, unconfigured tier, capacity, no relay) or the session raised.
+    """
+    method_name = f"uc_{proxy_tier}"
+    if not uc_transport_enabled():
+        logger.info("UC rung: disabled (%s=0)", UC_TRANSPORT_ENV)
+        return None
+    if not _proxy_tier_configured("residential"):
+        return None
+    if not _uc_capacity_available():
+        return None
+    relay_port = get_relay_port()
+    if not relay_port:
+        logger.info("UC rung: relay unavailable (no creds/kill switch) — skipped")
+        return None
+
+    proxy_arg = f"127.0.0.1:{relay_port}"
+    sb_kwargs = {
+        "uc": True,
+        "xvfb": True,
+        "proxy": proxy_arg,
+        "chromium_arg": [
+            f"--proxy-server=http://{proxy_arg}",
+            "--disable-blink-Features=AutomationControlled",
+        ],
+    }
+    driver_pid: int | None = None
+    try:
+        # dependency doctrine (same seam as curl_cffi/cloakbrowser): the
+        # import is function-local so probe.py stays importable where the
+        # browser-image dependency is absent.
+        from seleniumbase import SB
+
+        with SB(**sb_kwargs) as sb:
+            sb.uc_open_with_reconnect(url, reconnect_time=4)
+            # [wave-91 F9] capture the driver PID AFTER uc_open_with_reconnect
+            # completes — the reconnect can recycle the driver process.
+            try:
+                driver_pid = int(sb.driver.service.process.pid)
+            except Exception:
+                driver_pid = None
+            if launch_hook is not None and driver_pid:
+                try:
+                    launch_hook(SimpleNamespace(root_pid=driver_pid))
+                except Exception as hook_exc:
+                    logger.warning(
+                        "launch_hook failed: %s: %s",
+                        type(hook_exc).__name__,
+                        str(hook_exc)[:120],
+                    )
+            html = _uc_settle_source(sb, min(UC_SETTLE_BUDGET_S, float(timeout)))
+            if _classify_uc_block(html) is not None:
+                # ONE best-effort challenge handle, then one re-read (W91-12
+                # fact 3: the handle is not spike-verified — best effort
+                # only, exceptions swallowed).
+                try:
+                    sb.uc_gui_handle_captcha()
+                except Exception as exc:
+                    logger.info(
+                        "UC rung: captcha handle unavailable: %s: %s",
+                        type(exc).__name__,
+                        str(exc)[:120],
+                    )
+                try:
+                    html = sb.get_page_source() or ""
+                except Exception:
+                    pass
+            _capture_html_for_render(html)
+            title = ""
+            try:
+                title = (sb.get_title() or "")[:200]
+            except Exception:
+                pass
+            jsonld = extract_jsonld(html)
+            meta = extract_meta_tags(html)
+            body_text = _extract_body_text(html)
+            block_class = _classify_uc_block(html)
+
+            has_content = len(html) > 2000 and block_class is None
+            if has_content:
+                return {
+                    "success": True,
+                    "method": method_name,
+                    "proxy_tier": proxy_tier,
+                    "title": title,
+                    "body_length": len(html),
+                    "body_text": body_text,
+                    "needs_browser": True,
+                    "needs_stealth": True,
+                    "needs_uc": True,
+                    "blocked": False,
+                    "needs_akamai_bypass": False,  # D12 — never from uc
+                    "jsonld": jsonld,
+                    "meta": meta,
+                    "selector_results": "Skipped — selenium session",
+                    "error": "",
+                }
+            logger.info(
+                "UC (%s) rejected: bytes=%d block=%s",
+                method_name, len(html), block_class,
+            )
+            return {
+                "success": False,
+                "method": method_name,
+                "proxy_tier": proxy_tier,
+                "title": title,
+                "body_length": len(html),
+                "body_text": body_text,
+                "needs_browser": True,
+                "needs_stealth": True,
+                "needs_uc": True,
+                "blocked": block_class is not None,
+                "needs_akamai_bypass": False,  # D12 — never from uc
+                "jsonld": jsonld,
+                "meta": meta,
+                "selector_results": "Skipped — selenium session",
+                "error": f"uc transport rejected (block={block_class or 'unknown'})",
+            }
+    except Exception as exc:
+        logger.info(
+            "UC (%s) failed: %s: %s",
+            method_name, type(exc).__name__, str(exc)[:150],
+        )
+        if driver_pid:
+            # orphan hygiene: SB's own quit is best-effort; a hung driver
+            # tree (incl. the Xvfb display _kill_orphan_chrome never matches)
+            # dies here instead of leaking.
+            killed = _hard_kill_tree(driver_pid)
+            if killed:
+                logger.warning(
+                    "UC rung: SIGKILLed %d process(es) under driver PID %d",
+                    killed, driver_pid,
+                )
+        return None
+
+
+def _navigate_uc_fetch(url: str, proxy_tier: str = "residential", timeout: int = 60):
+    """[wave-91 D7] /navigate uc arm: ONE SB session + relay, fetch shape.
+
+    Lives next to the probe rung so the seleniumbase seam stays single. The
+    uc-proven drafts self-launch via the UC template and never call
+    /navigate — this arm exists so a uc transport exists for one-shot
+    fetches (e.g. a navigation job's phase-1 listing read on a PX site).
+
+    Returns a NavigateResponse-shaped dict (html/title/status_code/blocked);
+    never raises. HTML comes from the rung's inline capture (the /render
+    side-channel) — an automatic re-fetch would be a 2nd uc_open in the
+    session (W91-11), which is why server.py's _refetch-style paths never
+    re-drive a uc method.
+    """
+    failure = {
+        "success": False,
+        "url": url,
+        "status_code": 0,
+        "title": "",
+        "html": "",
+        "html_truncated": False,
+        "html_len": 0,
+        "data": {},
+        "blocked": True,
+        "blocked_type": "uc_unavailable",
+        "method_used": "uc",
+        "stealth_used": True,
+        "cookies": [],
+        "actions_run": [],
+        "errors": [],
+        "error": "",
+    }
+    if not uc_transport_enabled():
+        failure["error"] = "uc transport disabled (SCRAPER_UC_TRANSPORT=0)"
+        return failure
+    if not get_relay_port():
+        failure["error"] = "uc relay unavailable (residential creds not configured?)"
+        return failure
+
+    global _render_captured_html, _render_captured_truncated
+    _render_captured_html = ""
+    _render_captured_truncated = False
+    probe_result = _try_uc_residential(
+        url, "residential", timeout=min(int(timeout), UC_RUNG_TIMEOUT_CAP)
+    )
+    html = _render_captured_html or ""
+    if not probe_result:
+        failure["error"] = failure["error"] or "uc session failed (see browser_service log)"
+        return failure
+    success = bool(probe_result.get("success"))
+    return {
+        "success": success,
+        "url": url,
+        "status_code": 200 if success else 0,
+        "title": probe_result.get("title", ""),
+        "html": html,
+        "html_truncated": _render_captured_truncated,
+        "html_len": len(html),
+        "data": {},
+        "blocked": bool(probe_result.get("blocked")),
+        "blocked_type": "antibot" if probe_result.get("blocked") else None,
+        "method_used": probe_result.get("method", "uc_residential"),
+        "stealth_used": True,
+        "cookies": [],
+        "actions_run": [],
+        "errors": [],
+        "error": probe_result.get("error", "") or None,
+    }
 
 
 def _detect_akamai(html: str, status_code: int = 0) -> bool:

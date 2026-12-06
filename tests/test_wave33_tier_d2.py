@@ -36,6 +36,9 @@ import django  # noqa: E402
 django.setup()
 
 SERVER_PATH = os.path.join(ROOT, "browser_service", "server.py")
+# [wave-91] the slot counter + its constant moved to fastapi-free capacity.py
+# (probe.py mirrors admission without importing server/fastapi).
+CAPACITY_PATH = os.path.join(ROOT, "browser_service", "capacity.py")
 
 
 def _grab(name: str, path: str = SERVER_PATH) -> str:
@@ -68,8 +71,8 @@ class TestProbeSlots:
     @staticmethod
     def _ns(cap: int = 2) -> dict:
         ns: dict = {"PROBE_MAX_CONCURRENT": cap, "_probe_slots_in_use": 0}
-        exec(compile(_grab("_probe_slot_try_acquire"), "<a>", "exec"), ns)
-        exec(compile(_grab("_probe_slot_release"), "<b>", "exec"), ns)
+        exec(compile(_grab("_probe_slot_try_acquire", CAPACITY_PATH), "<a>", "exec"), ns)
+        exec(compile(_grab("_probe_slot_release", CAPACITY_PATH), "<b>", "exec"), ns)
         return ns
 
     def test_acquire_below_cap_then_refuse_at_cap(self):
@@ -103,7 +106,8 @@ class TestProbeSingleWiring:
         assert "PROBE_LOCK" not in _probe_single_body()
 
     def test_config_env_tunable_default_2(self):
-        src = open(SERVER_PATH, encoding="utf-8").read()
+        # [wave-91] the constant lives in capacity.py now.
+        src = open(CAPACITY_PATH, encoding="utf-8").read()
         assert (
             'PROBE_MAX_CONCURRENT = int(os.environ.get("PROBE_MAX_CONCURRENT", "2"))'
             in src
@@ -134,10 +138,11 @@ class TestProbeSingleWiring:
         assert "_probe_slot_release()" in fin, "slot must free on EVERY exit path"
 
     def test_launch_hook_on_all_browser_rungs_only(self):
-        """9 browser rungs (3 playwright + 3 cloak + 3 uc_chrome aliases) track
-        their roots; the HTTP-flavoured rungs stay launch-free."""
+        """10 browser rungs (3 playwright + 3 cloak + 3 uc_chrome aliases +
+        wave-91's uc_residential) track their roots; the HTTP-flavoured rungs
+        stay launch-free."""
         body = _probe_single_body()
-        assert body.count("launch_hook=") == 9
+        assert body.count("launch_hook=") == 10
         for line in body.splitlines():
             if "_try_direct_http(" in line or "_try_fingerprint(" in line:
                 assert "launch_hook" not in line
