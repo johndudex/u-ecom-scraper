@@ -2771,6 +2771,15 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     };
     intakeState.job = data; intakeState.jobId = n; intakeState.terminal = false;
     intakeState.cfgPopulated = false;
+    // [wave-90 UI fix] SPA job switches (library "Open" / deep links) reuse the
+    // live DOM: config textareas hydrated for the PREVIOUS job kept their values,
+    // and refreshJobData's !value.trim() guards (which protect user edits from the
+    // 4s poll) then refused to overwrite them — job 2420 showed ysl.com's listing
+    // URL until a hard refresh. A fresh job context means stale values are garbage
+    // by definition: clear once HERE, never in refreshJobData (poll no-clobber stays).
+    ['cfg-listing-text','cfg-list-text','cfg-search-kw','cfg-search-url',
+     'nav-listing-text','nav-list-text','nav-search-kw','nav-search-url'
+    ].forEach(function(id_){ var el=X('#'+id_); if(el) el.value=''; });
     X('#job-title').textContent = 'Job #'+jid;
     X('#job-id-badge').textContent = '#'+jid;
     show('sample-screen'); stepState(2);
