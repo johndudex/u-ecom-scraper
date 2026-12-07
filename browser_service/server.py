@@ -1936,8 +1936,8 @@ class SingleProbeRequest(BaseModel):
     # floor sends payload timeout 300 (SCRAPER_PROBE_UC_STEP_TIMEOUT_S) and
     # a le=120 cap rejected it with 422 BEFORE any fetch — caught by the
     # live yeti E2E (both critique rounds verified the /probe model only).
-    # The sustained-uc caller walls derive from this payload
-    # (_run_with_sustain_budget(request.timeout) + deadline +30).
+    # The sustained-uc caller walls (the sustain caller-budget wrapper and
+    # its +30 deadline) derive from this payload.
     timeout: int = Field(default=60, ge=10, le=300)
     country: Optional[str] = Field(default=None)
 

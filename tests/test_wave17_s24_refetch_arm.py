@@ -36,9 +36,20 @@ def _src() -> str:
 
 
 def _extract_item_body(src: str) -> str:
+    # [wave-93] nest-aware: slice to the next MODULE-LEVEL def (column 0).
+    # The naive `index("def ", fn_start + 10)` ended at the first nested
+    # helper (wave-93's _with_verdict lives inside _extract_item), so the
+    # body slice ended BEFORE the single _navigate(item_url) call and the
+    # invariant counted 0. The invariant itself is unchanged: exactly ONE
+    # first-refusal navigate, no second _navigate behind the blocked check.
     fn_start = src.index("def _extract_item(")
-    fn_end = src.index("def ", fn_start + 10)
-    return src[fn_start:fn_end]
+    lines = src[fn_start:].splitlines(keepends=True)
+    body = [lines[0]]
+    for line in lines[1:]:
+        if line.startswith("def ") or line.startswith("async def "):
+            break
+        body.append(line)
+    return "".join(body)
 
 
 class TestRefetchArmRemoved:
