@@ -128,8 +128,10 @@ class TestBanGuardUnitMatrix:
         )
 
     def test_delisted_catalog_crawl_shape_never_trips(self):
-        """[wave-93 B] the reviewer crawl shape: 403,403,404,403,403 all bare —
-        a delisted-heavy catalog must never trip the breaker."""
+        """[wave-93 B, refined by N4] the reviewer crawl shape:
+        403,403,404,403,403 all bare — a delisted-heavy catalog must never
+        trip the breaker. Bare 403s are unproven neutrals (NO reset under N4,
+        but they never increment either); the 404 is the benign-reset class."""
         _require_ban_guard()
         br = ban_guard.BanBreaker(limit=5)
         statuses = (403, 403, 404, 403, 403)
@@ -141,31 +143,34 @@ class TestBanGuardUnitMatrix:
             )
             if verdict == "ban":
                 br.observe_ban(status=status)
+            elif status in (404, 410):
+                br.observe_neutral_reset()
             else:
-                br.observe_neutral()
+                br.observe_neutral_no_reset()
         assert not br.tripped
-        assert br.bans == 0  # every bare 403 reset via F5 reset-on-neutral
+        assert br.bans == 0  # bare 403s never incremented; the 404 reset
 
     def test_404_neutral_resets_counter(self):
-        """[wave-93 F5] reset-on-neutral: a benign response (404/gone/
-        server-noise/transport-refused) proves the identity still works — it
-        RESETS the consecutive counter, it no longer neither-increments-nor-
-        resets."""
+        """[wave-93 F5 -> N4] reset-on-neutral is now a NAMED class: only a
+        genuinely benign response (404/410) resets — ``observe_neutral_
+        reset``. Transport-refused/bare-403/5xx neutrals NO LONGER reset
+        (see TestNeutralClasses)."""
         _require_ban_guard()
         assert ban_guard.classify_ban(404, "<html>not found</html>") is False
         br = ban_guard.BanBreaker(limit=2)
         br.observe_ban()
-        br.observe_neutral()
+        br.observe_neutral_reset()
         assert br.bans == 0 and not br.tripped
 
     def test_scattered_bans_with_neutrals_never_trip(self):
-        """[wave-93 F5] scattered shape (ban, neutral, ban, neutral, ...): a
-        dead-link-heavy crawl must NEVER trip; 5 back-to-back bans MUST."""
+        """[wave-93 F5 -> N4] scattered shape (ban, 404-reset, ban, 404-reset,
+        ...): a dead-link-heavy crawl must NEVER trip; 5 back-to-back bans
+        MUST."""
         _require_ban_guard()
         br = ban_guard.BanBreaker(limit=5)
         for _ in range(5):
             br.observe_ban()
-            br.observe_neutral()
+            br.observe_neutral_reset()
         assert not br.tripped
         assert br.bans == 0
         for _ in range(5):
@@ -250,17 +255,29 @@ class TestBanGuardUnitMatrix:
         assert ban_guard.classify_ban(200, body) is False
 
     def test_strong_marker_anywhere_is_a_ban_even_large(self):
-        """[wave-93 F3] "press & hold" STAYS strong-anywhere, deliberately:
-        real PX challenge pages are LARGE (185KB yeti spike) where
-        small-page-only rules never fire; instruction-prose pages are
-        protected by F2's extract-first ordering (they extract and never
-        reach classify), not by this set."""
+        """[reviews N2] "press & hold"/"press and hold" are DEMOTED to the
+        small-page GENERIC set: they are ordinary appliance-instruction prose
+        ("press and hold the POWER button"), and N2 makes the strong set run
+        even when a title extracted — a prose token there would ban real PDPs
+        again. Large-page strong coverage is carried by the vendor tech
+        tokens, pinned below."""
         _require_ban_guard()
         filler = "x" * 60_000
         body = f"<html><body>{filler}press &amp; hold to continue</body></html>".replace(
             "&amp;", "&"
         )
-        assert ban_guard.classify_ban(200, body) is True
+        assert len(body) > ban_guard.SMALL_PAGE_BYTES
+        assert ban_guard.classify_ban(200, body) is False
+
+    def test_strong_tech_tokens_still_ban_on_large_pages(self):
+        """[reviews N2/N3] the strong set is vendor/tech vocabulary ONLY and
+        stays strong-anywhere — on a LARGE page too."""
+        _require_ban_guard()
+        filler = "x" * 60_000
+        for marker in ("px-captcha", "perimeterx", "cf-chl", "datadome"):
+            body = f"<html><body>{filler}{marker}</body></html>"
+            assert len(body) > ban_guard.SMALL_PAGE_BYTES
+            assert ban_guard.classify_ban(200, body) is True, marker
 
     def test_strong_px_captcha_marker(self):
         _require_ban_guard()
@@ -313,11 +330,13 @@ class TestBanGuardUnitMatrix:
         assert ban_guard.classify_ban(200, body) is True
 
     def test_appliance_prose_page_extracts_and_never_classifies(self):
-        """[wave-93 F2+F3] the reviewer body: "Press and hold the POWER
-        button for 3 seconds to reset." — an appliance PDP extracts a title,
-        so the EXTRACT-FIRST decision returns success and the marker scan is
-        never reached (the CTA token is strong-anywhere BY DESIGN; this
-        ordering is the prose protection)."""
+        """[reviews N2 — F3 regression pin] the reviewer body: "Press and
+        hold the POWER button for 3 seconds to reset." — an appliance PDP
+        extracts a title, so it is a SUCCESS. The prose CTA token is demoted
+        to the small-page GENERIC set, so BOTH layers stay clean: the title
+        suppresses the generic arm, and the strong set carries no prose
+        tokens — the protection now lives in the VOCABULARY, not the
+        ordering."""
         _require_ban_guard()
         appliance_body = (
             "<html><head><title>Portable Radio — Operating Guide</title></head>"
@@ -331,9 +350,13 @@ class TestBanGuardUnitMatrix:
             ban_guard.decide_ban_verdict("Portable Radio", 200, appliance_body)
             == "success"
         )
-        # The classify layer alone WOULD call it (documented strong CTA): the
-        # protection lives in the ordering, not the vocabulary.
-        assert ban_guard.classify_ban(200, appliance_body) is True
+        # [N2] demotion: the classify layer alone no longer calls it either.
+        assert ban_guard.classify_ban(200, appliance_body) is False
+        # ... and the demoted token still catches a SMALL interstitial.
+        assert (
+            ban_guard.classify_ban(200, "<html><body>press and hold to continue</body></html>")
+            is True
+        )
 
     def test_challenge_page_decision_is_ban(self):
         """[wave-93 F2+F3] a real challenge body extracts nothing — the
@@ -1497,6 +1520,511 @@ class TestTemplateBanBreakerPins:
         src = _template_src("http_navigation_scraper.py")
         assert "decide_ban_verdict(" in src
         assert "throttled" in src
+
+
+# ── [reviews-2/3 N4] explicit neutral classes: reset vs NO-reset ───────────
+
+
+class TestNeutralClasses:
+    """[N4] "None = transport refused" must NOT reset: a benign response is
+    what proves the identity is alive, so Phase 4's catch-all
+    ``observe_neutral`` reset is split into two explicit methods —
+    ``observe_neutral_reset`` (genuine 404/410 / genuine 200-with-content)
+    and ``observe_neutral_no_reset`` (transport-refused, bare 403, 5xx).
+    ``observe_neutral`` stays as a safe alias for NO-reset."""
+
+    def test_neutral_reset_resets_counter(self):
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=2)
+        br.observe_ban()
+        br.observe_neutral_reset()
+        assert br.bans == 0 and not br.tripped
+
+    def test_neutral_no_reset_keeps_counter(self):
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        br.observe_ban()
+        br.observe_neutral_no_reset()
+        assert br.bans == 1 and not br.tripped
+
+    def test_observe_neutral_alias_is_no_reset(self):
+        """The stale-caller alias: ``observe_neutral`` == NO-reset (docstring
+        says which) — a wall of unproven neutrals can never launder bans."""
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        br.observe_ban()
+        br.observe_neutral()
+        assert br.bans == 1
+        br.observe_neutral()
+        assert br.bans == 1
+
+    def test_transport_noise_between_bans_still_trips(self):
+        """[N4] THE fix shape: (ban, None-no-reset, ban, None-no-reset,
+        ban x5) — transport noise between bans no longer resets, so the
+        walled-identity crawl TRIPS within N."""
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        br.observe_ban(status=403)
+        br.observe_neutral_no_reset()  # transport refused
+        br.observe_ban(status=403)
+        br.observe_neutral_no_reset()  # transport refused
+        for _ in range(5):
+            assert not br.tripped or True
+            br.observe_ban(status=403)
+        assert br.tripped
+
+    def test_404_reset_shape_does_not_trip(self):
+        """[N4] (ban, 404-reset, ban x4): the benign 404 still resets, so the
+        counter never reaches 5."""
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        br.observe_ban(status=403)
+        br.observe_neutral_reset()  # genuine 404
+        for _ in range(4):
+            br.observe_ban(status=403)
+        assert not br.tripped
+        assert br.bans == 4
+
+    def test_bare_403_is_no_reset_neutral(self):
+        """[N4] bare 403 (the delisted class) = neutral-NO-reset: it neither
+        increments nor resets."""
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        br.observe_ban()
+        br.observe_ban()
+        br.observe_neutral_no_reset()  # bare 403
+        assert br.bans == 2
+
+
+# ── [reviews-2/3 N1] the requests lane is breaker-blind ────────────────────
+
+
+class TestFetchEvidenceVerdict:
+    """[N1] ``decide_fetch_evidence_verdict`` — the None/SoftBlock ->
+    breaker-verdict mapping the requests template calls when fetch_page
+    collapses a wall to a falsy return. Verdicts:
+    ``"success" | "ban" | "neutral_reset" | "neutral"``."""
+
+    def test_helper_exists_with_documented_verdicts(self):
+        _require_ban_guard()
+        assert callable(ban_guard.decide_fetch_evidence_verdict)
+
+    def test_genuine_soup_is_success(self):
+        _require_ban_guard()
+        assert (
+            ban_guard.decide_fetch_evidence_verdict(
+                {"last_status": 200, "ban_detected": False, "soft_block": False},
+                soup=object(),
+                status=200,
+            )
+            == "success"
+        )
+
+    def test_no_evidence_at_all_is_neutral(self):
+        """Stale/adapted draft without the closure attribute: unproven ->
+        neutral (no reset), never a ban, never a reset."""
+        _require_ban_guard()
+        assert ban_guard.decide_fetch_evidence_verdict(None) == "neutral"
+        assert ban_guard.decide_fetch_evidence_verdict({}) == "neutral"
+
+    def test_ban_flag_without_body_is_the_wall_signal(self):
+        """[N1] the 403-ladder-exhaust shape: evidence
+        {last_status: 403, ban_detected: True} and no body — the flag ALONE
+        is the wall signal -> "ban"."""
+        _require_ban_guard()
+        assert (
+            ban_guard.decide_fetch_evidence_verdict(
+                {"last_status": 403, "ban_detected": True, "soft_block": False}
+            )
+            == "ban"
+        )
+        assert (
+            ban_guard.decide_fetch_evidence_verdict(
+                {"last_status": 429, "ban_detected": True, "soft_block": False}
+            )
+            == "ban"
+        )
+
+    def test_ban_flag_with_marker_body_bans(self):
+        """[N1] a carried body refines through classify_ban: 403 + px marker
+        body -> ban (the job-2425 PX-wall shape)."""
+        _require_ban_guard()
+        assert (
+            ban_guard.decide_fetch_evidence_verdict(
+                {
+                    "last_status": 403,
+                    "ban_detected": True,
+                    "soft_block": False,
+                    "body": "<html>px-captcha</html>",
+                }
+            )
+            == "ban"
+        )
+
+    def test_ban_flag_with_bare_403_body_is_not_a_ban(self):
+        """[N1 x B parity] the delisted-PDP catalog: is_banned fires on bare
+        403s under the default ban_status_codes, so the evidence carries a
+        MARKER-LESS body — classify_ban(403, bare body) is False -> NOT a
+        ban; falls to the status classes -> neutral (no reset)."""
+        _require_ban_guard()
+        assert (
+            ban_guard.decide_fetch_evidence_verdict(
+                {
+                    "last_status": 403,
+                    "ban_detected": True,
+                    "soft_block": False,
+                    "body": "<html><body>Product unavailable</body></html>",
+                }
+            )
+            == "neutral"
+        )
+
+    def test_soft_block_with_markers_bans(self):
+        _require_ban_guard()
+        assert (
+            ban_guard.decide_fetch_evidence_verdict(
+                {"last_status": 200, "ban_detected": True, "soft_block": True}
+            )
+            == "ban"
+        )
+
+    def test_soft_block_without_markers_is_unproven_neutral(self):
+        """A 200 whose body was structurally challenge-shaped but carried no
+        marker (under_min_bytes / json stub): NOT proven benign — never
+        resets."""
+        _require_ban_guard()
+        assert (
+            ban_guard.decide_fetch_evidence_verdict(
+                {"last_status": 200, "ban_detected": False, "soft_block": True}
+            )
+            == "neutral"
+        )
+
+    def test_404_and_410_are_benign_reset(self):
+        """[N4] None-return whose last completed attempt answered 404/410 ->
+        benign-neutral (RESET)."""
+        _require_ban_guard()
+        for status in (404, 410):
+            assert (
+                ban_guard.decide_fetch_evidence_verdict(
+                    {"last_status": status, "ban_detected": False, "soft_block": False}
+                )
+                == "neutral_reset"
+            ), status
+
+    def test_transport_noise_and_5xx_are_no_reset_neutral(self):
+        """[N4] None/transport-refused, bare 403-without-flag, 5xx ->
+        neutral (NO reset)."""
+        _require_ban_guard()
+        for evidence in (
+            {"last_status": None, "ban_detected": False, "soft_block": False},
+            {"last_status": 0, "ban_detected": False, "soft_block": False},
+            {"last_status": 403, "ban_detected": False, "soft_block": False},
+            {"last_status": 503, "ban_detected": False, "soft_block": False},
+            {"last_status": 500, "ban_detected": False, "soft_block": False},
+        ):
+            assert (
+                ban_guard.decide_fetch_evidence_verdict(evidence) == "neutral"
+            ), evidence
+
+    def test_behavioral_403_ladder_exhaust_sequence_trips(self):
+        """[N1] THE job-2425 shape, constructed: a fetch SEQUENCE whose
+        closure evidence carries ban_detected=True + last_status=403 (the
+        403 ladder exhausted) feeds the breaker and TRIPS within N. In the
+        pre-N1 lane every one of these fetches returned None and reset."""
+        _require_ban_guard()
+
+        def _fake_fetch_page(url, min_tier=0):
+            # the stub mirrors the post-fix closure contract
+            _fake_fetch_page.last_fetch_evidence = {
+                "last_status": 403,
+                "ban_detected": True,
+                "soft_block": False,
+            }
+            return None  # the ladder exhausted -> falsy, exactly like prod
+
+        _fake_fetch_page.last_fetch_evidence = None
+        breaker = ban_guard.BanBreaker(limit=5)
+        for i in range(5):
+            result = _fake_fetch_page(f"https://yeti.com/p/{i}")
+            verdict = ban_guard.decide_fetch_evidence_verdict(
+                getattr(_fake_fetch_page, "last_fetch_evidence", None), result, 0
+            )
+            if verdict == "ban":
+                breaker.observe_ban(status=403)
+            elif verdict == "neutral_reset":
+                breaker.observe_neutral_reset()
+            else:
+                breaker.observe_neutral_no_reset()
+        assert breaker.tripped, (
+            "a 403-ladder-exhausted fetch sequence must trip the breaker "
+            "within N=5 (the job-2425 PX-wall shape is now detectable in "
+            "the exact lane it ran)"
+        )
+        assert breaker.bans == 5
+
+    def test_behavioral_interleaved_transport_noise_still_trips(self):
+        """[N1 x N4] bans observed through evidence interleaved with
+        transport-noise Nones (no reset) STILL trip within N."""
+        _require_ban_guard()
+        breaker = ban_guard.BanBreaker(limit=5)
+        sequence = [
+            {"last_status": 403, "ban_detected": True, "soft_block": False},
+            {"last_status": None, "ban_detected": False, "soft_block": False},
+            {"last_status": 403, "ban_detected": True, "soft_block": False},
+            {"last_status": None, "ban_detected": False, "soft_block": False},
+            {"last_status": 403, "ban_detected": True, "soft_block": False},
+            {"last_status": 403, "ban_detected": True, "soft_block": False},
+            {"last_status": 403, "ban_detected": True, "soft_block": False},
+        ]
+        for evidence in sequence:
+            verdict = ban_guard.decide_fetch_evidence_verdict(evidence, None, 0)
+            if verdict == "ban":
+                breaker.observe_ban(status=evidence.get("last_status") or 0)
+            elif verdict == "neutral_reset":
+                breaker.observe_neutral_reset()
+            else:
+                breaker.observe_neutral_no_reset()
+        assert breaker.tripped
+
+    def test_behavioral_genuine_sequence_never_trips(self):
+        """The healthy crawl: content pages and benign 404s — never trips."""
+        _require_ban_guard()
+        breaker = ban_guard.BanBreaker(limit=5)
+        for i in range(12):
+            if i % 4 == 3:
+                evidence = {"last_status": 404, "ban_detected": False, "soft_block": False}
+                result = None
+            else:
+                evidence = {"last_status": 200, "ban_detected": False, "soft_block": False}
+                result = object()  # a soup
+            verdict = ban_guard.decide_fetch_evidence_verdict(
+                evidence, result, evidence["last_status"]
+            )
+            if verdict == "success":
+                breaker.observe_success()
+            elif verdict == "neutral_reset":
+                breaker.observe_neutral_reset()
+            else:
+                breaker.observe_neutral_no_reset()
+        assert not breaker.tripped
+
+
+class TestRequestsEvidenceWiring:
+    """[N1] the requests template must read the closure's evidence attribute
+    and feed the breaker through ``decide_fetch_evidence_verdict`` — the
+    wiring pin (behavior covered by the helper tests above)."""
+
+    def test_requests_template_reads_evidence_attribute(self):
+        src = _template_src("requests_scraper.py")
+        assert 'getattr(fetch_page, "last_fetch_evidence"' in src, (
+            "the requests lane must read fetch_page.last_fetch_evidence "
+            "whenever the fetch returns None/SoftBlock"
+        )
+
+    def test_requests_template_calls_the_verdict_helper(self):
+        src = _template_src("requests_scraper.py")
+        assert "decide_fetch_evidence_verdict(" in src
+        assert "from src.ban_guard import" in src
+        # the helper must be imported from src.ban_guard (the import statement
+        # may be parenthesized/multi-line — scan its block)
+        import_block = src.split("from src.ban_guard import", 1)[1].split(")", 1)[0]
+        assert "decide_fetch_evidence_verdict" in import_block, (
+            "the helper must be imported from src.ban_guard"
+        )
+
+    def test_requests_template_feeds_both_neutral_classes(self):
+        src = _template_src("requests_scraper.py")
+        assert "observe_neutral_reset(" in src
+        assert "observe_neutral_no_reset(" in src
+
+    def test_nav_template_feeds_both_neutral_classes(self):
+        src = _template_src("http_navigation_scraper.py")
+        assert "observe_neutral_reset(" in src
+        assert "observe_neutral_no_reset(" in src
+        assert "neutral_reset" in src, "the 404 branch must stamp the reset class"
+
+    def test_uc_template_feeds_both_neutral_classes(self):
+        src = _template_src("undetected_chromedriver_scraper.py")
+        assert "observe_neutral_reset(" in src
+        assert "observe_neutral_no_reset(" in src
+
+
+# ── [reviews-2/3 N2] H1-carrying walls read as success (UC lane) ───────────
+
+
+def _fixture_probe_page() -> str:
+    """The repo's OWN Akamai wall fixture (497B, <h1>Access Denied</h1>),
+    copied from the repo-root probe_page.html into tests/fixtures/wave93/."""
+    path = os.path.join(ROOT, "tests", "fixtures", "wave93", "probe_page.html")
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+class TestChallengeTitleArm:
+    """[N2] UC title = JSON-LD OR first <h1> — an Akamai page whose
+    ``<h1>Access Denied</h1>`` becomes the extracted title read as SUCCESS
+    (breaker RESET) because extraction success suppressed every arm. The
+    strong-marker arm now runs even when a title extracted, and a NEW title-
+    vocabulary arm catches exactly the h1-fallback walls. Extraction success
+    suppresses ONLY the generic small-page arm."""
+
+    def test_challenge_titles_set_exists_and_is_tight(self):
+        _require_ban_guard()
+        titles = set(ban_guard.CHALLENGE_TITLES)
+        assert titles == {
+            "access denied",
+            "just a moment",
+            "please wait",
+            "checking your browser",
+            "attention required",
+        }
+
+    def test_title_vocabulary_matches_after_strip_and_case(self):
+        _require_ban_guard()
+        assert ban_guard.title_is_challenge_vocabulary("Access Denied") is True
+        assert ban_guard.title_is_challenge_vocabulary("  access denied  ") is True
+        assert ban_guard.title_is_challenge_vocabulary("Just a moment...") is True
+        assert ban_guard.title_is_challenge_vocabulary("Please Wait") is True
+        assert ban_guard.title_is_challenge_vocabulary("Checking Your Browser") is True
+        assert ban_guard.title_is_challenge_vocabulary("ATTENTION REQUIRED") is True
+        # empty / real titles / compound titles are NOT vocabulary
+        assert ban_guard.title_is_challenge_vocabulary("") is False
+        assert ban_guard.title_is_challenge_vocabulary(None) is False
+        assert (
+            ban_guard.title_is_challenge_vocabulary("Yeti Camino 35 Carryall")
+            is False
+        )
+        assert (
+            ban_guard.title_is_challenge_vocabulary("Access Denied | Privacy Policy")
+            is False
+        ), "compound titles stay outside the tight set"
+        assert (
+            ban_guard.title_is_challenge_vocabulary("Denied Access to Members")
+            is False
+        )
+
+    def test_h1_fallback_wall_is_a_ban_despite_the_title(self):
+        """THE N2 shape on the repo's own fixture: the Akamai 497B page
+        extracts "Access Denied" through the h1 fallback — the decision must
+        be BAN, not the success it reads as today."""
+        _require_ban_guard()
+        body = _fixture_probe_page()
+        assert "<h1>Access Denied</h1>" in body
+        assert ban_guard.decide_ban_verdict("Access Denied", 200, body) == "ban"
+        # the UC lane's loop-side guard catches it from the title alone
+        assert ban_guard.title_is_challenge_vocabulary("Access Denied") is True
+
+    def test_strong_marker_in_body_bans_even_with_a_title(self):
+        """[N2] decision arm 1: a strong (vendor/tech) marker ANYWHERE in the
+        body bans even when a title extracted."""
+        _require_ban_guard()
+        body = (
+            "<html><head><title>Shop</title></head>"
+            "<body><h1>Shop</h1><div id=\"px-captcha\"></div></body></html>"
+        )
+        assert ban_guard.decide_ban_verdict("Shop", 200, body) == "ban"
+        assert ban_guard.decide_ban_verdict("Yeti Camino 35", 200, body) == "ban"
+
+    def test_generic_arm_suppressed_when_title_extracted(self):
+        """[N2] extraction success suppresses ONLY the generic small-page
+        arm: a title-bearing page carrying 'captcha' in prose is a SUCCESS."""
+        _require_ban_guard()
+        body = "<html><body><h1>Radio</h1><p>Do not use the word captcha as a password.</p></body></html>"
+        assert ban_guard.decide_ban_verdict("Radio", 200, body) == "success"
+        # the SAME body without a title is the small-page wall shape
+        assert ban_guard.decide_ban_verdict("", 200, body) == "ban"
+
+    def test_real_product_page_with_press_hold_prose_is_success(self):
+        """[N2] F3 regression pin, the exact acceptance shape: a real
+        product page (title "Yeti Camino 35 Carryall") whose instructions
+        carry "press and hold" prose is NOT a ban — the strong set has no
+        prose tokens and the generic arm is suppressed by content."""
+        _require_ban_guard()
+        body = (
+            "<html><head><title>Camino 35 Carryall</title></head>"
+            "<body><h1>Yeti Camino 35 Carryall</h1>"
+            "<p>To close the latches, press and hold both buttons for 2 seconds.</p>"
+            "<p>Care instructions: do not use the word captcha-labeled cleaner.</p>"
+            + ("Product spec line. " * 3000)
+            + "</body></html>"
+        )
+        assert (
+            ban_guard.decide_ban_verdict(
+                "Yeti Camino 35 Carryall", 200, body
+            )
+            == "success"
+        )
+
+    def test_empty_title_classification_unchanged(self):
+        """[N2] with no title the decision falls through to classify_ban as
+        before — the small interstitial is still a ban."""
+        _require_ban_guard()
+        assert ban_guard.decide_ban_verdict("", 200, "<html><body>Access Denied</body></html>") == "ban"
+        assert ban_guard.decide_ban_verdict("", 404, "<html>not found</html>") == "neutral"
+        assert ban_guard.decide_ban_verdict("", 503, "") == "neutral"
+
+    def test_uc_template_routes_titles_through_the_decision(self):
+        """[N2] the UC lane must classify title-bearing pages too: the
+        in-session extractor routes the verdict through decide_ban_verdict,
+        and the main loop guards the success arm with the title vocabulary."""
+        src = _template_src("undetected_chromedriver_scraper.py")
+        assert "decide_ban_verdict(" in src
+        assert "title_is_challenge_vocabulary(" in src
+        body = _top_level_function_src(src, "scrape_product_per_session")
+        assert "decide_ban_verdict(" in body, (
+            "the UC in-session extractor must run the ban decision for "
+            "title-bearing pages (the h1-fallback wall shape)"
+        )
+
+
+# ── [reviews-2/3 N3] non-PX vendor walls in the strong set ─────────────────
+
+
+class TestVendorMarkers:
+    """[N3] vendor/tech tokens added to the strong (anywhere) set: cf-chl,
+    cf-browser-verification, "just a moment", "checking your browser",
+    datadome, kasada."""
+
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            "cf-chl",
+            "cf-browser-verification",
+            "just a moment",
+            "checking your browser",
+            "datadome",
+            "kasada",
+        ],
+    )
+    def test_vendor_marker_bans_on_a_large_cloudflare_shell(self, marker):
+        """A Cloudflare-class 150KB shell carrying the token is a wall — the
+        strong arm runs anywhere, whatever the page size."""
+        _require_ban_guard()
+        filler = "window.__CF$cv$=" + "x" * 150_000
+        body = f"<html><head><script>{filler}</script></head><body>{marker}</body></html>"
+        assert len(body) > ban_guard.SMALL_PAGE_BYTES
+        assert ban_guard.classify_ban(200, body) is True, marker
+        assert ban_guard.decide_ban_verdict("", 200, body) == "ban"
+
+    def test_datadome_interstitial_is_a_ban(self):
+        _require_ban_guard()
+        body = (
+            "<html><head><title>DataDome CAPTCHA</title></head>"
+            "<body>Checking your browser before accessing. datadome</body></html>"
+        )
+        assert ban_guard.classify_ban(200, body) is True
+        assert ban_guard.decide_ban_verdict("", 200, body) == "ban"
+
+    def test_prose_demotion_pins_stay_green_alongside_vendors(self):
+        """[N3 x F3] the demoted prose phrases remain NOT-a-ban on large
+        pages even with the vendor additions."""
+        _require_ban_guard()
+        filler = "Real product content. " * 3000
+        for phrase in ("Access Denied", "Unusual Traffic", "Are You a Robot"):
+            body = f"<html><body>{filler}{phrase}</body></html>"
+            assert len(body) > ban_guard.SMALL_PAGE_BYTES
+            assert ban_guard.classify_ban(200, body) is False, phrase
 
 
 # ── [wave-93 F2/A] template order + recheck wiring pins ────────────────────

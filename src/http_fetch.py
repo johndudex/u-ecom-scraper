@@ -320,6 +320,38 @@ def _ladder_clients(
     return proxy_config, ssl_verify, escalation, session, curl_session, fingerprint_enabled
 
 
+def _evidence(last_status=None, ban_detected=False, soft_block=False, body=None):
+    """[N1] the last-seen fetch evidence attached to the ``fetch_page``
+    closure. Shape (fixed contract, read by templates via
+    ``ban_guard.decide_fetch_evidence_verdict``):
+    ``{"last_status": int|None, "ban_detected": bool, "soft_block": bool}``.
+    ``body`` rides ONLY on the ban evidence (bounded by the response itself)
+    so the breaker can re-classify a marker-gated 403; it is dropped from
+    every other shape to keep the closure light."""
+    ev = {
+        "last_status": last_status,
+        "ban_detected": bool(ban_detected),
+        "soft_block": bool(soft_block),
+    }
+    if body is not None:
+        ev["body"] = body
+    return ev
+
+
+def _evidence_status_from_exception(exc):
+    """[N1] best-effort status extraction from a fetch exception: the
+    ``response.status_code`` of an HTTPError, else a raw ``response_code``
+    attribute, else ``None`` (transport refused — no response ever arrived)."""
+    resp = getattr(exc, "response", None)
+    code = getattr(resp, "status_code", None) if resp is not None else None
+    if code is None:
+        code = getattr(exc, "response_code", None)
+    try:
+        return int(code) if code is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def create_fetch_page(delay_s: float = 2.0, headers: dict | None = None) -> Callable:
     """Build a ``fetch_page(url, min_tier=0)`` closure for one scraper run.
 
@@ -327,6 +359,12 @@ def create_fetch_page(delay_s: float = 2.0, headers: dict | None = None) -> Call
     across every request and the connection pool is reused, which is what
     keeps an Akamai bot score from re-rising on every hit (job-58 trigger).
     ``headers`` (the template's HEADERS, UA especially) are applied once.
+
+    [N1] the closure carries ``last_fetch_evidence`` — the last-seen wall
+    evidence (status / ban flag / soft-block flag [+ body on ban evidence])
+    — so the requests template's ban breaker can classify a ladder exhaust
+    that collapses to ``None`` instead of reading it as transport noise.
+    The return signature and every caller contract are UNCHANGED.
     """
     (
         proxy_config,
@@ -387,6 +425,9 @@ def create_fetch_page(delay_s: float = 2.0, headers: dict | None = None) -> Call
                         timeout=proxy_config.get_timeout(),
                         verify=ssl_verify,
                     )
+                    # [N1] a response arrived — record its status immediately
+                    # (clean flags; the branches below refine).
+                    fetch_page.last_fetch_evidence = _evidence(response.status_code)
                     if response.status_code == 200:
                         # 200 is not proof of success: challenge pages ship as
                         # 200. Report the block and return — NO retry, NO tier
@@ -400,25 +441,55 @@ def create_fetch_page(delay_s: float = 2.0, headers: dict | None = None) -> Call
                                 "returning the signal for the caller to escalate",
                                 tier, url[:80], block,
                             )
+                            # [N1] marker-sourced soft blocks ARE the wall;
+                            # structural shapes (tiny/json stubs) stay unproven.
+                            fetch_page.last_fetch_evidence = _evidence(
+                                200,
+                                ban_detected=block.reason == "challenge_marker",
+                                soft_block=True,
+                            )
                             return block
+                        fetch_page.last_fetch_evidence = _evidence(200)
                         return BeautifulSoup(response.text, "html.parser"), 200
                     if proxy_config.is_banned(response.status_code, response.text):
                         logger.warning(
                             "Ban detected (%s) on tier '%s' for %s — escalating",
                             response.status_code, tier, url[:80],
                         )
+                        # [N1] the measured refusal: ban flag + status + body
+                        # (the body lets classify_ban keep the bare-403
+                        # delisted class out of the breaker's ban count).
+                        fetch_page.last_fetch_evidence = _evidence(
+                            response.status_code, ban_detected=True, body=response.text
+                        )
                         break  # next tier
                     response.raise_for_status()
+                    fetch_page.last_fetch_evidence = _evidence(response.status_code)
                     return BeautifulSoup(response.text, "html.parser"), response.status_code
                 except get_exc as e:
                     logger.error(
                         "Failed to fetch %s (attempt %s/%s, tier=%s): %s",
                         url[:80], attempt + 1, max_retries, tier, e,
                     )
+                    # [N1] raise_for_status failures record their status (from
+                    # the exception's response). A transport-refused attempt
+                    # (no response object) is NOT a completed attempt — the
+                    # last-seen evidence from the last response stands.
+                    _exc_status = _evidence_status_from_exception(e)
+                    if _exc_status is not None:
+                        fetch_page.last_fetch_evidence = _evidence(_exc_status)
                     if attempt < max_retries - 1:
                         time.sleep(cooldown)
 
         return None
+
+    # Discovered by the discovery loop (escalation bound) and raised by it
+    # once a higher tier unblocks a listing — see templates/requests_scraper.py.
+    fetch_page.min_tier_floor = 0
+    fetch_page.tiers_total = 1 + len(escalation) + (1 if fingerprint_enabled else 0)
+    # [N1] last-seen wall evidence, initialized neutral (never fetched yet).
+    fetch_page.last_fetch_evidence = _evidence()
+    return fetch_page
 
     # Discovered by the discovery loop (escalation bound) and raised by it
     # once a higher tier unblocks a listing — see templates/requests_scraper.py.

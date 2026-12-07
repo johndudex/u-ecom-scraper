@@ -227,6 +227,16 @@ class TestRowIsBlock:
 
 
 class _FakeQS:
+    # rows are variable-length tuples ordered newest-first (id DESC):
+    #   (url, status, error_message[, created_at[, scraping_method]])
+    _FIELD_INDEX = {
+        "url": 0,
+        "status": 1,
+        "error_message": 2,
+        "created_at": 3,
+        "scraping_method": 4,
+    }
+
     def __init__(self, rows):
         self._rows = rows
 
@@ -236,7 +246,11 @@ class _FakeQS:
     def values_list(self, *fields, flat=False):
         if flat:
             return [r[0] for r in self._rows]
-        return [tuple(r[i] for i in range(len(fields))) for r in self._rows]
+        idxs = [self._FIELD_INDEX[f] for f in fields]
+        return [
+            tuple(r[i] if i < len(r) else None for i in idxs)
+            for r in self._rows
+        ]
 
 
 class _FakeObjects:
@@ -811,3 +825,328 @@ class TestProdAddendum2Acceptance:
         assert signal is not None, "the verbatim prod set must fire the flip"
         assert signal["block_jobs"] >= 4
         assert signal["source"] == "site_history"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [reviews-2/3 N5] Class A cascade arm — cause discriminator + outage
+# exclusion + evidence age bound
+# ═══════════════════════════════════════════════════════════════════════════
+
+# the 2481-class cascade WITH the tasks.py:3280 discriminator suffix, naming
+# an extraction/code defect (NOT a wall)
+NON_WALL_SUFFIX = (
+    " First high-severity issue: 0 of 156 products extracted — selector "
+    ".product-card returned nothing"
+)
+WALL_SUFFIX = (
+    " First high-severity issue: px-captcha wall served on every fetch "
+    "(PerimeterX challenge page)"
+)
+
+# non-wall issue language (N5-1) — each token alone in the suffix demotes
+NON_WALL_ISSUE_TOKENS = (
+    "0 items extracted",
+    "0 of",
+    "selector",
+    "not found",
+    "no products",
+    "no records",
+    "empty",
+)
+
+
+class TestClassADiscriminator:
+    """[N5-1] the Class A arm is cause-blind: a failed cascade can be a code
+    bug (0 items / dead selector), not a wall — those rows are NOT block
+    evidence and the flip must not self-reinforce on them."""
+
+    def test_2481_shape_with_non_wall_suffix_is_not_evidence(self):
+        from agents.site_history import row_is_block
+
+        assert not row_is_block(
+            "https://www.yeti.com/bags", "failed", self.JOB_2481_ERROR + NON_WALL_SUFFIX
+        ), "a cascade whose high-severity issue names an extraction defect is a code bug"
+
+    JOB_2481_ERROR = (
+        "Pipeline ended before execution (testing cascade exhausted without "
+        "a passing run) — latest test verdict: FAIL (confidence=0.15)."
+    )
+
+    @pytest.mark.parametrize("token", NON_WALL_ISSUE_TOKENS)
+    def test_each_non_wall_token_demotes_the_row(self, token):
+        suffix = f" First high-severity issue: {token} on the sample"
+        assert not site_history.row_is_block(
+            "https://www.yeti.com/bags", "failed", CLASS_A_CASCADE + suffix
+        ), token
+
+    def test_wall_language_suffix_keeps_class_a(self):
+        assert site_history.row_is_block(
+            "https://www.yeti.com/bags", "failed", CLASS_A_CASCADE + WALL_SUFFIX
+        )
+
+    def test_discriminator_is_case_insensitive(self):
+        assert not site_history.row_is_block(
+            "https://www.yeti.com/bags",
+            "failed",
+            CLASS_A_CASCADE + " first high-severity issue: 0 items extracted",
+        )
+
+    def test_verbatim_no_suffix_keeps_class_a(self):
+        """The 2481 verbatim row (NO discriminator suffix) keeps today's
+        Class A treatment — the addendum-2 acceptance pin."""
+        assert site_history.row_is_block(
+            "https://www.yeti.com/bags", "failed", CLASS_A_CASCADE
+        )
+
+    @pytest.mark.parametrize("token", OUTAGE_TOKENS)
+    def test_class_a_outage_rows_are_not_evidence(self, token):
+        """[N5-2] the _OUTAGE_TOKENS exclusion now applies to Class A too
+        (it used to guard only Class B): a cascade that 'failed' because the
+        browser service was down is infrastructure, not a wall."""
+        assert not site_history.row_is_block(
+            "https://www.yeti.com/bags", "failed", CLASS_A_CASCADE + f" — {token}"
+        ), token
+
+    def test_discriminator_token_alone_in_the_verdict_is_not_enough(self):
+        """The discriminator parses ONLY the issue suffix — 'selector'
+        vocabulary elsewhere in the verdict text does not demote (tight)."""
+        assert site_history.row_is_block(
+            "https://www.yeti.com/bags",
+            "failed",
+            "selector gate tripped during the cascade — testing cascade "
+            "exhausted without a passing run",
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [N5-3] evidence age bound (SCRAPER_SITE_HISTORY_MAX_AGE_DAYS, default 60)
+# ═══════════════════════════════════════════════════════════════════════════
+
+AGE_ENV = "SCRAPER_SITE_HISTORY_MAX_AGE_DAYS"
+
+
+def _aged_row(url, status, em, days_old):
+    """A 4-tuple row with a timezone-aware created_at ``days_old`` in the
+    past (mirrors the ORM's USE_TZ datetime)."""
+    import datetime as _dt
+
+    ts = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=days_old)
+    return (url, status, em, ts)
+
+
+class TestEvidenceAgeBound:
+    def test_old_class_a_rows_do_not_count(self, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        monkeypatch.delenv(AGE_ENV, raising=False)
+        rows = [
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 90),
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE_020, 120),
+        ]
+        _install_fake_models(monkeypatch, rows)
+        assert site_history.site_history_flip_signal(_yeti_state()) is None, (
+            "90- and 120-day-old cascade rows are outside the 60-day evidence "
+            "bound — the flip must not run on stale evidence"
+        )
+
+    def test_fresh_class_a_rows_still_count(self, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        monkeypatch.delenv(AGE_ENV, raising=False)
+        rows = [
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 3),
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE_020, 10),
+        ]
+        _install_fake_models(monkeypatch, rows)
+        verdict = site_history.site_history_flip_signal(_yeti_state())
+        assert verdict is not None
+        assert verdict["block_jobs"] == 2
+
+    def test_mixed_age_counts_only_fresh(self, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        monkeypatch.delenv(AGE_ENV, raising=False)
+        rows = [
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 90),
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE_020, 5),
+            _aged_row("https://au.yeti.com/collections/dry-goods", "failed", CLASS_B_PROBE, 7),
+        ]
+        _install_fake_models(monkeypatch, rows)
+        verdict = site_history.site_history_flip_signal(_yeti_state())
+        assert verdict is not None
+        assert verdict["block_jobs"] == 2
+
+    def test_age_bound_zero_disables_the_bound(self, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        monkeypatch.setenv(AGE_ENV, "0")
+        rows = [
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 400),
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE_020, 400),
+        ]
+        _install_fake_models(monkeypatch, rows)
+        verdict = site_history.site_history_flip_signal(_yeti_state())
+        assert verdict is not None, "0 = no bound — old evidence counts again"
+
+    def test_default_bound_is_60_days(self, monkeypatch):
+        monkeypatch.delenv(AGE_ENV, raising=False)
+        assert site_history.site_history_max_age_days() == 60
+        monkeypatch.setenv(AGE_ENV, "30")
+        assert site_history.site_history_max_age_days() == 30
+        monkeypatch.setenv(AGE_ENV, "junk")
+        assert site_history.site_history_max_age_days() == 60
+
+    def test_old_completed_row_still_suppresses(self, monkeypatch):
+        """[N5-3] the age bound filters EVIDENCE only — the COMPLETED guard
+        is age-blind: an old success still forbids the flip."""
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        monkeypatch.delenv(AGE_ENV, raising=False)
+        rows = [
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 3),
+            _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE_020, 3),
+            _aged_row("https://www.yeti.com/bags", "completed", "", 90),
+        ]
+        _install_fake_models(monkeypatch, rows)
+        assert site_history.site_history_flip_signal(_yeti_state()) is None
+
+    def test_rows_without_timestamp_count(self, monkeypatch):
+        """Legacy 3-tuple rows (no created_at) cannot be age-filtered — they
+        count, so no existing evidence set silently loses its voice."""
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        monkeypatch.delenv(AGE_ENV, raising=False)
+        _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
+        verdict = site_history.site_history_flip_signal(_yeti_state())
+        assert verdict is not None
+        assert verdict["block_jobs"] == 5
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [reviews-2/3 N6] POSITIVE arm — the transport that COMPLETED derives next
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestPositiveSignalUnit:
+    def _completed_rows(self, method):
+        return [("https://www.yeti.com/bags", "completed", "", None, method)]
+
+    def test_uc_method_carries_a_positive_signal(self, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        for method in ("uc", "uc_residential", "seleniumbase_uc"):
+            _install_fake_models(monkeypatch, self._completed_rows(method))
+            signal = site_history.site_history_positive_signal(_yeti_state())
+            assert signal is not None, method
+            assert signal["source"] == "site_history_positive"
+            assert signal["positive_method"] == "uc"
+            assert signal["completed_jobs"] == 1
+
+    def test_non_uc_methods_carry_no_signal(self, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        for method in ("", "http_requests", "http_navigation", "internal_api", "playwright"):
+            _install_fake_models(monkeypatch, self._completed_rows(method))
+            assert site_history.site_history_positive_signal(_yeti_state()) is None, (
+                f"scraping_method={method!r} must not read as a uc completion"
+            )
+
+    def test_kill_switch_kills_the_positive_arm(self, monkeypatch):
+        monkeypatch.setenv(FLIP_ENV, "0")
+        _install_fake_models(monkeypatch, self._completed_rows("uc"))
+        assert site_history.site_history_positive_signal(_yeti_state()) is None
+
+    def test_netloc_filter_rejects_foreign_rows(self, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        rows = [("https://yeti.company.com/bags", "completed", "", None, "uc")]
+        _install_fake_models(monkeypatch, rows)
+        assert site_history.site_history_positive_signal(_yeti_state()) is None
+
+    def test_no_completed_rows_is_none(self, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
+        assert site_history.site_history_positive_signal(_yeti_state()) is None
+
+
+@pytest.mark.django_db
+class TestPositiveFlipIntegration:
+    def _seed_completed(self, method="uc"):
+        from scraper.models import ScrapeJob
+
+        ScrapeJob.objects.create(
+            url="https://www.yeti.com/bags",
+            status="completed",
+            scraping_method=method,
+        )
+
+    def test_completed_uc_row_flips_to_uc_residential(self, d_ladder_env, monkeypatch):
+        """THE N6 proof: a prior COMPLETED job that ran uc flips a plain
+        probe-derived pick to http_navigation + uc_residential, stamped
+        strategy_source=site_history_positive."""
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        self._seed_completed("uc")
+        analysis = dj_graph._derive_strategy(_base_derive_state())
+        assert analysis["strategy"] == "http_navigation"
+        assert analysis["method_that_worked"] == "uc_residential"
+        assert analysis["access_recipe"]["stealth"] == "uc"
+        assert analysis["proxy_tier"] == "residential"
+        assert analysis["strategy_source"] == "site_history_positive"
+        assert analysis["access_recipe"]["history"]["source"] == "site_history_positive"
+        assert analysis["history_completed_jobs"] == 1
+        assert select_template_file(
+            {
+                "url": YETI_URL,
+                "input_mode": "url_list",
+                "scraper_analysis": analysis,
+                "probe_result": _base_derive_state()["probe_result"],
+            }
+        ) == "undetected_chromedriver_scraper.py"
+
+    def test_completed_non_uc_row_is_byte_identical(self, d_ladder_env, monkeypatch):
+        """[N6] '' / 'http_requests' completions carry NO positive signal —
+        the derivation is byte-identical to the no-history baseline."""
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        from scraper.models import ScrapeJob
+
+        for method in ("", "http_requests"):
+            ScrapeJob.objects.all().delete()
+            self._seed_completed(method)
+            with_history = dj_graph._derive_strategy(_base_derive_state())
+            ScrapeJob.objects.all().delete()
+            baseline = dj_graph._derive_strategy(_base_derive_state())
+            assert with_history == baseline
+            assert "strategy_source" not in baseline
+
+    def test_positive_arm_never_flips_internal_api(self, d_ladder_env, monkeypatch):
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        self._seed_completed("uc")
+        state = _base_derive_state()
+        state["navigation_analysis"] = {
+            "data_source": "api",
+            "api_endpoint": {
+                "url": "https://www.yeti.com/api/products.json",
+                "items_per_page": 24,
+                "count": 120,
+            },
+        }
+        analysis = dj_graph._derive_strategy(state)
+        assert analysis["strategy"] == "internal_api"
+        assert "strategy_source" not in analysis
+
+    def test_measured_uc_rung_is_a_noop(self, d_ladder_env, monkeypatch):
+        """[N6] the positive arm never overrides a MEASURED uc rung: the
+        eligibility gate excludes uc_* methods entirely."""
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        self._seed_completed("uc")
+        state = _base_derive_state()
+        state["probe_result"]["connectivity"]["method_that_worked"] = "uc_chrome_datacenter"
+        analysis = dj_graph._derive_strategy(state)
+        assert analysis["strategy"] == "http_navigation"
+        assert "strategy_source" not in analysis
+
+    def test_positive_arm_suppresses_mechanism_reassessment(self, d_ladder_env, monkeypatch):
+        """A 'recommend playwright' opinion must not trample the positive
+        flip (same suppression the negative arm carries)."""
+        monkeypatch.delenv(FLIP_ENV, raising=False)
+        self._seed_completed("uc")
+        state = _base_derive_state()
+        state["product_analysis"] = {
+            "mechanism_reassessment": {"recommended": "playwright"}
+        }
+        analysis = dj_graph._derive_strategy(state)
+        assert analysis["strategy"] == "http_navigation"
+        assert analysis["method_that_worked"] == "uc_residential"
+        assert analysis["strategy_source"] == "site_history_positive"
+        assert "mechanism_reassessment" not in analysis["strategy_justification"]

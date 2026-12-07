@@ -1576,10 +1576,13 @@ def _extract_item(item_url: str, src_url: str) -> dict:
     # [wave-93] Ban verdict carried out-of-band on the item dict under a
     # private key; the single-threaded as_completed consumer pops it and feeds
     # the BanBreaker (worker threads never touch shared state).
-    #   "ban"     — measured block (block-class status, block markers, or a
-    #               429-exhaustion throttle counted as ONE ban event);
-    #   "success" — page fetched AND a title extracted (content-bearing);
-    #   "neutral" — 404/transport/gateway noise: neither increments nor resets.
+    #   "ban"           — measured block (block-class status, block markers,
+    #                     or a 429-exhaustion throttle counted as ONE ban event);
+    #   "success"       — page fetched AND a title extracted (content-bearing);
+    #   "neutral_reset" — genuinely benign (404/410, or a real 200 that merely
+    #                     extracted nothing): RESETS the breaker [N4];
+    #   "neutral"       — unproven noise (transport/gateway refused, bare 403,
+    #                     5xx): neither increments NOR resets [N4].
     def _with_verdict(item: dict, verdict: str, status: int = 0) -> dict:
         item["_ban_verdict"] = verdict
         if status:
@@ -1619,7 +1622,10 @@ def _extract_item(item_url: str, src_url: str) -> dict:
             429,
         )
     if resp.get("status_code") == 404:
-        return _with_verdict(_error_item(item_url, src_url, "404 not found"), "neutral")
+        # [wave-93 N4] a genuine 404 is the benign-neutral class — RESET.
+        return _with_verdict(
+            _error_item(item_url, src_url, "404 not found"), "neutral_reset"
+        )
 
     html = resp.get("html", "")
     # [wave-93 F2] EXTRACT-FIRST: the item is built and extracted BEFORE any
@@ -1691,6 +1697,15 @@ def _extract_item(item_url: str, src_url: str) -> dict:
             _error_item(item_url, src_url, f"blocked (status {_resp_status or 'unknown'}, ban markers)"),
             "ban",
             _resp_status,
+        )
+    if _verdict != "success":
+        # [wave-93 N4] split the neutral classes: a genuine 404/410 — or a
+        # real content-bearing 200 that merely extracted nothing — RESETS the
+        # breaker; transport/gateway noise and refused statuses do NOT.
+        _verdict = (
+            "neutral_reset"
+            if (_resp_status in (404, 410) or (_resp_status == 200 and html))
+            else "neutral"
         )
     return _with_verdict(item, _verdict)
 
@@ -2125,8 +2140,12 @@ def main():
                     ban_breaker.observe_ban(url=url, status=_ban_status)
                 elif _verdict == "success":
                     ban_breaker.observe_success()
+                elif _verdict == "neutral_reset":
+                    # [wave-93 N4] genuinely benign (404 / real 200): reset.
+                    ban_breaker.observe_neutral_reset()
                 else:
-                    ban_breaker.observe_neutral()
+                    # [wave-93 N4] unproven noise: never resets the counter.
+                    ban_breaker.observe_neutral_no_reset()
                 status = "ok" if item.get("title") else "skip"
                 logger.info(
                     "Progress: [%d/%d] (%.1f%%) %s — %s",

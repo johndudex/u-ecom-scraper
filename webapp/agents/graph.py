@@ -87,7 +87,11 @@ from .nodes.run_execution import (
     _read_discovery_coverage,
     _substantive_item_count,
 )
-from .site_history import registrable_domain, site_history_flip_signal
+from .site_history import (
+    registrable_domain,
+    site_history_flip_signal,
+    site_history_positive_signal,
+)
 from .state import ScrapeState
 from .subagents import (
     build_cleanup_message,
@@ -7421,9 +7425,16 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
         and not method.startswith(STEALTH_METHOD_PREFIXES)
     ):
         _hist = site_history_flip_signal(state)
+        # [wave-93 N6] positive arm: a prior COMPLETED uc run on this domain.
+        # Mutually exclusive with the negative signal by construction (that
+        # one requires ZERO completions), so it is consulted only when the
+        # negative arm came back empty — no wasted query on the flip path.
+        _pos = site_history_positive_signal(state) if _hist is None else None
     else:
         _hist = None
+        _pos = None
     _hist_applied = False  # set by the flip block (LAST in the cascade)
+    _pos_applied = False   # [N6] set when the POSITIVE signal drove the flip
 
     # [wave-17 S4/S14] LISTING evidence (advisory listing probe, written by
     # check_accessibility) + the measured access recipe. The main ladder
@@ -7710,6 +7721,7 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
         method.startswith(STEALTH_METHOD_PREFIXES)
         or method.startswith(FINGERPRINT_METHOD_PREFIXES)
         or bool(_hist)
+        or bool(_pos)  # [N6] the positive flip outranks the prose opinion too
     )
     _strategy_source = ""
     if (
@@ -7877,7 +7889,7 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
     #   [decided] The count-proven internal_api pick is NEVER flipped: the
     #   predicate requires the final strategy in (http_requests,
     #   http_navigation) — internal_api sites are byte-identical.
-    if _hist and strategy in ("http_requests", "http_navigation"):
+    if (_hist or _pos) and strategy in ("http_requests", "http_navigation"):
         from urllib.parse import urlparse as _up
 
         try:
@@ -7893,11 +7905,23 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
         # stays honest — only the analysis carries the flipped identity).
         anti_bot = True
         _hist_applied = True
-        _strategy_source += (
-            f"; site-history flip: {_hist['block_jobs']} prior failed jobs "
-            f"on {_hist_domain or 'this domain'} measured plain-transport "
-            "crawl blocks with zero completions — flipped to "
-            "http_navigation + uc_residential on the residential tier"
+        if _pos and not _hist:
+            # [wave-93 N6] POSITIVE arm: the transport that COMPLETED
+            # derives next — a prior completed run proves this exact
+            # identity sustains a crawl on the domain.
+            _pos_applied = True
+            _strategy_source += (
+                f"; site-history positive: {_pos['completed_jobs']} prior "
+                f"COMPLETED job(s) on {_hist_domain or 'this domain'} ran "
+                "the uc transport — flipped the plain pick to "
+                "http_navigation + uc_residential on the residential tier"
+            )
+        else:
+            _strategy_source += (
+                f"; site-history flip: {_hist['block_jobs']} prior failed jobs "
+                f"on {_hist_domain or 'this domain'} measured plain-transport "
+                "crawl blocks with zero completions — flipped to "
+                "http_navigation + uc_residential on the residential tier"
         )
 
     # Discovery config: propagate the navigator's pagination detection so the
@@ -8042,13 +8066,24 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
         # embedded_json, api_endpoint, discovery_config, listing_connectivity
         # and critical_fix are correctly untouched [N13]. state["probe_result"]
         # is never mutated — the measured probe record stays honest [§3c].
-        analysis["strategy_source"] = "site_history"
-        analysis["history_block_jobs"] = _hist["block_jobs"]
-        analysis["access_recipe"]["history"] = {
-            "source": "site_history",
-            "block_jobs": _hist["block_jobs"],
-            "sample_errors": _hist["sample_errors"],
-        }
+        # [N6] the positive arm stamps its own source/keys — the analysis
+        # shape mirrors the negative one so consumers need no new branches.
+        if _pos_applied:
+            analysis["strategy_source"] = "site_history_positive"
+            analysis["history_completed_jobs"] = _pos["completed_jobs"]
+            analysis["access_recipe"]["history"] = {
+                "source": "site_history_positive",
+                "positive_method": _pos["positive_method"],
+                "completed_jobs": _pos["completed_jobs"],
+            }
+        else:
+            analysis["strategy_source"] = "site_history"
+            analysis["history_block_jobs"] = _hist["block_jobs"]
+            analysis["access_recipe"]["history"] = {
+                "source": "site_history",
+                "block_jobs": _hist["block_jobs"],
+                "sample_errors": _hist["sample_errors"],
+            }
     if _probe_listing:
         analysis["listing_connectivity"] = _probe_listing
 

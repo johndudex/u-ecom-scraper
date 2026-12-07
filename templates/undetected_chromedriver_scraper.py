@@ -45,7 +45,13 @@ PROJECT_ROOT = os.environ.get(
 )
 sys.path.insert(0, PROJECT_ROOT)
 
-from src.ban_guard import BanBreaker, attempt_recheck, classify_ban
+from src.ban_guard import (  # noqa: E402
+    BanBreaker,
+    attempt_recheck,
+    classify_ban,
+    decide_ban_verdict,
+    title_is_challenge_vocabulary,
+)
 from src.proxy import ProxyConfig
 
 SITE_NAME = "{SITE_NAME}"
@@ -417,8 +423,9 @@ def scrape_product_per_session(url: str, src_url: str, index: int, no_proxy: boo
 
             # [wave-93 F2] EXTRACT-FIRST: extraction runs BEFORE any block
             # classification — a content-bearing page is a SUCCESS (breaker
-            # reset) regardless of page markers; the measured-block verdict is
-            # only consulted when the extraction came up EMPTY.
+            # reset) regardless of PROSE markers; the measured arms (strong
+            # vendor/tech markers, challenge-title vocabulary) still run even
+            # when a title extracted [reviews N2].
             data = driver.execute_script(EXTRACT_PRODUCT_JS, src_url)
             images = driver.execute_script(EXTRACT_IMAGES_JS) or []
 
@@ -440,6 +447,34 @@ def scrape_product_per_session(url: str, src_url: str, index: int, no_proxy: boo
                 images=images,
             )
 
+            try:
+                _page_html = driver.page_source or ""
+            except Exception:
+                _page_html = ""
+
+            if product.title:
+                # [wave-93 N2] the h1-fallback wall shape: the UC title is
+                # JSON-LD OR the first <h1>, so an Akamai wall whose
+                # <h1>Access Denied</h1> becomes the "extracted" title. The
+                # EXTRACT-FIRST decision still runs (strong markers +
+                # challenge-title vocabulary) — a wall bans DESPITE the
+                # title; only the generic small-page arm is suppressed.
+                if decide_ban_verdict(product.title, 200, _page_html) == "ban":
+                    return {
+                        "id": index,
+                        "title": "",
+                        "price": "",
+                        "availability": "",
+                        "original_price": "",
+                        "currency": CURRENCY,
+                        "url": url,
+                        "src_url": src_url,
+                        "location": "",
+                        "status_code": 403,
+                        "scraped_at": datetime.now(timezone.utc).isoformat(),
+                        "remarks": "Block detected: challenge title/markers on a titled page",
+                    }
+
             if not product.title:
                 # [wave-93 F2] extraction empty -> the measured-block verdict:
                 # the in-page DETECT_BLOCK_JS evidence (Akamai/Cloudflare/
@@ -453,10 +488,8 @@ def scrape_product_per_session(url: str, src_url: str, index: int, no_proxy: boo
                 except Exception:
                     _block_verdict = None
                 if not _block_verdict:
-                    try:
-                        _page_html = driver.page_source or ""
-                    except Exception:
-                        _page_html = ""
+                    # _page_html was captured above (hoisted for the N2
+                    # titled-page decision) — reuse it, no second page_source.
                     if classify_ban(200, _page_html):
                         _block_verdict = "ban markers"
                 if _block_verdict:
@@ -656,7 +689,14 @@ def main():
             product = scrape_product_per_session(url, SRC_URL, i + 1, no_proxy=no_proxy)
             if product.get("title"):
                 results.append(product)
-                ban_breaker.observe_success()
+                # [wave-93 N2] belt-and-braces guard: a title that IS
+                # challenge vocabulary (the h1-fallback wall, or an adapted
+                # draft that skipped the in-session decision) is a measured
+                # ban, never a success-reset.
+                if title_is_challenge_vocabulary(product.get("title")):
+                    ban_breaker.observe_ban(url=url, status=200)
+                else:
+                    ban_breaker.observe_success()
                 logger.info(
                     f"  [{i + 1}/{len(product_urls)}] "
                     f"{product['title'][:60]} \u2014 {product['price']}"
@@ -674,12 +714,17 @@ def main():
                 ):
                     ban_breaker.observe_ban(url=url, status=product.get("status_code"))
                 else:
-                    ban_breaker.observe_neutral()
+                    # [wave-93 N4] the page genuinely loaded (open_page
+                    # succeeded; no block verdict) — the identity works even
+                    # though nothing extracted: benign-neutral RESET.
+                    ban_breaker.observe_neutral_reset()
 
         except Exception as e:
             logger.error(f"  [{i + 1}/{len(product_urls)}] Error: {url}: {e}")
             failed += 1
-            ban_breaker.observe_neutral()
+            # [wave-93 N4] session died before any verdict — transport
+            # refused: unproven, must NOT reset the counter.
+            ban_breaker.observe_neutral_no_reset()
 
         if ban_breaker.tripped:
             # [wave-93 A] not a blind abort: cooldown, then ONE fresh fetch of

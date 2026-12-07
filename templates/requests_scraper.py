@@ -111,7 +111,12 @@ from src.http_fetch import create_fetch_page, create_fetch_text
 from src.page_analysis import phase2_instant_fail
 # [wave-93] Fail-fast ban breaker (single source of truth, shared with the
 # UC/navigation drafts): classify a measured block + count consecutive bans.
-from src.ban_guard import BanBreaker, attempt_recheck, classify_ban
+from src.ban_guard import (  # noqa: E402
+    BanBreaker,
+    attempt_recheck,
+    classify_ban,
+    decide_fetch_evidence_verdict,
+)
 
 fetch_page = create_fetch_page(delay_s=DELAY_BETWEEN_REQUESTS, headers=HEADERS)
 # [wave-50] Raw-HTML fetch through the SAME ladder — the Algolia pre-step
@@ -654,7 +659,10 @@ def main():
                 elif classify_ban(status_code, str(soup)):
                     ban_breaker.observe_ban(url=url, status=status_code)
                 else:
-                    ban_breaker.observe_neutral()
+                    # [wave-93 N4] a real page came back (genuine 200-class
+                    # content) — the identity works even though this row
+                    # extracted nothing: benign-neutral RESET.
+                    ban_breaker.observe_neutral_reset()
                 # Emission filter (ported from playwright_scraper): a row with
                 # NO substantive field beyond the boilerplate keys is a page
                 # that rendered nothing — shipping it as a product poisons the
@@ -668,7 +676,22 @@ def main():
             else:
                 logger.error(f"Failed to fetch: {url}")
                 failed += 1
-                ban_breaker.observe_neutral()
+                # [wave-93 N1] the ladder collapsed to None/SoftBlock — the
+                # closure's last-seen evidence says WHAT killed it. A
+                # ban-flagged exhaustion (is_banned fired on the last tier)
+                # is a measured wall — the job-2425 PX shape the falsy return
+                # used to hide; a 404/410 is benign; anything else is
+                # unproven transport noise that must NOT reset (N4).
+                _ev = getattr(fetch_page, "last_fetch_evidence", None)
+                _ev_verdict = decide_fetch_evidence_verdict(_ev, None, 0)
+                if _ev_verdict == "ban":
+                    ban_breaker.observe_ban(
+                        url=url, status=(_ev or {}).get("last_status") or 0
+                    )
+                elif _ev_verdict == "neutral_reset":
+                    ban_breaker.observe_neutral_reset()
+                else:
+                    ban_breaker.observe_neutral_no_reset()
 
             if ban_breaker.tripped:
                 # [wave-93 A] not a blind abort: cooldown, then ONE fresh

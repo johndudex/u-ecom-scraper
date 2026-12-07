@@ -79,7 +79,7 @@ class _FakeSession:
         self._responses = list(responses)
         self._last_response = _FakeResponse(500)
 
-    def get(self, url, proxies=None, timeout=None, verify=None):
+    def get(self, url, proxies=None, timeout=None, verify=None, **kwargs):
         self.calls.append({"url": url, "proxies": proxies})
         if self._responses:
             return self._responses.pop(0)
@@ -178,6 +178,131 @@ class TestFetchPage:
         fetch_page, session, _ = _factory(monkeypatch, [_FakeResponse(200)])
         assert fetch_page("https://site.test/p/1", min_tier=7) is None
         assert session.calls == []  # empty tier list → no request at all
+
+
+class TestFetchPageEvidence:
+    """[wave-93 reviews-2/3 N1] fetch_page attaches last-seen evidence to the
+    CLOSURE OBJECT — ``fetch_page.last_fetch_evidence = {"last_status",
+    "ban_detected", "soft_block"}`` — so the requests template's breaker can
+    see a 403 ladder exhaust (which collapses to None) instead of reading it
+    as transport noise. The return signature and every caller contract are
+    UNCHANGED; the attribute is additive."""
+
+    def _evidence(self, fetch_page):
+        return dict(getattr(fetch_page, "last_fetch_evidence", None) or {})
+
+    def test_factory_initializes_neutral_evidence(self, monkeypatch):
+        fetch_page, _, _ = _factory(monkeypatch, [])
+        ev = self._evidence(fetch_page)
+        assert ev["last_status"] is None
+        assert ev["ban_detected"] is False
+        assert ev["soft_block"] is False
+
+    def test_success_200_sets_clean_evidence(self, monkeypatch):
+        fetch_page, _, _ = _factory(monkeypatch, [_FakeResponse(200, "<html/>")])
+        result = fetch_page("https://site.test/p/1")
+        assert result is not None  # caller contract unchanged
+        ev = self._evidence(fetch_page)
+        assert ev == {"last_status": 200, "ban_detected": False, "soft_block": False}
+
+    def test_ban_ladder_exhaust_records_ban_evidence_with_body(self, monkeypatch):
+        """THE N1 shape: 403 on every tier (is_banned) -> None return, but
+        the closure now carries {403, ban_detected=True} + the body so the
+        breaker can classify the wall."""
+        fetch_page, _, _ = _factory(
+            monkeypatch, [_FakeResponse(403, "<html>px-captcha</html>")] * 3
+        )
+        assert fetch_page("https://site.test/p/1") is None
+        ev = self._evidence(fetch_page)
+        assert ev["last_status"] == 403
+        assert ev["ban_detected"] is True
+        assert ev["soft_block"] is False
+        assert "px-captcha" in ev.get("body", "")
+
+    def test_later_success_overwrites_ban_evidence(self, monkeypatch):
+        fetch_page, _, _ = _factory(
+            monkeypatch, [_FakeResponse(403), _FakeResponse(200, "<html/>")]
+        )
+        fetch_page("https://site.test/p/1")  # 403 then 200 -> soup
+        ev = self._evidence(fetch_page)
+        assert ev["ban_detected"] is False
+        assert ev["last_status"] == 200
+
+    def test_soft_block_records_soft_block_evidence(self, monkeypatch):
+        monkeypatch.setenv("SCRAPER_SOFT_BLOCK_MIN_BYTES", "500")
+        body = "<html>attention required, verify you are human</html>"
+        fetch_page, _, _ = _factory(monkeypatch, [_FakeResponse(200, body)])
+        result = fetch_page("https://site.test/p/1")
+        assert not result  # SoftBlock stays falsy — caller contract unchanged
+        ev = self._evidence(fetch_page)
+        assert ev["soft_block"] is True
+        assert ev["last_status"] == 200
+        # marker-sourced soft blocks carry the ban flag (challenge_marker)
+        assert ev["ban_detected"] is True
+
+    def test_soft_block_under_min_bytes_is_unproven(self, monkeypatch):
+        """A tiny 200 with no markers: soft_block=True but ban_detected stays
+        False — unproven, must never read as a wall."""
+        monkeypatch.setenv("SCRAPER_SOFT_BLOCK_MIN_BYTES", "500")
+        fetch_page, _, _ = _factory(monkeypatch, [_FakeResponse(200, "<html>tiny</html>")])
+        result = fetch_page("https://site.test/p/1")
+        assert not result
+        ev = self._evidence(fetch_page)
+        assert ev["soft_block"] is True
+        assert ev["ban_detected"] is False
+
+    def test_raise_for_status_records_status_from_exception(self, monkeypatch):
+        """A 404 (raise_for_status -> HTTPError) records last_status from the
+        exception's response — the benign-reset class, never a ban. The whole
+        ladder is scripted 404 (the fake session repeats its last response
+        when exhausted, which would otherwise overwrite the evidence)."""
+        fetch_page, _, _ = _factory(
+            monkeypatch, [_FakeResponse(404, "not found")] * 5
+        )
+        assert fetch_page("https://site.test/p/1") is None
+        ev = self._evidence(fetch_page)
+        assert ev["last_status"] == 404
+        assert ev["ban_detected"] is False
+
+    def test_transport_exception_records_unknown_status(self, monkeypatch):
+        """An exception with no response (connection refused): last_status
+        None, ban_detected False — unproven -> neutral (no reset)."""
+        fetch_page, session, _ = _factory(monkeypatch, [])
+
+        def _refused(*a, **k):
+            raise http_fetch.requests.ConnectionError("refused")
+
+        session.get = _refused
+        assert fetch_page("https://site.test/p/1") is None
+        ev = self._evidence(fetch_page)
+        assert ev["last_status"] is None
+        assert ev["ban_detected"] is False
+        assert ev["soft_block"] is False
+
+    def test_non_200_success_records_its_status(self, monkeypatch):
+        fetch_page, _, _ = _factory(monkeypatch, [_FakeResponse(203, "<html/>")])
+        result = fetch_page("https://site.test/p/1")
+        assert result is not None
+        ev = self._evidence(fetch_page)
+        assert ev["last_status"] == 203
+        assert ev["ban_detected"] is False
+
+    def test_fetch_text_json_factories_untouched(self, monkeypatch):
+        """Zero blast on the sibling factories: fetch_text/fetch_json carry
+        NO evidence attribute — only fetch_page was mandated."""
+        from src.http_fetch import create_fetch_json, create_fetch_text
+
+        cfg = _FakeConfig()
+        session = _FakeSession([_FakeResponse(200, "{}")])
+        monkeypatch.setattr(http_fetch, "ProxyConfig", type("P", (), {"get_instance": staticmethod(lambda *a, **k: cfg)}))
+        monkeypatch.setattr(http_fetch, "should_warn_residential", lambda tier, config=None: False)
+        monkeypatch.setattr(http_fetch, "warn_residential_usage", lambda url, config=None: None)
+        monkeypatch.setattr(http_fetch.requests, "Session", lambda: session)
+        fetch_text = create_fetch_text(delay_s=0)
+        fetch_json = create_fetch_json(delay_s=0)
+        assert not hasattr(fetch_text, "last_fetch_evidence")
+        assert not hasattr(fetch_json, "last_fetch_evidence")
+        assert fetch_text("https://site.test/p/1") == ("{}", 200)
 
 
 class TestFingerprintTier:

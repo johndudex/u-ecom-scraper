@@ -30,18 +30,22 @@ F1-F6+A+B+C):
   prose is NOT a ban;
 - 404/410 (missing page), other 5xx (server noise), 3xx, and empty bodies
   are NOT bans — occasional legit failures can never trip the breaker;
-- [F2] EXTRACT-FIRST: templates must extract BEFORE classifying — a
-  content-bearing page is a SUCCESS (see ``decide_ban_verdict``) regardless
-  of page markers, so instruction prose ("press and hold the POWER button")
-  never reaches the classifier at all. The CTA token "press and hold" stays
-  strong-anywhere BECAUSE real PX challenge pages are LARGE (185KB yeti
-  spike) where small-page-only rules never fire — the ordering, not the
-  vocabulary, is what protects prose pages;
-- [F5] reset-on-neutral: ``BanBreaker`` counts CONSECUTIVE bans — a
-  content-bearing success resets to 0, a classified ban increments, and a
-  NEUTRAL observation (404/gone/server-noise/transport-refused) also resets
-  to 0: a benign response proves the identity still works, so a dead-link-
-  heavy crawl (ban, neutral, ban, neutral, ...) can never trip;
+- [F2, refined by reviews N2] EXTRACT-FIRST: templates must extract BEFORE
+  classifying, but extraction success no longer suppresses the measured
+  arms — the STRONG (vendor/tech) set, the challenge-TITLE vocabulary and
+  the status-alone refusals run EVEN WHEN a title extracted (an Akamai wall
+  whose <h1>Access Denied</h1> becomes the "extracted" title must ban, not
+  reset). Extraction success suppresses ONLY the generic small-page arm.
+  The prose CTA tokens ("press and hold the POWER button") are protected by
+  VOCABULARY now: they are demoted to the small-page generic set, so a
+  title-bearing PDP carrying them is a success at BOTH layers;
+- [F5 -> N4] reset-on-neutral, refined: ``BanBreaker`` counts CONSECUTIVE
+  bans — a content-bearing success resets to 0, a classified ban increments,
+  and ONLY a genuinely benign observation (404/410 / a real content-bearing
+  200) resets to 0 via ``observe_neutral_reset``. Unproven observations —
+  transport-refused None, bare 403, 5xx — are ``observe_neutral_no_reset``:
+  they neither increment nor reset, so transport noise can no longer launder
+  bans (ban, None, ban, None, ... now TRIPS).
 - [A] the trip is not blind: ``attempt_recheck`` sleeps a cooldown
   (``SCRAPER_BAN_ABORT_RECHECK_S``, default 45, ``0`` = off -> immediate
   abort), re-fetches the last banned URL ONCE, and on a non-ban answer
@@ -68,32 +72,88 @@ import os
 # legitimately advance on a 503; a crawl must not die on it.
 BLOCK_STATUS_CODES = {401, 407, 429}
 
-# [F3] PX/challenge-class markers: ban when present ANYWHERE in the body,
-# whatever the page size (mirrors browser_service/probe.py
-# ``_UC_CHALLENGE_MARKERS``). Each survivor is vendor/tech vocabulary a
-# content page does not carry:
-#   "px-captcha"                   — PX widget DOM id
-#   "_pxappid"                     — PX tech variable (matched lowercase)
-#   "perimeterx"                   — vendor tech token
-#   "akamai bot manager"           — vendor product name
-#   "client side authentication"   — PX challenge page title
-#   "press & hold"/"press and hold" — PX challenge CTA (see F2 note above)
+# [F3, refined by reviews N2/N3] PX/challenge-class markers: ban when
+# present ANYWHERE in the body, whatever the page size. Every member is
+# vendor/tech vocabulary a content page does not carry — the set must stay
+# PROSE-SAFE because [N2] this arm now runs EVEN WHEN a title extracted:
+#   "px-captcha"                 — PX widget DOM id
+#   "_pxappid"                   — PX tech variable (matched lowercase)
+#   "perimeterx"                 — vendor tech token
+#   "akamai bot manager"         — vendor product name
+#   "client side authentication" — PX challenge page title
+#   "cf-chl"                     — Cloudflare challenge token (query/JS var) [N3]
+#   "cf-browser-verification"    — Cloudflare verification endpoint/JS [N3]
+#   "just a moment"              — Cloudflare challenge title/CTA [N3] (body-
+#                                  anywhere risk: the phrase appears in prose
+#                                  rarely and only large pages reach this arm
+#                                  unconditionally — accepted + documented)
+#   "checking your browser"      — Cloudflare/old-shield CTA [N3] (same risk note)
+#   "datadome"                   — DataDome tech token [N3]
+#   "kasada"                     — Kasada tech token [N3]
+# "press & hold"/"press and hold" were DEMOTED to the generic set [N2]: they
+# are ordinary appliance/radio/toy instruction prose ("press and hold the
+# POWER button"), and with the strong arm running on title-bearing pages a
+# prose token there would re-create the false-ban class F3 closed.
 BAN_CHALLENGE_MARKERS = (
     "px-captcha",
     "_pxappid",
     "perimeterx",
     "akamai bot manager",
     "client side authentication",
-    "press & hold",
-    "press and hold",
+    "cf-chl",
+    "cf-browser-verification",
+    "just a moment",
+    "checking your browser",
+    "datadome",
+    "kasada",
 )
+
+# [N2] Challenge-vocabulary TITLES — exact-match (after whitespace strip +
+# lowercase + trailing-punctuation strip) against the page's EXTRACTED
+# title. This arm exists because the UC lane's title is JSON-LD OR the first
+# <h1>: an Akamai wall whose <h1>Access Denied</h1> becomes the "extracted"
+# title read as SUCCESS (breaker RESET) when extraction success suppressed
+# every arm. Kept deliberately TIGHT — vendor interstitial titles only, no
+# compound shapes ("Access Denied | Privacy Policy" does NOT match):
+#   "access denied"          — Akamai/Apache wall (repo probe_page.html fixture)
+#   "just a moment"          — Cloudflare (renders "Just a moment...")
+#   "please wait"            — challenge interstitial CTA title
+#   "checking your browser"  — Cloudflare/old-shield
+#   "attention required"     — Cloudflare ("Attention Required! | Cloudflare"
+#                              normalizes to the bare phrase via the trailing
+#                              punctuation strip)
+CHALLENGE_TITLES = frozenset(
+    {
+        "access denied",
+        "just a moment",
+        "please wait",
+        "checking your browser",
+        "attention required",
+    }
+)
+
+
+def title_is_challenge_vocabulary(title) -> bool:
+    """[N2] True when the EXTRACTED title itself is challenge vocabulary —
+    the h1-fallback wall shape. Normalization: whitespace strip, lowercase,
+    and a trailing-punctuation strip (Cloudflare renders "Just a moment...").
+    Exact-match only: compound titles ("Access Denied | site.com") and any
+    prose containing the phrase do NOT match."""
+    t = str(title or "").strip().lower()
+    if not t:
+        return False
+    t = t.rstrip(". \t…!?").strip()
+    return t in CHALLENGE_TITLES
+
 
 # Generic tokens: only meaningful on a SMALL page (a challenge/interstitial
 # is tiny; real content that merely mentions "captcha" is not a wall). [F3]
 # the demoted prose phrases live here: "access denied" (novel titles, news
 # headlines, legal footers), "request blocked", "unusual traffic", "human
 # challenge", "are you a robot", "please verify you are a human" (reviewer
-# bodies) — a LARGE page carrying them is prose, not a wall.
+# bodies) — a LARGE page carrying them is prose, not a wall. [N2] joined by
+# the PX CTA pair "press & hold"/"press and hold" (appliance-instruction
+# prose; see the strong-set note above).
 GENERIC_BAN_MARKERS = (
     "captcha",
     "challenge",
@@ -106,6 +166,8 @@ GENERIC_BAN_MARKERS = (
     "human challenge",
     "are you a robot",
     "please verify you are a human",
+    "press & hold",
+    "press and hold",
 )
 
 # probe.py ``_UC_SMALL_PAGE_BYTES`` parity.
@@ -187,20 +249,93 @@ def classify_ban(status_code, body_text) -> bool:
 
 
 def decide_ban_verdict(extracted_title, status_code, body_text) -> str:
-    """[F2] EXTRACT-FIRST verdict for a phase-2 item fetch:
-    ``"success"`` | ``"ban"`` | ``"neutral"``.
+    """[F2, refined by reviews N2] EXTRACT-FIRST verdict for a phase-2 item
+    fetch: ``"success"`` | ``"ban"`` | ``"neutral"``.
 
-    Content-bearing (truthy extracted title / non-empty record) -> SUCCESS
-    regardless of page markers — the classifier is NEVER reached for a page
-    that extracted. Extraction empty -> ``classify_ban`` decides ban vs
-    neutral (status rules + markers). Templates mirror this order; the
-    appliance-prose false-ban class is protected HERE, not in the marker
-    vocabulary.
+    Decision order ([N2]):
+      1. strong (vendor/tech) marker anywhere in the body -> BAN ALWAYS —
+         the post-F3 set is prose-safe, which is what makes running it on a
+         title-bearing page correct;
+      2. the extracted TITLE itself is challenge vocabulary (exact match,
+         see ``title_is_challenge_vocabulary``) -> BAN — this is the arm
+         that catches the h1-fallback walls (``<h1>Access Denied</h1>``);
+      3. status-alone refusals (401/407/429) -> BAN — extraction success
+         suppresses ONLY the generic arm, never a measured status refusal;
+      4. extraction EMPTY -> ``classify_ban`` decides ban vs neutral (the
+         generic small-page arm lives here, title-gated);
+      5. title extracted, nothing above fired -> SUCCESS.
+
+    The appliance-prose false-ban class is protected by the VOCABULARY (the
+    prose tokens are demoted to the small-page generic set) plus this
+    title-gating — not by skipping classification outright.
     """
-    if extracted_title:
-        return "success"
-    if classify_ban(status_code, body_text):
+    if body_text:
+        lower = str(body_text).lower()
+        if any(marker in lower for marker in BAN_CHALLENGE_MARKERS):
+            return "ban"
+    if title_is_challenge_vocabulary(extracted_title):
         return "ban"
+    try:
+        st = int(status_code or 0)
+    except (TypeError, ValueError):
+        st = 0
+    if st in BLOCK_STATUS_CODES:
+        return "ban"
+    if not extracted_title:
+        if classify_ban(status_code, body_text):
+            return "ban"
+        return "neutral"
+    return "success"
+
+
+def decide_fetch_evidence_verdict(evidence, soup=None, status=0) -> str:
+    """[N1] requests-lane mapping for a fetch that collapsed to a falsy
+    return (``None`` after ladder exhaust, or a :class:`~src.http_fetch.
+    SoftBlock`). ``fetch_page`` attaches last-seen evidence to the CLOSURE
+    (``fetch_page.last_fetch_evidence = {"last_status": int|None,
+    "ban_detected": bool, "soft_block": bool}``, optionally ``"body"`` on the
+    ban evidence); this helper turns that evidence into a breaker verdict so
+    a 403 ladder exhaust (the job-2425 PX-wall shape) is no longer
+    indistinguishable from transport noise.
+
+    Returns ``"success" | "ban" | "neutral_reset" | "neutral"``:
+    - a genuine soup (truthy) -> ``"success"`` (the caller still applies its
+      own extract/marker refinement before feeding the breaker);
+    - ``ban_detected`` with a carried body -> ``classify_ban(last_status,
+      body)`` decides (the [B] delisted class — a bare marker-less 403 —
+      stays out of the ban count exactly as in the classify path);
+    - ``ban_detected`` WITHOUT a body -> the flag alone is the wall signal
+      -> ``"ban"`` (the ladder already measured the refusal; there is no
+      body to re-litigate it);
+    - ``soft_block`` without the ban flag -> ``"neutral"`` (unproven — a
+      challenge-shaped 200 is not proof the identity works, so never reset);
+    - ``last_status`` 404/410 -> ``"neutral_reset"`` (benign, [N4]);
+    - everything else (transport-refused None, bare 403, 5xx) ->
+      ``"neutral"`` (NO reset, [N4]).
+    """
+    if soup:
+        return "success"
+    if not isinstance(evidence, dict) or not evidence:
+        return "neutral"
+    last_status = evidence.get("last_status")
+    if evidence.get("ban_detected"):
+        body = evidence.get("body")
+        if body:
+            if classify_ban(last_status, body):
+                return "ban"
+            # flag fired but the carried body proves otherwise (the bare-403
+            # delisted class): fall through to the status classes below —
+            # never a ban, and an unproven 403 does not reset [N4].
+        else:
+            return "ban"
+    if evidence.get("soft_block"):
+        return "neutral"
+    try:
+        st = int(last_status or 0)
+    except (TypeError, ValueError):
+        st = 0
+    if st in (404, 410):
+        return "neutral_reset"
     return "neutral"
 
 
@@ -238,12 +373,31 @@ class BanBreaker:
         """A content-bearing success resets the consecutive counter."""
         self.bans = 0
 
-    def observe_neutral(self) -> None:
-        """[F5] reset-on-neutral: a benign response — 404/gone/server-noise/
-        transport-refused — proves the identity still works, so it RESETS the
-        consecutive counter to 0. A dead-link-heavy crawl (ban, neutral, ban,
-        neutral, ...) can therefore never trip; only back-to-back bans can."""
+    def observe_neutral_reset(self) -> None:
+        """[N4] benign-neutral: a GENUINELY benign response — 404/410, or a
+        real content-bearing 200 — proves the identity still works, so it
+        RESETS the consecutive counter to 0. A dead-link-heavy crawl (ban,
+        404, ban, 404, ...) can therefore never trip; only back-to-back bans
+        can."""
         self.bans = 0
+
+    def observe_neutral_no_reset(self) -> None:
+        """[N4] unproven-neutral: a response that does NOT prove the identity
+        alive — transport refused (None), a bare 403, a 5xx, a challenge-
+        shaped 200 without markers — NEITHER increments NOR resets. Phase 4's
+        catch-all reset let a transport-noise-strewn crawl launder bans
+        (ban, None, ban, None, ... never tripped); only proven-benign
+        responses reset now."""
+        return None
+
+    def observe_neutral(self) -> None:
+        """[N4] STALE-CALLER ALIAS == ``observe_neutral_no_reset`` (NO
+        reset). Phase 4's F5 semantics ("every neutral resets") were the
+        reset-exploit reviews 2-3 N4 closed; any caller that has not migrated
+        to the explicit classes gets the SAFE behavior — an unproven response
+        must never reset the counter. Use ``observe_neutral_reset`` for the
+        benign (404/410 / genuine-200) class."""
+        return None
 
     @property
     def tripped(self) -> bool:
