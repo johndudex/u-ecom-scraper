@@ -87,6 +87,7 @@ from .nodes.run_execution import (
     _read_discovery_coverage,
     _substantive_item_count,
 )
+from .site_history import registrable_domain, site_history_flip_signal
 from .state import ScrapeState
 from .subagents import (
     build_cleanup_message,
@@ -7402,6 +7403,28 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
     if not anti_bot and method.startswith(STEALTH_METHOD_PREFIXES):
         anti_bot = True
 
+    # [wave-93 item 3] Site-history flip signal — computed EARLY because the
+    # mechanism_reassessment suppression below needs it before the override
+    # block. Gate (plan §3b.1): only PLAIN/HTTP-or-empty measured methods are
+    # eligible — direct_http* / fingerprint_* / browser_none / empty (sparse
+    # resume + archived shapes need no live measurement). Stealth/uc methods
+    # are already stealth-proven browser picks, and playwright_*-measured
+    # hosts are deliberately OUTSIDE the positive gate [N12 scope]: neither
+    # flips on history.
+    if (
+        (
+            method.startswith("direct_http")
+            or method.startswith(FINGERPRINT_METHOD_PREFIXES)
+            or method == "browser_none"
+            or not method
+        )
+        and not method.startswith(STEALTH_METHOD_PREFIXES)
+    ):
+        _hist = site_history_flip_signal(state)
+    else:
+        _hist = None
+    _hist_applied = False  # set by the flip block (LAST in the cascade)
+
     # [wave-17 S4/S14] LISTING evidence (advisory listing probe, written by
     # check_accessibility) + the measured access recipe. The main ladder
     # probes the SAMPLE PDP; for discovery-mode jobs the endpoint phase 1
@@ -7686,6 +7709,7 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
     _override_suppressed = bool(
         method.startswith(STEALTH_METHOD_PREFIXES)
         or method.startswith(FINGERPRINT_METHOD_PREFIXES)
+        or bool(_hist)
     )
     _strategy_source = ""
     if (
@@ -7716,6 +7740,18 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
                     f"; product-analyzer verdict[{_rec_key}]={_rec_recommended!r} "
                     f"ignored — stealth-proven probe measured TLS-impersonated "
                     f"HTTP as the working transport"
+                )
+            elif _hist:
+                # [wave-93 item 3] History-based suppression: the method was
+                # plain/empty (the flip gate), so NOTHING was stealth-proven
+                # — the measured fact is this domain's crawl record. Wording
+                # constraints (plan §3b.2): no "mechanism_reassessment" token
+                # (T1.10, pinned by test_job83_job88_classes) and no
+                # stealth-proven claim (wave-28 fingerprint-wording rule).
+                _strategy_source = (
+                    f"; product-analyzer verdict[{_rec_key}]={_rec_recommended!r} "
+                    f"ignored — site-history measured plain-transport crawl "
+                    f"blocks ({_hist['block_jobs']} jobs) on this domain"
                 )
             else:
                 _strategy_source = (
@@ -7821,6 +7857,48 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
                 "TLS-HTTP can fetch the shell but cannot discover in it, "
                 "discovery rides the browser lane"
             )
+
+    # [wave-93 item 3] SITE-HISTORY FLIP — LAST in the cascade (after the
+    # listing-needs-browser upgrade and the LCR flip, before the tier-purity
+    # block: purity skips browser-shaped strategies, and the recipe computed
+    # below then sees method uc_residential + tier residential -> stealth
+    # "uc"). Measured crawl-failure history outranks the probe's small-burst
+    # method: a plain/HTTP transport can sustain a 3-5 fetch burst yet still
+    # be PX-walled at item ~12 of a real crawl (yeti.com: 5 failed prod
+    # jobs on plain transports, zero successes ever; jobs 2425+2427 both
+    # 0/156 AFTER the probe passed fingerprint rungs).
+    #   [B2] The gate is on the METHOD only — the tier is stamped
+    #   unconditionally: yeti's documented shapes include
+    #   fingerprint_chrome_residential, and fp_residential is TLS-
+    #   impersonated HTTP, precisely the transport that got walled 0/156.
+    #   A prior-tier gate (v1's `proxy_tier in ("none", "datacenter")`)
+    #   excluded that shape on the first derivation AND on every retry
+    #   (S17 durability re-raises it).
+    #   [decided] The count-proven internal_api pick is NEVER flipped: the
+    #   predicate requires the final strategy in (http_requests,
+    #   http_navigation) — internal_api sites are byte-identical.
+    if _hist and strategy in ("http_requests", "http_navigation"):
+        from urllib.parse import urlparse as _up
+
+        try:
+            _hist_domain = registrable_domain(
+                _up(str(state.get("url") or "")).netloc.lower()
+            )
+        except Exception:
+            _hist_domain = ""
+        strategy = "http_navigation"
+        proxy_tier = "residential"        # stamped unconditionally [B2]
+        _discovery_tier = "residential"   # [C4] phase-1 discovery rides UC too
+        method = "uc_residential"         # EFFECTIVE method (probe_result
+        # stays honest — only the analysis carries the flipped identity).
+        anti_bot = True
+        _hist_applied = True
+        _strategy_source += (
+            f"; site-history flip: {_hist['block_jobs']} prior failed jobs "
+            f"on {_hist_domain or 'this domain'} measured plain-transport "
+            "crawl blocks with zero completions — flipped to "
+            "http_navigation + uc_residential on the residential tier"
+        )
 
     # Discovery config: propagate the navigator's pagination detection so the
     # template uses the RIGHT config_for_* preset (load_more vs page_param vs
@@ -7952,6 +8030,25 @@ def _derive_strategy(state: ScrapeState) -> dict[str, Any]:
             f"data_source={_data_source}){_strategy_source}"
         ),
     }
+    if _hist_applied:
+        # [wave-93 item 3] Provenance stamp. Every flipped key above was
+        # stamped by the cascade mutating in place (strategy /
+        # scraping_mechanism / scraping_method / recommended_strategy /
+        # proxy_tier / method_that_worked / connectivity.method_that_worked /
+        # access_recipe{stealth, proxy_tier, discovery_proxy_tier,
+        # needs_browser, fingerprint_profile} / anti_bot.detected), so the
+        # return construction stays the UNCHANGED normal path (plan §3e).
+        # Only NEW keys are written here; confidence_score, data_source,
+        # embedded_json, api_endpoint, discovery_config, listing_connectivity
+        # and critical_fix are correctly untouched [N13]. state["probe_result"]
+        # is never mutated — the measured probe record stays honest [§3c].
+        analysis["strategy_source"] = "site_history"
+        analysis["history_block_jobs"] = _hist["block_jobs"]
+        analysis["access_recipe"]["history"] = {
+            "source": "site_history",
+            "block_jobs": _hist["block_jobs"],
+            "sample_errors": _hist["sample_errors"],
+        }
     if _probe_listing:
         analysis["listing_connectivity"] = _probe_listing
 
