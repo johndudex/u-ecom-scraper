@@ -105,15 +105,45 @@ def _stamp_banned_abort_partial(state, report, ba, reason: str = "") -> None:
         logger.debug("banned-abort partial stamp skipped (job %s): %s", job_id, exc)
 
 
+def _job_created_floor(state) -> float | None:
+    """[wave-93 R-N5] last-resort floor: the job row's ``created_at`` —
+    ALWAYS present (``auto_now_add``), so the pre-read floor chain can never
+    legitimately end at 0.0 (a 0.0 floor re-admits ANY prior job's stamped
+    artifact on the site). Same -2s skew epsilon as ``_ban_preread_floor``'s
+    fresh-stamp arm; ``None`` only when there is no job context or the row
+    itself is unreadable (defensive — unreachable for a real job)."""
+    job_id = (state or {}).get("job_id") if isinstance(state, dict) else None
+    if not job_id:
+        return None
+    try:
+        from scraper.models import ScrapeJob
+
+        created = ScrapeJob.objects.only("created_at").get(pk=job_id).created_at
+    except Exception:
+        return None
+    if not created:
+        return None
+    return max(0.0, created.timestamp() - 2.0)
+
+
 def _ban_preread_floor(state) -> float:
     """[wave-93 C] mtime floor for the ban pre-read: the CURRENT tester-run
     start (``state.last_tested_at``, stamped at tester ENTRY by
     ``_invoke_code_tester``), falling back to this job's ``started_at`` (the
-    ``_job_started_floor`` precedent) and finally to 0.0.
+    ``_job_started_floor`` precedent), then to the job's ``created_at``
+    ([R-N5] — always present on ScrapeJob, so the chain ends here, never at
+    0.0), and only defensively to 0.0 (no job context at all).
 
     0.0 — not None — because a ``None`` floor re-enables ``_find_newest_output``'s
     File-Master fallback, which would launder ANY prior job's stamped output
     back into this verdict: exactly the stale-scan poisoning C removes.
+
+    Clock-skew bound (why the -2s epsilons): the wall-clock stamps here
+    (``last_tested_at``/``started_at``/``created_at``) are written by the
+    celery container while the artifact ``mtime`` is written by whichever
+    container runs the scraper subprocess (browser_service) — separate hosts
+    in deploy can skew by a couple of seconds, so each DB-derived floor is
+    relaxed by 2s rather than admitting a same-run trip artifact as stale.
     """
     lt = (state or {}).get("last_tested_at") if isinstance(state, dict) else None
     try:
@@ -125,6 +155,9 @@ def _ban_preread_floor(state) -> float:
     floor = _job_started_floor(state)
     if floor is not None:
         return floor
+    created_floor = _job_created_floor(state)
+    if created_floor is not None:
+        return created_floor
     return 0.0
 
 

@@ -2097,102 +2097,136 @@ def main():
         # default 5, 0 = off.
         ban_breaker = BanBreaker()
 
-        # [wave-93 A] tail-wall recheck closure: ONE fresh fetch of the last
-        # banned URL through this lane's own extraction path — content-bearing
-        # or non-ban means the wall lifted and the crawl continues.
-        def _ban_recheck_content(recheck_url: str) -> bool:
+        # [wave-93 A / R-N4a] tail-wall recheck closure: ONE fresh fetch of
+        # the last banned URL through this lane's own extraction path. The
+        # breaker VERDICT STRING is returned raw — attempt_recheck lifts the
+        # trip only on the CONTENT-BEARING "success" (a neutral re-probe —
+        # transport refused / 5xx / bare 403 / a 404 — fails the recheck and
+        # the crawl aborts; resetting onto an unproven-lifted wall just
+        # walked the crawl back into it).
+        def _ban_recheck_content(recheck_url: str) -> str:
             _it = _extract_item_safe(recheck_url, src_url_base)
-            return _it.pop("_ban_verdict", "neutral") != "ban"
+            return _it.pop("_ban_verdict", "neutral")
 
         completed = 0
         phase2_start = time.monotonic()
-        with ThreadPoolExecutor(max_workers=PHASE2_WORKERS) as pool:
-            futures = {
-                pool.submit(_extract_item_safe, url, src_url_base): url
-                for url in discovered_urls
-            }
-            for future in as_completed(futures):
-                # [wave-63] Extraction runs to the FULL budget (its protected
-                # window). Stop between completions; queued (not-yet-started)
-                # items are cancelled — running ones finish and are counted.
-                if _EXEC_EXTRACTION_DEADLINE and time.monotonic() > _EXEC_EXTRACTION_DEADLINE:
-                    logger.warning(
-                        "Phase 2: exec time budget extraction deadline at %d/%d "
-                        "— finalizing (bounded run)", completed, total,
+        # [wave-93 A / R-N4c] the cooldown + re-probe run OUTSIDE the
+        # as_completed consumer loop, after the trip batch drains: while the
+        # sleep ran in-loop, the pool kept STARTING queued workers behind
+        # the sleeping consumer and each banked another ban the continue
+        # path then walked into. Batch shape: trip -> cancel queued
+        # (wave-63 deadline-arm shape) -> drain in-flight (pool shutdown)
+        # -> sleep + re-probe -> continue over the surviving URLs.
+        _ban_tripped = False
+        _batch_deadlined = False
+        pending_urls = list(discovered_urls)
+        while pending_urls:
+            with ThreadPoolExecutor(max_workers=PHASE2_WORKERS) as pool:
+                futures = {
+                    pool.submit(_extract_item_safe, url, src_url_base): url
+                    for url in pending_urls
+                }
+                consumed_urls: set = set()
+                for future in as_completed(futures):
+                    # [wave-63] Extraction runs to the FULL budget (its protected
+                    # window). Stop between completions; queued (not-yet-started)
+                    # items are cancelled — running ones finish and are counted.
+                    if _EXEC_EXTRACTION_DEADLINE and time.monotonic() > _EXEC_EXTRACTION_DEADLINE:
+                        logger.warning(
+                            "Phase 2: exec time budget extraction deadline at %d/%d "
+                            "— finalizing (bounded run)", completed, total,
+                        )
+                        _EXEC_BOUNDED = True
+                        _batch_deadlined = True
+                        for _f in futures:
+                            _f.cancel()
+                        break
+                    url = futures[future]
+                    consumed_urls.add(url)
+                    completed += 1
+                    try:
+                        item = future.result()
+                    except Exception as exc:
+                        # _extract_item_safe already guards this, but be defensive.
+                        item = _error_item(url, src_url_base, str(exc))
+                    # [wave-93] Feed the breaker BEFORE the private verdict keys
+                    # can leak into the artifact (the flush below writes `items`).
+                    _verdict = item.pop("_ban_verdict", "neutral")
+                    _ban_status = item.pop("_ban_status", 0)
+                    items.append(item)
+                    if _verdict == "ban":
+                        ban_breaker.observe_ban(url=url, status=_ban_status)
+                    elif _verdict == "success":
+                        ban_breaker.observe_success()
+                    elif _verdict == "neutral_reset":
+                        # [wave-93 N4] genuinely benign (404 / real 200): reset.
+                        ban_breaker.observe_neutral_reset()
+                    else:
+                        # [wave-93 N4] unproven noise: never resets the counter.
+                        ban_breaker.observe_neutral_no_reset()
+                    status = "ok" if item.get("title") else "skip"
+                    logger.info(
+                        "Progress: [%d/%d] (%.1f%%) %s — %s",
+                        completed, total, (completed / total) * 100, status, url[:90],
                     )
-                    _EXEC_BOUNDED = True
+                    if ban_breaker.tripped:
+                        # [wave-93 A / R-N4c] not a blind abort — but the
+                        # cooldown + ONE re-probe belong OUTSIDE this loop:
+                        # leave the consumer first; the trip batch is
+                        # cancelled/drained just below.
+                        _ban_tripped = True
+                        break
+                    # [wave-63] Periodic partial-output flush (crash/timeout
+                    # salvage). GIL-safe: this is the single writer thread — the
+                    # worker threads only mutate their own future-local item.
+                    if completed % FLUSH_EVERY == 0:
+                        try:
+                            _write_output_atomic()
+                        except Exception as _flush_exc:
+                            logger.warning("Partial-output flush failed: %s", _flush_exc)
+                if _ban_tripped:
+                    # [R-N4c] cancel the queued (not-yet-started) workers
+                    # BEFORE the cooldown so nothing starts behind the
+                    # sleeping consumer; the with-block exit below DRAINS the
+                    # in-flight workers first.
                     for _f in futures:
                         _f.cancel()
-                    break
-                url = futures[future]
-                completed += 1
-                try:
-                    item = future.result()
-                except Exception as exc:
-                    # _extract_item_safe already guards this, but be defensive.
-                    item = _error_item(url, src_url_base, str(exc))
-                # [wave-93] Feed the breaker BEFORE the private verdict keys
-                # can leak into the artifact (the flush below writes `items`).
-                _verdict = item.pop("_ban_verdict", "neutral")
-                _ban_status = item.pop("_ban_status", 0)
-                items.append(item)
-                if _verdict == "ban":
-                    ban_breaker.observe_ban(url=url, status=_ban_status)
-                elif _verdict == "success":
-                    ban_breaker.observe_success()
-                elif _verdict == "neutral_reset":
-                    # [wave-93 N4] genuinely benign (404 / real 200): reset.
-                    ban_breaker.observe_neutral_reset()
-                else:
-                    # [wave-93 N4] unproven noise: never resets the counter.
-                    ban_breaker.observe_neutral_no_reset()
-                status = "ok" if item.get("title") else "skip"
-                logger.info(
-                    "Progress: [%d/%d] (%.1f%%) %s — %s",
-                    completed, total, (completed / total) * 100, status, url[:90],
+            pending_urls = [u for u in pending_urls if u not in consumed_urls]
+            if _batch_deadlined:
+                break
+            if _ban_tripped:
+                # [R-N4c] the batch has drained (pool shutdown above) and the
+                # queued workers are cancelled — only NOW sleep the cooldown
+                # and re-probe, OUTSIDE the as_completed consumer loop.
+                if attempt_recheck(ban_breaker, _ban_recheck_content, time.sleep):
+                    logger.info(
+                        "ban breaker: recheck OK after cooldown — continuing"
+                    )
+                    _ban_tripped = False
+                    continue  # next batch over the surviving URLs
+                logger.error(
+                    f"BLOCKED after {ban_breaker.bans} consecutive bans — "
+                    "aborting crawl honestly"
                 )
-                if ban_breaker.tripped:
-                    # [wave-93 A] not a blind abort: cooldown, then ONE fresh
-                    # fetch of the last banned URL. Wall lifted -> breaker
-                    # reset, crawl continues; still walled -> abort below.
-                    if attempt_recheck(ban_breaker, _ban_recheck_content, time.sleep):
-                        logger.info(
-                            "ban breaker: recheck OK after cooldown — continuing"
-                        )
-                        continue
+                print(
+                    f"BLOCKED after {ban_breaker.bans} consecutive bans — "
+                    "aborting crawl honestly",
+                    file=sys.stderr,
+                )
+                _banned_abort_meta = {
+                    "consecutive_bans": ban_breaker.bans,
+                    "last_url": ban_breaker.last_url,
+                    "last_status": ban_breaker.last_status,
+                    "recheck_attempted": ban_breaker.recheck_attempted,
+                    "recheck_ok": ban_breaker.recheck_ok,
+                }
+                try:
+                    _write_output_atomic()
+                except Exception as _ban_write_exc:
                     logger.error(
-                        f"BLOCKED after {ban_breaker.bans} consecutive bans — "
-                        "aborting crawl honestly"
+                        "Ban-abort partial write failed: %s", _ban_write_exc
                     )
-                    print(
-                        f"BLOCKED after {ban_breaker.bans} consecutive bans — "
-                        "aborting crawl honestly",
-                        file=sys.stderr,
-                    )
-                    for _f in futures:
-                        _f.cancel()
-                    _banned_abort_meta = {
-                        "consecutive_bans": ban_breaker.bans,
-                        "last_url": ban_breaker.last_url or url,
-                        "last_status": ban_breaker.last_status,
-                        "recheck_attempted": ban_breaker.recheck_attempted,
-                        "recheck_ok": ban_breaker.recheck_ok,
-                    }
-                    try:
-                        _write_output_atomic()
-                    except Exception as _ban_write_exc:
-                        logger.error(
-                            "Ban-abort partial write failed: %s", _ban_write_exc
-                        )
-                    sys.exit(2)
-                # [wave-63] Periodic partial-output flush (crash/timeout
-                # salvage). GIL-safe: this is the single writer thread — the
-                # worker threads only mutate their own future-local item.
-                if completed % FLUSH_EVERY == 0:
-                    try:
-                        _write_output_atomic()
-                    except Exception as _flush_exc:
-                        logger.warning("Partial-output flush failed: %s", _flush_exc)
+                sys.exit(2)
         # [T3.13c/job-76 myhouse] Mechanical "fetch actually happened"
         # detector — surfaced in discovery_coverage below.
         phase2_instant = phase2_instant_fail(

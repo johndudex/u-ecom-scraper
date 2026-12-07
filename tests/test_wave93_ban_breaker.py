@@ -458,9 +458,9 @@ class TestBanRecheck:
         assert br.last_url == "https://yeti.com/p/1"
 
     def test_attempt_recheck_ok_after_cooldown_continues(self, monkeypatch):
-        """[wave-93 A] the tail-wall shape: on trip, sleep the cooldown, fetch
-        last_url ONCE; a content-bearing / non-ban answer RESETS the breaker
-        so the crawl continues."""
+        """[wave-93 A / R-N4a] the tail-wall shape: on trip, sleep the
+        cooldown, fetch last_url ONCE; only the CONTENT-BEARING success
+        verdict RESETS the breaker so the crawl continues."""
         _require_ban_guard()
         monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
         br = ban_guard.BanBreaker(limit=5)
@@ -473,7 +473,7 @@ class TestBanRecheck:
 
         def _content_fn(url):
             fetches.append(url)
-            return True  # the wall lifted — the page extracts again
+            return "success"  # the wall lifted — the page extracts again
 
         assert ban_guard.attempt_recheck(br, _content_fn, sleep_fn=_sleep) is True
         assert sleeps == [45]
@@ -488,7 +488,7 @@ class TestBanRecheck:
         for _ in range(5):
             br.observe_ban(url="https://yeti.com/p/2", status=429)
         assert (
-            ban_guard.attempt_recheck(br, lambda url: False, sleep_fn=lambda s: None)
+            ban_guard.attempt_recheck(br, lambda url: "ban", sleep_fn=lambda s: None)
             is False
         )
         assert br.tripped
@@ -505,7 +505,9 @@ class TestBanRecheck:
         fetches = []
         assert (
             ban_guard.attempt_recheck(
-                br, lambda url: fetches.append(url) or True, sleep_fn=lambda s: None
+                br,
+                lambda url: fetches.append(url) or "success",
+                sleep_fn=lambda s: None,
             )
             is False
         )
@@ -525,6 +527,182 @@ class TestBanRecheck:
 
         assert ban_guard.attempt_recheck(br, _boom, sleep_fn=lambda s: None) is False
         assert br.recheck_attempted is True and br.recheck_ok is False
+
+
+class TestRecheckRound2:
+    """[wave-93 round-2 R-N4] the recheck machinery's own audit fixes:
+
+    (a) PASS CRITERION — a recheck lifts the trip on the CONTENT-BEARING
+        success verdict only. Today any non-"ban" answer resets and the
+        crawl walks straight back into the same wall on a
+        transport-refused / 5xx / 404 re-probe;
+    (b) CAP — total rechecks per job capped at 2 (hard, no env override):
+        a wall that survives two cooldowns + re-probes is the site's
+        verdict; each further cooldown only burns wall-clock;
+    (c) NAV LANE SLEEP — pinned in TestTemplateRecheckWiring below (source
+        pin: the sleep/recheck call sits OUTSIDE the as_completed consumer
+        loop, after the queued workers are cancelled and the in-flight
+        batch drains).
+    """
+
+    # ── (a) pass criterion ────────────────────────────────────────────────
+
+    def test_pass_verdicts_are_content_bearing_success_only(self):
+        _require_ban_guard()
+        # decide_ban_verdict / decide_fetch_evidence_verdict produce exactly
+        # one content-bearing verdict — "success". "neutral_reset" (404/410)
+        # is benign-but-empty: NOT a lift.
+        assert ban_guard.RECHECK_PASS_VERDICTS == frozenset({"success"})
+
+    def test_recheck_neutral_verdict_does_not_lift(self, monkeypatch):
+        """[R-N4a] a neutral re-probe (transport-refused / 5xx / bare-403
+        shape) must FAIL the recheck and leave the trip standing — the old
+        bool contract accepted any non-"ban" answer as lifted."""
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="https://yeti.com/p/1", status=429)
+        probes = []
+        assert (
+            ban_guard.attempt_recheck(
+                br,
+                lambda url: probes.append(url) or "neutral",
+                sleep_fn=lambda s: None,
+            )
+            is False
+        )
+        assert probes == ["https://yeti.com/p/1"], (
+            "the recheck must actually re-probe before failing"
+        )
+        assert br.tripped and br.bans == 5, "a neutral re-probe must NOT reset"
+        assert br.recheck_attempted is True and br.recheck_ok is False
+
+    def test_recheck_neutral_reset_404_verdict_does_not_lift(self, monkeypatch):
+        """[R-N4a] a 404/410 re-probe (``neutral_reset``) proves the PAGE is
+        gone, not that the identity works — the recheck fails and the crawl
+        aborts; it must not reset-and-continue over a dead URL."""
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="https://yeti.com/p/2", status=403)
+        assert (
+            ban_guard.attempt_recheck(
+                br, lambda url: "neutral_reset", sleep_fn=lambda s: None
+            )
+            is False
+        )
+        assert br.tripped and br.bans == 5
+        assert br.recheck_ok is False
+
+    def test_recheck_success_verdict_lifts(self, monkeypatch):
+        """[R-N4a] the one content-bearing pass: verdict ``success`` resets
+        the breaker and the crawl continues."""
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="https://yeti.com/p/3", status=429)
+        assert (
+            ban_guard.attempt_recheck(
+                br, lambda url: "success", sleep_fn=lambda s: None
+            )
+            is True
+        )
+        assert br.bans == 0 and not br.tripped
+        assert br.recheck_ok is True
+
+    def test_recheck_bool_true_is_not_a_lift(self, monkeypatch):
+        """[R-N4a] the OLD bool contract must not silently satisfy the new
+        criterion — a legacy ``True``-shaped answer is not the "success"
+        verdict, so it fails the recheck (callers migrated to verdicts)."""
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="u", status=429)
+        assert (
+            ban_guard.attempt_recheck(br, lambda url: True, sleep_fn=lambda s: None)
+            is False
+        )
+        assert br.tripped
+
+    # ── (b) hard cap: 2 rechecks per job ──────────────────────────────────
+
+    def test_recheck_cap_is_two_and_hardcoded(self):
+        _require_ban_guard()
+        assert ban_guard.MAX_BAN_RECHECKS == 2
+
+    def test_recheck_cap_reads_no_env_override(self, monkeypatch):
+        """[R-N4b] the cap is HARD — no env knob raises it."""
+        _require_ban_guard()
+        monkeypatch.setenv("SCRAPER_BAN_ABORT_MAX_RECHECKS", "9")
+        monkeypatch.setenv("SCRAPER_BAN_ABORT_RECHECKS", "9")
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        assert br.plan_recheck() == (45, True)
+        assert ban_guard.MAX_BAN_RECHECKS == 2
+
+    def test_third_trip_aborts_without_probe(self, monkeypatch):
+        """[R-N4b] after 2 failed rechecks the NEXT trip aborts WITHOUT
+        re-probing (asserted via the probe-call count)."""
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="https://yeti.com/p/4", status=429)
+        probes = []
+
+        def _neutral(url):
+            probes.append(url)
+            return "neutral"
+
+        assert ban_guard.attempt_recheck(br, _neutral, sleep_fn=lambda s: None) is False
+        assert ban_guard.attempt_recheck(br, _neutral, sleep_fn=lambda s: None) is False
+        assert len(probes) == 2 and br.recheck_count == 2
+        # third trip at the cap: abort WITHOUT a probe (verdict would even
+        # be a pass — the cap, not the answer, decides)
+        assert (
+            ban_guard.attempt_recheck(
+                br, lambda url: probes.append(url) or "success", sleep_fn=lambda s: None
+            )
+            is False
+        )
+        assert len(probes) == 2, "the capped trip must not re-probe"
+        assert br.recheck_count == 2 and br.tripped
+
+    def test_recheck_cap_counts_successful_rechecks_too(self, monkeypatch):
+        """[R-N4b] the cap bounds TOTAL rechecks per job — successes included.
+        Two lifts, then the third trip aborts without a probe."""
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        probes = []
+        for trip in range(3):
+            for _ in range(5):
+                br.observe_ban(url=f"https://yeti.com/p/{trip}", status=429)
+            assert br.tripped
+            if trip < 2:
+                assert (
+                    ban_guard.attempt_recheck(
+                        br,
+                        lambda url: probes.append(url) or "success",
+                        sleep_fn=lambda s: None,
+                    )
+                    is True
+                )
+            else:
+                assert (
+                    ban_guard.attempt_recheck(
+                        br,
+                        lambda url: probes.append(url) or "success",
+                        sleep_fn=lambda s: None,
+                    )
+                    is False
+                )
+        assert br.recheck_count == 2
+        assert len(probes) == 2, "only the first two trips re-probed"
 
 
 # ── constants sentinel ─────────────────────────────────────────────────────
@@ -1141,6 +1319,70 @@ class TestRouterBanPreReadFreshness:
         rat._inject_ban_abort_token(report, self._state(), root=str(tmp_path))
         assert constants.BAN_ABORT_SENTINEL not in report.get("crash_error", "")
 
+    # ── [wave-93 round-2 R-N5] the 0.0 fallback re-admits ANY stale artifact ─
+    # A state with neither last_tested_at nor a job started_at fell all the
+    # way to floor 0.0 — the pre-read then scanned EVERY prior artifact on
+    # the site. created_at is ALWAYS present on ScrapeJob (auto_now_add), so
+    # the chain ends there, never at 0.0.
+
+    @pytest.mark.django_db
+    def test_preread_floor_falls_back_to_created_at(self):
+        """Neither last_tested_at nor started_at, but created_at present →
+        floor == created_at - epsilon (NOT 0.0)."""
+        from scraper.models import ScrapeJob
+
+        job = ScrapeJob.objects.create(url="https://preread-created.example/")
+        assert job.created_at is not None
+        floor = rat._ban_preread_floor({"job_id": job.id})
+        assert floor == pytest.approx(job.created_at.timestamp() - 2.0), (
+            "R-N5: the created_at fallback must bound the floor (never 0.0)"
+        )
+
+    @pytest.mark.django_db
+    def test_stale_artifact_older_than_created_at_not_injected(
+        self, tmp_path, monkeypatch
+    ):
+        """The bug shape: no last_tested_at, job never started (started_at
+        NULL) — a stamped artifact from a PRIOR era (mtime before this job's
+        created_at) must NOT be injected."""
+        from scraper.models import ScrapeJob
+
+        monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+        job = ScrapeJob.objects.create(url="https://preread-stale.example/")
+        assert job.started_at is None
+        old = job.created_at.timestamp() - 3600
+        self._write(
+            tmp_path,
+            f"workspace/{self.slug}/output_old.json",
+            {"consecutive_bans": 5, "last_url": "u", "last_status": 403},
+            old,
+        )
+        state = {"job_id": job.id, "site_slug": self.slug}  # NO last_tested_at
+        report = _report("")
+        rat._inject_ban_abort_token(report, state, root=str(tmp_path))
+        assert constants.BAN_ABORT_SENTINEL not in report.get("crash_error", "")
+
+    @pytest.mark.django_db
+    def test_artifact_fresher_than_created_at_still_injected(
+        self, tmp_path, monkeypatch
+    ):
+        """The fallback must not blind the pre-read: an artifact written
+        AFTER this job's created_at (this run's trip) is still injected."""
+        from scraper.models import ScrapeJob
+
+        monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+        job = ScrapeJob.objects.create(url="https://preread-fresh2.example/")
+        self._write(
+            tmp_path,
+            f"workspace/{self.slug}/output_new.json",
+            {"consecutive_bans": 5, "last_url": "u", "last_status": 403},
+            time.time(),
+        )
+        state = {"job_id": job.id, "site_slug": self.slug}  # NO last_tested_at
+        report = _report("")
+        rat._inject_ban_abort_token(report, state, root=str(tmp_path))
+        assert constants.BAN_ABORT_SENTINEL in report.get("crash_error", "")
+
 
 # ── [wave-93 F6] router pass-with-flag dispatch + [F7] tester-side stamp ───
 
@@ -1192,6 +1434,69 @@ class TestRouterPassWithFlag:
 
 
 # ── [wave-93 F1/F7] finalize ladder arm + structured flag ──────────────────
+
+# Real-``_finalize_job`` harness, same shape as test_wave40_finalize_rescue:
+# freeze the checkpoint read, stub the File Master client (the full-suite
+# process shadows src.artifacts at collection — reload-and-pin, wave-40
+# documents the trap), drive the REAL finalize end to end.
+
+
+def _execution_step(job, minutes_ago=5):
+    from django.utils import timezone
+    from scraper.models import Step
+
+    started = timezone.now() - timezone.timedelta(minutes=minutes_ago)
+    return Step.objects.create(
+        job=job,
+        phase="execution",
+        status=Step.STATUS_DONE,
+        started_at=started,
+        completed_at=started,
+    )
+
+
+def _freeze_state(monkeypatch, state):
+    from types import SimpleNamespace
+
+    from scraper import tasks
+
+    class _FakeGraph:
+        def get_state(self, config):
+            return SimpleNamespace(values=state)
+
+    class _FakeService:
+        def __init__(self, *a, **kw):
+            pass
+
+        def build_graph(self):
+            return _FakeGraph()
+
+        @staticmethod
+        def get_config(thread_id):
+            return {"configurable": {"thread_id": thread_id}}
+
+    monkeypatch.setattr(tasks, "LangGraphService", _FakeService)
+
+
+def _fm(monkeypatch, keys, payloads):
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "src.artifacts", Path(__file__).resolve().parents[1] / "src" / "artifacts.py"
+    )
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    monkeypatch.setitem(sys.modules, "src.artifacts", real)
+    import src as _src_pkg
+
+    monkeypatch.setattr(_src_pkg, "artifacts", real, raising=False)
+    monkeypatch.setattr(real, "list_keys", lambda prefix="": keys)
+    monkeypatch.setattr(real, "read_text", lambda key: payloads.get(key, ""))
+    monkeypatch.setattr(real, "exists", lambda key: key in payloads)
+    monkeypatch.setattr(
+        real, "write", lambda key, data: payloads.update({key: bytes(data)})
+    )
 
 
 class TestFinalizeBanAbortArm:
@@ -1470,6 +1775,200 @@ class TestFinalizeBanAbortArm:
         _apply_banned_abort_flag(job, ba)
         job.refresh_from_db()
         assert job.notes.count("Partial harvest: blocked after") == 1
+
+    # ── [wave-93 round-2 R-N8] the stamp is gated on a status CHANGE ───────
+    # tasks.py stamped the flag unconditionally — including when the ladder
+    # did NOT change the job's status (already-terminal rows re-touched by a
+    # finalize), so a row that did not transition this finalize still grew a
+    # partial-harvest flag. The stamp belongs to the TRANSITION.
+
+    def _trip_job(self, tmp_path, status, rows):
+        from django.utils import timezone
+        from scraper.models import ScrapeJob
+
+        job = ScrapeJob.objects.create(
+            url="https://rn8-gate.example/",
+            status=status,
+            started_at=timezone.now() - timezone.timedelta(minutes=20),
+        )
+        _execution_step(job)
+        path = tmp_path / "output_trip.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "site": {"name": "t"},
+                    # core-complete rows so the wave-55 disclosure gates stay
+                    # quiet and the test reads the stamp gate, not the gates
+                    "products": [
+                        {
+                            "title": f"p{i}",
+                            "price": 1,
+                            "currency": "USD",
+                            "availability": "in stock",
+                            "url": f"https://rn8-gate.example/p/{i}",
+                            "src_url": "https://rn8-gate.example/",
+                        }
+                        for i in range(rows)
+                    ],
+                    "metadata": {
+                        "phase": "extraction",
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://rn8-gate.example/p/9",
+                            "last_status": 403,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # the run's output reaches the job via the checkpoint state sync
+        # (tasks.py: `job.output_file = final_state.get("output_file", ...)`)
+        return job, str(path)
+
+    @pytest.mark.django_db
+    def test_no_flag_stamp_when_ladder_keeps_terminal_status(
+        self, monkeypatch, tmp_path
+    ):
+        """Already-terminal (COMPLETED) and the ladder returns COMPLETED
+        again → NO notes/field_notes stamp this finalize (nothing
+        transitioned)."""
+        from django.conf import settings
+        from scraper import tasks
+        from scraper.models import ScrapeJob
+
+        job, artifact = self._trip_job(tmp_path, ScrapeJob.STATUS_COMPLETED, 3)
+        _fm(monkeypatch, [], {})
+        monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
+        monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+        _freeze_state(
+            monkeypatch,
+            {"execution_status": "FAILED", "output_file": artifact},
+        )
+        tasks._finalize_job(job)
+        job.refresh_from_db()
+        assert job.status == ScrapeJob.STATUS_COMPLETED
+        assert "Partial harvest: blocked after" not in (job.notes or ""), (
+            "R-N8: a finalize that did not change the status must not stamp "
+            "the partial-harvest flag"
+        )
+        assert "banned_abort" not in (job.field_notes or {})
+
+    @pytest.mark.django_db
+    def test_flag_stamps_when_status_changes(self, monkeypatch, tmp_path):
+        """A status-changing finalize (RUNNING → COMPLETED via the rows>0
+        arm) still lands the stamp."""
+        from django.conf import settings
+        from scraper import tasks
+        from scraper.models import ScrapeJob
+
+        job, artifact = self._trip_job(tmp_path, ScrapeJob.STATUS_RUNNING, 3)
+        _fm(monkeypatch, [], {})
+        monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
+        monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+        _freeze_state(
+            monkeypatch,
+            {"execution_status": "FAILED", "output_file": artifact},
+        )
+        tasks._finalize_job(job)
+        job.refresh_from_db()
+        assert job.status == ScrapeJob.STATUS_COMPLETED
+        assert (job.notes or "").startswith("Partial harvest: blocked after"), (
+            "R-N8: a status-changing finalize stamps the partial flag"
+        )
+        assert "banned_abort" in (job.field_notes or {})
+
+
+# ── [wave-93 round-2 R-N7] the wave-19 scrub exempts the BAN-ABORT sentinel ─
+
+
+class TestFinalizeSentinelScrubExempt:
+    """The wave-19 COMPLETED-finalize scrub (``job.error_message = ""``)
+    erased the BAN-ABORT sentinel the F1 partial-harvest record relies on:
+    a trip with rows banked completes, and the sentinel in error_message is
+    the durable WHY (ops + any later rerun-triage read it). DECIDED: exempt
+    the sentinel — the scrub keeps it. A plain stale note still scrubs."""
+
+    def _finalize(self, monkeypatch, tmp_path, error_message):
+        from django.conf import settings
+        from django.utils import timezone
+        from scraper import tasks
+        from scraper.models import ScrapeJob
+
+        job = ScrapeJob.objects.create(
+            url="https://sentinel-scrub.example/",
+            status=ScrapeJob.STATUS_RUNNING,
+            started_at=timezone.now() - timezone.timedelta(minutes=20),
+            error_message=error_message,
+        )
+        _execution_step(job)
+        path = tmp_path / "output_trip.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "site": {"name": "t"},
+                    # core-complete rows so the wave-55 disclosure gates stay
+                    # quiet and the test reads the scrub, not the gates
+                    "products": [
+                        {
+                            "title": "p0",
+                            "price": 1,
+                            "currency": "USD",
+                            "availability": "in stock",
+                            "url": "https://sentinel-scrub.example/p/0",
+                            "src_url": "https://sentinel-scrub.example/",
+                        }
+                    ],
+                    "metadata": {
+                        "phase": "extraction",
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://sentinel-scrub.example/p/9",
+                            "last_status": 403,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _fm(monkeypatch, [], {})
+        monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
+        monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+        # NO "error_message" key in the checkpoint: the state sync keeps the
+        # job's preset message (tasks.py:4608 `.get(key, default)`).
+        _freeze_state(
+            monkeypatch,
+            {"execution_status": "FAILED", "output_file": str(path)},
+        )
+        tasks._finalize_job(job)
+        job.refresh_from_db()
+        return job
+
+    @pytest.mark.django_db
+    def test_completed_finalize_keeps_ban_abort_sentinel(self, monkeypatch, tmp_path):
+        """THE R-N7 case: COMPLETED finalize with a sentinel error_message →
+        the sentinel survives the wave-19 scrub."""
+        from scraper.models import ScrapeJob
+
+        tok = constants.ban_abort_token(5, "https://sentinel-scrub.example/p/9")
+        job = self._finalize(monkeypatch, tmp_path, tok)
+        assert job.status == ScrapeJob.STATUS_COMPLETED
+        assert constants.BAN_ABORT_SENTINEL in (job.error_message or ""), (
+            "R-N7: the ban-abort sentinel is the durable partial-harvest "
+            "diagnostic — the COMPLETED scrub must exempt it"
+        )
+
+    @pytest.mark.django_db
+    def test_plain_stale_error_still_scrubbed(self, monkeypatch, tmp_path):
+        """The wave-19 behavior stands for everything else: a plain stale
+        note on a productive finalize is still cleared."""
+        from scraper.models import ScrapeJob
+
+        job = self._finalize(monkeypatch, tmp_path, "analysis not found in workspace")
+        assert job.status == ScrapeJob.STATUS_COMPLETED
+        assert "analysis not found in workspace" not in (job.error_message or ""), (
+            "wave-19 stands: the plain stale note is still scrubbed"
+        )
 
 
 # ── [wave-93 E] browser-lane sentinel wiring ───────────────────────────────
@@ -2286,6 +2785,50 @@ class TestTemplateRecheckWiring:
         assert "recheck_attempted" in src and "recheck_ok" in src, name
         # single re-fetch: exactly one attempt_recheck call site
         assert src.count("attempt_recheck(") == 1, name
+
+    def test_nav_lane_recheck_sleep_outside_consumer_loop(self):
+        """[wave-93 round-2 R-N4c] the nav lane's cooldown recheck must NOT
+        run inside the as_completed consumer loop: while the 45s sleep ran
+        in-loop, the pool kept STARTING queued workers behind the sleeping
+        consumer and each banked another ban the recheck-continue path then
+        walked into. The cooldown belongs AFTER the trip batch drains — the
+        wave-63 deadline-arm shape (cancel queued, break, drain, then
+        sleep+re-probe outside the loop)."""
+        src = _template_src("http_navigation_scraper.py")
+        tree = ast.parse(src)
+        loops = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.For)
+            and isinstance(n.iter, ast.Call)
+            and "as_completed" in ast.dump(n.iter.func)
+        ]
+        assert loops, "as_completed consumer loop not found in nav template"
+        for loop in loops:
+            offenders = [
+                n
+                for n in ast.walk(loop)
+                if isinstance(n, ast.Call)
+                and (
+                    (
+                        isinstance(n.func, ast.Name)
+                        and n.func.id == "attempt_recheck"
+                    )
+                    or (
+                        isinstance(n.func, ast.Attribute)
+                        and n.func.attr == "sleep"
+                    )
+                )
+            ]
+            assert not offenders, (
+                "R-N4c: the recheck/cooldown sleep must sit OUTSIDE the "
+                f"as_completed consumer loop (loop at line {loop.lineno}, "
+                f"offenders at {[getattr(o, 'lineno', '?') for o in offenders]})"
+            )
+        # the wiring itself survives: one attempt_recheck call remains,
+        # fed by the lane's sleep
+        assert src.count("attempt_recheck(") == 1
+        assert "time.sleep" in src
 
     def test_templates_stay_syntactically_valid_after_recheck(self):
         for name in (

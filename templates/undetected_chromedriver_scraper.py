@@ -668,20 +668,28 @@ def main():
     # (default 5, 0 = off).
     ban_breaker = BanBreaker()
 
-    # [wave-93 A] tail-wall recheck closure: ONE fresh fetch of the last
-    # banned URL through this lane's own per-page session — content-bearing
-    # or non-ban means the wall lifted and the crawl continues.
-    def _ban_recheck_content(recheck_url: str) -> bool:
+    # [wave-93 A / R-N4a] tail-wall recheck closure: ONE fresh fetch of the
+    # last banned URL through this lane's own per-page session. Returns the
+    # breaker VERDICT STRING — attempt_recheck lifts the trip only on the
+    # content-bearing "success" (a neutral re-probe — transport died / bare
+    # 403 / a 404 — fails the recheck and the crawl aborts), and a
+    # challenge-vocabulary title (the h1-fallback wall) is a BAN, never a
+    # success ([N2], mirroring the feed arm below).
+    def _ban_recheck_content(recheck_url: str) -> str:
         try:
             _p = scrape_product_per_session(recheck_url, SRC_URL, 0, no_proxy=no_proxy)
         except Exception:
-            return False
+            return "neutral"
         if _p.get("title"):
-            return True
+            if title_is_challenge_vocabulary(_p.get("title")):
+                return "ban"
+            return "success"
         _rem = str(_p.get("remarks") or "")
-        if _rem.startswith("Block detected"):
-            return False
-        return not classify_ban(_p.get("status_code"), _rem)
+        if _rem.startswith("Block detected") or classify_ban(
+            _p.get("status_code"), _rem
+        ):
+            return "ban"
+        return "neutral"
 
     for i, url in enumerate(product_urls):
         product = None

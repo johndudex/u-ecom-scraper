@@ -48,9 +48,17 @@ F1-F6+A+B+C):
   bans (ban, None, ban, None, ... now TRIPS).
 - [A] the trip is not blind: ``attempt_recheck`` sleeps a cooldown
   (``SCRAPER_BAN_ABORT_RECHECK_S``, default 45, ``0`` = off -> immediate
-  abort), re-fetches the last banned URL ONCE, and on a non-ban answer
-  resets the breaker so the crawl continues (a tail-wall trip that lifts is
-  worth more than a terminal FAILED + a rerun into the same wall).
+  abort), re-fetches the last banned URL ONCE, and on a CONTENT-BEARING
+  success answer resets the breaker so the crawl continues (a tail-wall trip
+  that lifts is worth more than a terminal FAILED + a rerun into the same
+  wall). [R-N4a] the pass criterion is the ``"success"`` verdict ONLY — a
+  neutral re-probe (transport-refused / 5xx / bare 403 / a 404/410
+  ``neutral_reset``) is NOT a lift: the wall is still unproven-lifted and
+  the crawl aborts. [R-N4b] rechecks are capped at ``MAX_BAN_RECHECKS`` (2)
+  per job — hard, no env override; after two re-probes the next trip aborts
+  without re-probing. [R-N4c] the nav lane runs the cooldown AFTER its
+  as_completed batch drains (queued workers cancelled first) so the pool
+  cannot bank bans behind the sleeping consumer.
 
 Limit comes from env ``SCRAPER_BAN_ABORT_N`` (default 5, ``0`` = off,
 malformed -> 5) read at construction when the caller does not pass one
@@ -183,6 +191,19 @@ BAN_ABORT_ENV = "SCRAPER_BAN_ABORT_N"
 # [A] tail-wall recheck: cooldown before the single re-probe of last_url.
 BAN_RECHECK_ENV = "SCRAPER_BAN_ABORT_RECHECK_S"
 DEFAULT_BAN_RECHECK_S = 45
+
+# [R-N4a] the recheck PASS criterion: CONTENT-BEARING success only. Both
+# verdict helpers (``decide_ban_verdict`` / ``decide_fetch_evidence_verdict``)
+# produce exactly one content-bearing verdict — ``"success"`` — so a re-probe
+# that comes back neutral (transport-refused / 5xx / soft-block / bare 403)
+# or benign-but-empty (404/410 → ``"neutral_reset"``) is NOT a lift: the wall
+# is still unproven-lifted and the crawl aborts.
+RECHECK_PASS_VERDICTS = frozenset({"success"})
+
+# [R-N4b] total rechecks per job, HARD cap — deliberately NOT env-overridable:
+# a wall that survives two cooldowns + re-probes is the site's verdict, and
+# each further cooldown only burns wall-clock while the site stays walled.
+MAX_BAN_RECHECKS = 2
 
 
 def ban_abort_limit(default: int = DEFAULT_BAN_ABORT_N) -> int:
@@ -348,6 +369,9 @@ class BanBreaker:
 
     [A] ``recheck_attempted``/``recheck_ok`` record the trip-point re-probe
     so the abort metadata can state whether the wall was re-measured.
+    [R-N4b] ``recheck_count`` counts rechecks ATTEMPTED this job (successes
+    included) against the hard ``MAX_BAN_RECHECKS`` cap — at the cap the next
+    trip aborts without re-probing.
     """
 
     def __init__(self, limit: int | None = None):
@@ -357,6 +381,7 @@ class BanBreaker:
         self.last_status = 0
         self.recheck_attempted = False
         self.recheck_ok = False
+        self.recheck_count = 0
 
     def observe_ban(self, url: str = "", status=0) -> None:
         self.bans += 1
@@ -406,9 +431,11 @@ class BanBreaker:
     def plan_recheck(self) -> tuple[int, bool]:
         """[A] the trip-point plan: ``(cooldown_s, do_recheck)``. A cooldown
         of 0 (``SCRAPER_BAN_ABORT_RECHECK_S=0``) disables the re-probe
-        entirely — the caller aborts immediately."""
+        entirely — the caller aborts immediately. [R-N4b] at the hard
+        ``MAX_BAN_RECHECKS`` cap (2 per job, no env override) ``do`` is False
+        and the caller aborts without re-probing."""
         cooldown = ban_recheck_seconds()
-        return cooldown, cooldown > 0
+        return cooldown, cooldown > 0 and self.recheck_count < MAX_BAN_RECHECKS
 
     def record_recheck(self, ok: bool) -> bool:
         """[A] consume a re-probe result. ``True`` resets the breaker (crawl
@@ -421,25 +448,32 @@ class BanBreaker:
         return bool(ok)
 
 
-def attempt_recheck(breaker: BanBreaker, content_fn, sleep_fn=None) -> bool:
+def attempt_recheck(breaker: BanBreaker, verdict_fn, sleep_fn=None) -> bool:
     """[A] tail-wall recheck: cooldown sleep, then ONE fresh fetch of
-    ``breaker.last_url`` via ``content_fn`` (lane-supplied closure returning
-    True when the fetch extracts content / classifies non-ban). A True answer
-    resets the breaker and the crawl CONTINUES; a False answer (or a
-    disabled/failed recheck) leaves the trip standing so the caller aborts,
-    with ``breaker.recheck_attempted``/``recheck_ok`` recorded for the abort
-    metadata. Unit-testable: pass a fake ``content_fn`` + monkeypatched
+    ``breaker.last_url`` via ``verdict_fn`` (lane-supplied closure returning
+    the fetch's breaker VERDICT STRING — the ``decide_ban_verdict`` /
+    ``decide_fetch_evidence_verdict`` vocabulary: ``"success"`` / ``"ban"`` /
+    ``"neutral"`` / ``"neutral_reset"``). [R-N4a] only the CONTENT-BEARING
+    ``"success"`` verdict lifts the trip; any neutral answer (transport
+    refused, 5xx, bare 403, a 404/410) fails the recheck and the caller
+    aborts — the wall is still unproven-lifted and resetting onto it would
+    walk the crawl straight back into the same wall. A disabled recheck, an
+    exhausted [R-N4b] cap, or a failed recheck leaves the trip standing, with
+    ``breaker.recheck_attempted``/``recheck_ok`` recorded for the abort
+    metadata. Unit-testable: pass a fake ``verdict_fn`` + monkeypatched
     ``sleep_fn``. Returns True only when the crawl should continue.
     """
     cooldown, do = breaker.plan_recheck()
     if not do:
-        # SCRAPER_BAN_ABORT_RECHECK_S=0 = off -> immediate abort; no fetch,
-        # and no fake "attempted" flag (nothing was attempted).
+        # SCRAPER_BAN_ABORT_RECHECK_S=0 = off, or [R-N4b] the hard cap is
+        # exhausted -> immediate abort; no fetch, no count, and no fake
+        # "attempted" flag (nothing was attempted).
         return False
     if sleep_fn is not None and cooldown > 0:
         sleep_fn(cooldown)
+    breaker.recheck_count += 1
     try:
-        ok = bool(content_fn(breaker.last_url))
+        verdict = str(verdict_fn(breaker.last_url) or "").strip().lower()
     except Exception:
-        ok = False
-    return breaker.record_recheck(ok)
+        verdict = ""
+    return breaker.record_recheck(verdict in RECHECK_PASS_VERDICTS)

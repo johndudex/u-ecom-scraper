@@ -115,6 +115,7 @@ from src.ban_guard import (  # noqa: E402
     BanBreaker,
     attempt_recheck,
     classify_ban,
+    decide_ban_verdict,
     decide_fetch_evidence_verdict,
 )
 
@@ -635,18 +636,20 @@ def main():
         # N from SCRAPER_BAN_ABORT_N (default 5, 0 = off).
         ban_breaker = BanBreaker()
 
-        # [wave-93 A] tail-wall recheck closure: ONE fresh fetch of the last
-        # banned URL through this lane's own fetch — content-bearing or
-        # non-ban means the wall lifted and the crawl continues.
-        def _ban_recheck_content(recheck_url: str) -> bool:
+        # [wave-93 A / R-N4a] tail-wall recheck closure: ONE fresh fetch of
+        # the last banned URL through this lane's own fetch. Returns the
+        # breaker VERDICT STRING (decide_ban_verdict — the same EXTRACT-FIRST
+        # + challenge-title vocabulary the feed arm's lanes share);
+        # attempt_recheck lifts the trip only on the content-bearing
+        # "success" — a neutral re-probe (transport refused / 5xx / bare 403
+        # / a 404) fails the recheck and the crawl aborts.
+        def _ban_recheck_content(recheck_url: str) -> str:
             _result = fetch_page(recheck_url)
             if not _result:
-                return False
+                return "neutral"
             _soup, _status = _result
             _product = extract_product_from_page(_soup, recheck_url, _status, SRC_URL)
-            if _product.get("title"):
-                return True
-            return not classify_ban(_status, str(_soup))
+            return decide_ban_verdict(_product.get("title"), _status, str(_soup))
 
         for i, url in enumerate(product_urls):
             result = fetch_page(url)

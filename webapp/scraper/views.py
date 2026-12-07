@@ -3297,9 +3297,13 @@ def _clean_field_notes(raw) -> dict:
 # also posted, its extracted descriptions are the BASE and the posted
 # notes merge over them — the same merge intake_create_job applies
 # (views.py:3732-3740). No key → the old row's dict, byte-compat.
+# [wave-93 R-N6] EXCEPT ``banned_abort``: that key is RUN-SCOPED evidence
+# stamped by the trip that produced the OLD row — carrying it onto the fresh
+# rerun would display the previous run's partial-harvest flag before the
+# rerun has done anything, so the carry strips it.
 def _restart_field_notes(request, job) -> dict:
     if "field_notes_json" not in request.POST:
-        return job.field_notes or {}
+        return {k: v for k, v in (job.field_notes or {}).items() if k != "banned_abort"}
     from src.schema_validation import extract_field_notes
 
     notes: dict = {}

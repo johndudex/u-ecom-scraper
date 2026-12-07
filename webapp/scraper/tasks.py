@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from agents import invocation_registry
+from agents.constants import BAN_ABORT_SENTINEL  # [wave-93 R-N7] scrub exempt
 from celery import shared_task
 from celery.exceptions import MaxRetriesExceededError, SoftTimeLimitExceeded
 from celery.signals import task_failure
@@ -4805,9 +4806,15 @@ def _finalize_job(job: ScrapeJob) -> None:
         execution_started=_execution_ran,
         banned_abort=_ba_partial,
     )
-    if _ba_partial is not None:
+    if _ba_partial is not None and _status and _status != job.status:
         # [wave-93 F7] structured partial-harvest flag — both ladder branches
-        # (COMPLETED-with-rows and FAILED-zero-rows) carry it.
+        # (COMPLETED-with-rows and FAILED-zero-rows) carry it. [wave-93 R-N8]
+        # gated on the ladder actually TRANSITIONING the job this finalize:
+        # ``_status`` falsy = already-terminal passthrough, ``_status ==
+        # job.status`` = re-touched terminal row — neither grew a flag today,
+        # and stamping one on a row that did not transition would attach the
+        # previous run's partial-harvest record to a finalize that decided
+        # nothing.
         _apply_banned_abort_flag(job, _ba_partial)
     if _status:
         job.status = _status
@@ -4820,13 +4827,25 @@ def _finalize_job(job: ScrapeJob) -> None:
     if _status == ScrapeJob.STATUS_CANCELLED:
         logger.info("Job %d: finalised as CANCELLED (user cancelled)", job.id)
     if _status == ScrapeJob.STATUS_COMPLETED and job.error_message:
-        # [wave-19 T1.5] The stale interrupt-era note loses to a productive
-        # execution — scrub it so the record doesn't read COMPLETED+error.
-        logger.info(
-            "Job %d: clearing stale error_message at COMPLETED finalize: %r",
-            job.id, (job.error_message or "")[:120],
-        )
-        job.error_message = ""
+        if BAN_ABORT_SENTINEL in job.error_message:
+            # [wave-93 R-N7] scrub exemption: the sentinel is the DURABLE
+            # partial-harvest diagnostic — the F1 zero-rows FAILED->… path
+            # and the operator both read it as the WHY on a trip that banked
+            # rows and completed. A COMPLETED+sentinel row is honest
+            # (rows_banked flag rides alongside); a wave-19 stale note is
+            # not and still scrubs below.
+            logger.info(
+                "Job %d: keeping ban-abort sentinel at COMPLETED finalize: %r",
+                job.id, (job.error_message or "")[:120],
+            )
+        else:
+            # [wave-19 T1.5] The stale interrupt-era note loses to a productive
+            # execution — scrub it so the record doesn't read COMPLETED+error.
+            logger.info(
+                "Job %d: clearing stale error_message at COMPLETED finalize: %r",
+                job.id, (job.error_message or "")[:120],
+            )
+            job.error_message = ""
 
     # ── [wave-55 GAP-3] The dead-site verdict reaches the row ───────────
     # The router's dead-store arm logs a celery ERROR and a [CASCADE] row, then

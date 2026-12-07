@@ -256,6 +256,59 @@ class TestRestartFieldNotes:
         }, "blank form notes keep the schema-extracted base (intake mirror)"
 
 
+class TestRestartStripsBannedAbort:
+    """[wave-93 round-2 R-N6] the ``banned_abort`` partial-harvest flag is
+    RUN-SCOPED evidence about the PREVIOUS run — the carry-over must strip
+    it, or a fresh rerun displays the previous run's partial-harvest flag
+    before it has done anything."""
+
+    def test_carry_strips_banned_abort_keeps_the_rest(self, alice):
+        """field_notes with banned_abort + other keys → the carried dict
+        lacks banned_abort and keeps the others."""
+        prior = {
+            "price": "in cents",
+            "title": "verbatim title note",
+            "banned_abort": {
+                "consecutive_bans": 5,
+                "last_url": "https://w77g.example/p/9",
+                "last_status": 403,
+                "rows_banked": 3,
+            },
+        }
+        old = _completed_job(
+            alice, url="https://w77g.example/p/1", field_notes=dict(prior)
+        )
+
+        new_id = _restart(_client(alice), old, {})
+        new = models.ScrapeJob.objects.get(pk=new_id)
+
+        assert new.field_notes == {
+            "price": "in cents",
+            "title": "verbatim title note",
+        }, "the run-scoped banned_abort flag must not ride a rerun"
+        assert "banned_abort" not in new.field_notes
+
+    def test_posted_notes_carry_no_banned_abort(self, alice):
+        """The posted-notes path never reads the old row's dict — a rerun
+        with fresh chip notes starts with no banned_abort key at all."""
+        old = _completed_job(
+            alice,
+            url="https://w77h.example/p/1",
+            field_notes={
+                "price": "old",
+                "banned_abort": {"consecutive_bans": 5, "rows_banked": 3},
+            },
+        )
+
+        new_id = _restart(
+            _client(alice), old, {"field_notes_json": json.dumps({"price": "new"})}
+        )
+        new = models.ScrapeJob.objects.get(pk=new_id)
+
+        assert new.field_notes == {"price": "new"}
+        assert "banned_abort" not in new.field_notes
+
+
 if __name__ == "__main__":
     import pytest
 
