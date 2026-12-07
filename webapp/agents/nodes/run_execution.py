@@ -2886,16 +2886,22 @@ def _run_via_browser_service(
                     _h_head = "Scraper timed out (budget wall)"
                 else:
                     _h_head = f"Scraper exited with code {result['returncode']}"
-                return {
-                    "execution_status": "FAILED",
-                    "partial_harvest": True,
-                    "output_file": output_file,
-                    "product_count": _h_count,
-                    "discovery_coverage": discovery_coverage or {},
-                    "error_message": (
-                        f"{_h_head}; partial output harvested. {stderr}"
-                    ),
-                }
+                # [wave-93 E] the browser lane's salvage path stamps the
+                # ban-abort sentinel too (a trip lands here: rc=2 + partial
+                # content).
+                return _stamp_banned_abort_on_result(
+                    {
+                        "execution_status": "FAILED",
+                        "partial_harvest": True,
+                        "output_file": output_file,
+                        "product_count": _h_count,
+                        "discovery_coverage": discovery_coverage or {},
+                        "error_message": (
+                            f"{_h_head}; partial output harvested. {stderr}"
+                        ),
+                    },
+                    output_file,
+                )
             return {
                 "execution_status": "FAILED",
                 "error_message": f"Scraper exited with code {result['returncode']}. {stderr}",
@@ -3045,13 +3051,20 @@ def _run_via_browser_service(
             }
 
         _notify_phase(_exec_job_id, "execution", "done")
-        return {
-            "execution_status": "SUCCESS",
-            "output_file": output_file,
-            "product_count": result.get("product_count", 0),
-            "discovery_coverage": discovery_coverage,
-            "error_message": "",
-        }
+        # [wave-93 E] the browser lane's NORMAL-result path stamps the
+        # sentinel too — a trip is visible in the execution record
+        # regardless of rc (byte-identical when the output carries no
+        # banned_abort metadata).
+        return _stamp_banned_abort_on_result(
+            {
+                "execution_status": "SUCCESS",
+                "output_file": output_file,
+                "product_count": result.get("product_count", 0),
+                "discovery_coverage": discovery_coverage,
+                "error_message": "",
+            },
+            output_file,
+        )
 
     except httpx.ConnectError:
         _notify_phase(_exec_job_id, "execution", "failed")
@@ -3973,10 +3986,28 @@ def _banned_abort_stamp_token(output_path: str) -> str:
         if not isinstance(ba, dict):
             return ""
         return ban_abort_token(
-            int(ba.get("consecutive_bans") or 0), str(ba.get("last_url") or "")
+            int(ba.get("consecutive_bans") or 0),
+            str(ba.get("last_url") or ""),
+            last_status=int(ba.get("last_status") or 0),
         )
     except Exception:
         return ""
+
+
+def _stamp_banned_abort_on_result(result: dict, output_path: str) -> dict:
+    """[wave-93 E] Browser-lane sentinel wiring: append the ban-abort token
+    to the execution record's ``error_message`` when the persisted output
+    carries ``metadata.banned_abort`` — a production trip stays visible in
+    the execution record regardless of rc (the in-process lane's rc!=0 arm
+    got this stamp in phase 2; the browser lane's result paths did not).
+    Byte-identical when the output carries no such metadata."""
+    token = _banned_abort_stamp_token(output_path or "")
+    if not token:
+        return result
+    prior = result.get("error_message") or ""
+    result["error_message"] = (prior + "\n" + token) if prior else token
+    logger.error("run_execution: BAN-ABORT (browser lane) — %s", token)
+    return result
 
 
 def _inprocess_partial_harvest(

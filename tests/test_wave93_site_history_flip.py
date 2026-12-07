@@ -744,3 +744,70 @@ class TestNoDbRuntimeErrorSwallowed:
         assert a["strategy"] == "http_requests"
         assert "strategy_source" not in a
         assert a["proxy_tier"] == "none"
+
+
+class TestProdAddendum2Acceptance:
+    """[wave-93 addendum 2] The coordinator reported prod job 2481 (yeti
+    /bags, ran 13:44-17:17Z Dec-07) derived http_requests and exhausted the
+    cascade WITHOUT the flip engaging. ROOT CAUSE (evidence, not conjecture):
+    prod /api/version/ returned git_sha c1a7a735... = the WAVE-92 tree — the
+    wave-93 flip code was never pushed (the orchestrator's constraint is
+    NOTHING pushed; the EB two-push is the coordinator's step), so prod has
+    no site_history.py at all. The full-length prod error_messages (re-read
+    after the addendum, no truncation) match this file's Class A/B fixtures
+    EXACTLY — there is no vocabulary gap to fix: 2425/2427/2481 job-level
+    error_message is the canonical cascade text (128 chars, confidence
+    0.35/0.20/0.15, NO px-captcha/perimeterx tokens anywhere in the field),
+    and 1959/2332 are the PROBE-FAILED class (503 chars). The
+    "PerimeterX px-captcha" strings the reviewer cited live in tester/
+    SessionLog detail lines, NOT the ScrapeJob.error_message field this
+    classifier reads. These pins lock the owner's acceptance test (next
+    yeti job must derive uc_residential) against the verbatim prod text."""
+
+    JOB_2481_ERROR = (
+        "Pipeline ended before execution (testing cascade exhausted without "
+        "a passing run) — latest test verdict: FAIL (confidence=0.15)."
+    )
+
+    def test_2481_verbatim_error_text_is_class_a_evidence(self):
+        from agents.site_history import row_is_block
+
+        assert row_is_block(
+            "https://www.yeti.com/bags", "failed", self.JOB_2481_ERROR
+        ), "2481's verbatim prod error_message must classify as block evidence"
+
+    def test_prod_four_row_set_flips_via_signal(self, monkeypatch):
+        """The verbatim four-row prod set (2481/2425/2427 Class A + 2332
+        Class B) satisfies MIN_BLOCK_JOBS with zero completions -> the flip
+        signal fires — the exact evidence the next deployed yeti job will
+        present to _derive_strategy."""
+        rows = [
+            ("https://www.yeti.com/bags", "failed", self.JOB_2481_ERROR),
+            (
+                "https://www.yeti.com/bags",
+                "failed",
+                "Pipeline ended before execution (testing cascade exhausted "
+                "without a passing run) — latest test verdict: FAIL "
+                "(confidence=0.35).",
+            ),
+            (
+                "https://www.yeti.com/bags",
+                "failed",
+                "Pipeline ended before execution (testing cascade exhausted "
+                "without a passing run) — latest test verdict: FAIL "
+                "(confidence=0.20).",
+            ),
+            (
+                "https://au.yeti.com/collections/bags/products/"
+                "camino-35-carryall-tote-bag",
+                "failed",
+                "[PROBE-FAILED 0/15 captcha] all probe methods failed "
+                "(direct_http error, fingerprint_chrome_none error)",
+            ),
+        ]
+
+        _install_fake_models(monkeypatch, rows)
+        signal = site_history.site_history_flip_signal(_yeti_state())
+        assert signal is not None, "the verbatim prod set must fire the flip"
+        assert signal["block_jobs"] >= 4
+        assert signal["source"] == "site_history"

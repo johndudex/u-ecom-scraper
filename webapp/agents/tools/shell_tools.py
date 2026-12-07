@@ -43,7 +43,9 @@ def _ban_abort_token_from_content(content: str) -> str:
         from agents.constants import ban_abort_token
 
         return ban_abort_token(
-            int(ba.get("consecutive_bans") or 0), str(ba.get("last_url") or "")
+            int(ba.get("consecutive_bans") or 0),
+            str(ba.get("last_url") or ""),
+            last_status=int(ba.get("last_status") or 0),
         )
     except Exception:
         return ""

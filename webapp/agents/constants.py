@@ -98,13 +98,56 @@ FINGERPRINT_METHOD_PREFIXES: tuple[str, ...] = ("fingerprint",)
 BAN_ABORT_SENTINEL: str = "BAN-ABORT:"
 
 
-def ban_abort_token(n: int, last_url: str = "") -> str:
+def ban_abort_token(n: int, last_url: str = "", last_status: int = 0) -> str:
     """Deterministic sentinel for a ban-breaker abort, e.g.
-    ``"BAN-ABORT: blocked after 5 consecutive bans (last=https://...)"``."""
-    return (
+    ``"BAN-ABORT: blocked after 5 consecutive bans (last=https://...)"``.
+
+    [wave-93 D] ``last_status`` rides the token when the templates' abort
+    metadata carries it: a 429 trip is the retest/backoff family (UNPROVEN
+    window — back off and re-test the SAME draft), while 403/others keep the
+    F6 strategy/pass semantics. Zero/absent keeps the legacy shape
+    byte-identical.
+    """
+    token = (
         f"BAN-ABORT: blocked after {int(n)} consecutive bans "
-        f"(last={last_url or ''})"
+        f"(last={last_url or ''}"
     )
+    try:
+        status_val = int(last_status or 0)
+    except (TypeError, ValueError):
+        status_val = 0
+    if status_val:
+        token += f", last_status={status_val}"
+    return token + ")"
+
+
+def parse_ban_abort_token(text: str):
+    """Best-effort inverse of :func:`ban_abort_token` [wave-93 F6/F7].
+
+    Returns ``{"consecutive_bans": N, "last_url": ..., "last_status": ...}``
+    for the FIRST token found in ``text``, else None. Best-effort by
+    contract: a URL containing ")" or "," can truncate ``last_url`` — the
+    structured metadata dict is the authority wherever it is available; this
+    parser only serves the tester-report channel (where the tester pasted
+    the token and no metadata read is possible).
+    """
+    import re
+
+    if not text:
+        return None
+    match = re.search(
+        r"BAN-ABORT: blocked after (\d+) consecutive bans "
+        r"\(last=([^),]*)(?:, last_status=(\d{1,3}))?\)",
+        str(text),
+    )
+    if not match:
+        return None
+    parsed = {
+        "consecutive_bans": int(match.group(1)),
+        "last_url": match.group(2),
+        "last_status": int(match.group(3) or 0),
+    }
+    return parsed
 
 
 NAV_INPUT_MODES: frozenset[str] = frozenset({"navigation", "list_page", "search_term"})

@@ -45,8 +45,8 @@ PROJECT_ROOT = os.environ.get(
 )
 sys.path.insert(0, PROJECT_ROOT)
 
+from src.ban_guard import BanBreaker, attempt_recheck, classify_ban
 from src.proxy import ProxyConfig
-from src.ban_guard import BanBreaker, classify_ban
 
 SITE_NAME = "{SITE_NAME}"
 SITE_URL = "{SITE_URL}"
@@ -415,36 +415,10 @@ def scrape_product_per_session(url: str, src_url: str, index: int, no_proxy: boo
                     "remarks": "Redirect/block on initial page load",
                 }
 
-            # [wave-93] Measured-block evidence: the in-page DETECT_BLOCK_JS
-            # verdict (Akamai/Cloudflare/generic) or a ban-marker hit anywhere
-            # in the served DOM (classify_ban's strong markers; generic tokens
-            # only on small pages). Both surface as status 403 so the main
-            # loop's BanBreaker sees a measured ban — a clean 200 with an
-            # empty title stays neutral.
-            try:
-                _block_verdict = driver.execute_script(DETECT_BLOCK_JS)
-            except Exception:
-                _block_verdict = None
-            try:
-                _page_html = driver.page_source or ""
-            except Exception:
-                _page_html = ""
-            if _block_verdict or classify_ban(200, _page_html):
-                return {
-                    "id": index,
-                    "title": "",
-                    "price": "",
-                    "availability": "",
-                    "original_price": "",
-                    "currency": CURRENCY,
-                    "url": url,
-                    "src_url": src_url,
-                    "location": "",
-                    "status_code": 403,
-                    "scraped_at": datetime.now(timezone.utc).isoformat(),
-                    "remarks": f"Block detected: {_block_verdict or 'ban markers'}",
-                }
-
+            # [wave-93 F2] EXTRACT-FIRST: extraction runs BEFORE any block
+            # classification — a content-bearing page is a SUCCESS (breaker
+            # reset) regardless of page markers; the measured-block verdict is
+            # only consulted when the extraction came up EMPTY.
             data = driver.execute_script(EXTRACT_PRODUCT_JS, src_url)
             images = driver.execute_script(EXTRACT_IMAGES_JS) or []
 
@@ -467,6 +441,39 @@ def scrape_product_per_session(url: str, src_url: str, index: int, no_proxy: boo
             )
 
             if not product.title:
+                # [wave-93 F2] extraction empty -> the measured-block verdict:
+                # the in-page DETECT_BLOCK_JS evidence (Akamai/Cloudflare/
+                # generic) or a ban-marker hit anywhere in the served DOM
+                # (classify_ban's strong markers; generic tokens only on small
+                # pages). Both surface as status 403 + "Block detected:"
+                # remarks so the main loop's BanBreaker sees a measured ban —
+                # a clean 200 with an empty title stays neutral.
+                try:
+                    _block_verdict = driver.execute_script(DETECT_BLOCK_JS)
+                except Exception:
+                    _block_verdict = None
+                if not _block_verdict:
+                    try:
+                        _page_html = driver.page_source or ""
+                    except Exception:
+                        _page_html = ""
+                    if classify_ban(200, _page_html):
+                        _block_verdict = "ban markers"
+                if _block_verdict:
+                    return {
+                        "id": index,
+                        "title": "",
+                        "price": "",
+                        "availability": "",
+                        "original_price": "",
+                        "currency": CURRENCY,
+                        "url": url,
+                        "src_url": src_url,
+                        "location": "",
+                        "status_code": 403,
+                        "scraped_at": datetime.now(timezone.utc).isoformat(),
+                        "remarks": f"Block detected: {_block_verdict}",
+                    }
                 product.status_code = 0
                 product.remarks = "No title found — page may not have loaded"
 
@@ -628,6 +635,21 @@ def main():
     # (default 5, 0 = off).
     ban_breaker = BanBreaker()
 
+    # [wave-93 A] tail-wall recheck closure: ONE fresh fetch of the last
+    # banned URL through this lane's own per-page session — content-bearing
+    # or non-ban means the wall lifted and the crawl continues.
+    def _ban_recheck_content(recheck_url: str) -> bool:
+        try:
+            _p = scrape_product_per_session(recheck_url, SRC_URL, 0, no_proxy=no_proxy)
+        except Exception:
+            return False
+        if _p.get("title"):
+            return True
+        _rem = str(_p.get("remarks") or "")
+        if _rem.startswith("Block detected"):
+            return False
+        return not classify_ban(_p.get("status_code"), _rem)
+
     for i, url in enumerate(product_urls):
         product = None
         try:
@@ -643,7 +665,13 @@ def main():
                 logger.warning(f"  [{i + 1}/{len(product_urls)}] No title: {url}")
                 failed += 1
                 results.append(product)
-                if classify_ban(product.get("status_code")):
+                # [wave-93 B/F2] the measured wall arrives as the no-title
+                # ban row (status 403 + "Block detected:" remarks); a BARE
+                # 403 is the delisted-PDP class — neutral, never a ban.
+                _remarks = str(product.get("remarks") or "")
+                if _remarks.startswith("Block detected") or classify_ban(
+                    product.get("status_code"), _remarks
+                ):
                     ban_breaker.observe_ban(url=url, status=product.get("status_code"))
                 else:
                     ban_breaker.observe_neutral()
@@ -654,6 +682,14 @@ def main():
             ban_breaker.observe_neutral()
 
         if ban_breaker.tripped:
+            # [wave-93 A] not a blind abort: cooldown, then ONE fresh fetch of
+            # the last banned URL. Wall lifted -> breaker reset, crawl
+            # continues; still walled -> abort below.
+            if attempt_recheck(ban_breaker, _ban_recheck_content, time.sleep):
+                logger.info(
+                    "ban breaker: recheck OK after cooldown \u2014 continuing"
+                )
+                continue
             logger.error(
                 f"BLOCKED after {ban_breaker.bans} consecutive bans \u2014 "
                 "aborting crawl honestly"
@@ -669,6 +705,8 @@ def main():
                     "consecutive_bans": ban_breaker.bans,
                     "last_url": ban_breaker.last_url or url,
                     "last_status": ban_breaker.last_status,
+                    "recheck_attempted": ban_breaker.recheck_attempted,
+                    "recheck_ok": ban_breaker.recheck_ok,
                 },
             )
             sys.exit(2)

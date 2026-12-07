@@ -111,7 +111,7 @@ from src.http_fetch import create_fetch_page, create_fetch_text
 from src.page_analysis import phase2_instant_fail
 # [wave-93] Fail-fast ban breaker (single source of truth, shared with the
 # UC/navigation drafts): classify a measured block + count consecutive bans.
-from src.ban_guard import BanBreaker, classify_ban
+from src.ban_guard import BanBreaker, attempt_recheck, classify_ban
 
 fetch_page = create_fetch_page(delay_s=DELAY_BETWEEN_REQUESTS, headers=HEADERS)
 # [wave-50] Raw-HTML fetch through the SAME ladder — the Algolia pre-step
@@ -629,6 +629,20 @@ def main():
         # artifact instead of bleeding a ban per URL until the runner's wall.
         # N from SCRAPER_BAN_ABORT_N (default 5, 0 = off).
         ban_breaker = BanBreaker()
+
+        # [wave-93 A] tail-wall recheck closure: ONE fresh fetch of the last
+        # banned URL through this lane's own fetch — content-bearing or
+        # non-ban means the wall lifted and the crawl continues.
+        def _ban_recheck_content(recheck_url: str) -> bool:
+            _result = fetch_page(recheck_url)
+            if not _result:
+                return False
+            _soup, _status = _result
+            _product = extract_product_from_page(_soup, recheck_url, _status, SRC_URL)
+            if _product.get("title"):
+                return True
+            return not classify_ban(_status, str(_soup))
+
         for i, url in enumerate(product_urls):
             result = fetch_page(url)
             if result:
@@ -657,6 +671,14 @@ def main():
                 ban_breaker.observe_neutral()
 
             if ban_breaker.tripped:
+                # [wave-93 A] not a blind abort: cooldown, then ONE fresh
+                # fetch of the last banned URL. Wall lifted -> breaker reset,
+                # crawl continues; still walled -> abort below.
+                if attempt_recheck(ban_breaker, _ban_recheck_content, time.sleep):
+                    logger.info(
+                        "ban breaker: recheck OK after cooldown — continuing"
+                    )
+                    continue
                 logger.error(
                     f"BLOCKED after {ban_breaker.bans} consecutive bans — "
                     "aborting crawl honestly"
@@ -685,6 +707,8 @@ def main():
                             "consecutive_bans": ban_breaker.bans,
                             "last_url": ban_breaker.last_url or url,
                             "last_status": ban_breaker.last_status,
+                            "recheck_attempted": ban_breaker.recheck_attempted,
+                            "recheck_ok": ban_breaker.recheck_ok,
                         },
                     },
                 }

@@ -33,6 +33,7 @@ import importlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -93,31 +94,98 @@ def _report(crash="", **over):
 
 
 class TestBanGuardUnitMatrix:
-    def test_403_is_a_ban_and_increments(self):
+    def test_401_407_429_status_alone_bans(self):
+        """[wave-93 B] 401/407/429 stay status-alone bans: the identity was
+        refused outright — no body needed."""
         _require_ban_guard()
-        assert ban_guard.classify_ban(403, "") is True
+        for status in (401, 407, 429):
+            assert ban_guard.classify_ban(status, "") is True, status
+            assert ban_guard.classify_ban(status, None) is True, status
         br = ban_guard.BanBreaker(limit=5)
-        br.observe_ban()
+        br.observe_ban(status=429)
         assert br.bans == 1
         assert not br.tripped
 
-    def test_404_is_neutral(self):
+    def test_403_bare_body_is_neutral(self):
+        """[wave-93 B] DELISTED-PDP class: sites serve delisted products as
+        bare 403 — at 30% delisted, ~30% odds of 5 consecutive bare 403s in a
+        crawl. A bare 403 (empty/no-marker body) is NEUTRAL, never a ban."""
+        _require_ban_guard()
+        assert ban_guard.classify_ban(403, "") is False
+        assert ban_guard.classify_ban(403, None) is False
+        assert (
+            ban_guard.classify_ban(403, "<html><body>Product unavailable</body></html>")
+            is False
+        )
+
+    def test_403_marker_body_bans(self):
+        """[wave-93 B] a 403 whose body carries a wall marker IS a ban."""
+        _require_ban_guard()
+        assert ban_guard.classify_ban(403, "<html>px-captcha</html>") is True
+        assert (
+            ban_guard.classify_ban(403, "<html>Checking you are human. captcha</html>")
+            is True
+        )
+
+    def test_delisted_catalog_crawl_shape_never_trips(self):
+        """[wave-93 B] the reviewer crawl shape: 403,403,404,403,403 all bare —
+        a delisted-heavy catalog must never trip the breaker."""
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        statuses = (403, 403, 404, 403, 403)
+        for status in statuses:
+            verdict = (
+                "ban"
+                if ban_guard.classify_ban(status, "")
+                else "neutral"
+            )
+            if verdict == "ban":
+                br.observe_ban(status=status)
+            else:
+                br.observe_neutral()
+        assert not br.tripped
+        assert br.bans == 0  # every bare 403 reset via F5 reset-on-neutral
+
+    def test_404_neutral_resets_counter(self):
+        """[wave-93 F5] reset-on-neutral: a benign response (404/gone/
+        server-noise/transport-refused) proves the identity still works — it
+        RESETS the consecutive counter, it no longer neither-increments-nor-
+        resets."""
         _require_ban_guard()
         assert ban_guard.classify_ban(404, "<html>not found</html>") is False
         br = ban_guard.BanBreaker(limit=2)
         br.observe_ban()
         br.observe_neutral()
-        br.observe_neutral()
-        assert br.bans == 1 and not br.tripped
+        assert br.bans == 0 and not br.tripped
+
+    def test_scattered_bans_with_neutrals_never_trip(self):
+        """[wave-93 F5] scattered shape (ban, neutral, ban, neutral, ...): a
+        dead-link-heavy crawl must NEVER trip; 5 back-to-back bans MUST."""
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban()
+            br.observe_neutral()
+        assert not br.tripped
+        assert br.bans == 0
+        for _ in range(5):
+            br.observe_ban()
+        assert br.tripped
 
     def test_410_and_other_5xx_neutral(self):
+        """[wave-93 F4] 5xx INCLUDING 503 is transient/server noise —
+        neutral, never a ban."""
         _require_ban_guard()
-        for status in (410, 500, 502, 301, 302):
+        for status in (410, 500, 502, 503, 301, 302):
             assert ban_guard.classify_ban(status, "<html>serve noise</html>") is False, status
+        assert ban_guard.classify_ban(503, "") is False
 
-    def test_503_is_a_ban(self):
+    def test_503_is_neutral_transient(self):
+        """[wave-93 F4] 503 is the classic transient blip — dropping it from
+        the ban set is the fix; a crawl must not die on it."""
         _require_ban_guard()
-        assert ban_guard.classify_ban(503, "") is True
+        assert ban_guard.classify_ban(503, "") is False
+        assert ban_guard.classify_ban(503, "<html>Service Unavailable</html>") is False
 
     def test_content_success_resets(self):
         _require_ban_guard()
@@ -146,11 +214,13 @@ class TestBanGuardUnitMatrix:
         assert not br.tripped
 
     def test_limit_reads_env_with_default(self, monkeypatch):
-        """[wave-93 review] the shipped default is OFF (0) pending the
-        adversarial-fix pass — the breaker is opt-in via env until then."""
+        """[wave-93 F] the adversarial-fix pass RE-ENABLED the default (5):
+        the interim default-OFF kill existed only until the corrected
+        semantics landed (F1-F6+A+B+C)."""
         _require_ban_guard()
         monkeypatch.delenv("SCRAPER_BAN_ABORT_N", raising=False)
-        assert ban_guard.BanBreaker().limit == 0
+        assert ban_guard.BanBreaker().limit == 5
+        assert ban_guard.ban_abort_limit() == 5
 
     def test_env_zero_disables(self, monkeypatch):
         _require_ban_guard()
@@ -164,7 +234,7 @@ class TestBanGuardUnitMatrix:
     def test_env_malformed_falls_back_to_default(self, monkeypatch):
         _require_ban_guard()
         monkeypatch.setenv("SCRAPER_BAN_ABORT_N", "five")
-        assert ban_guard.BanBreaker().limit == 0
+        assert ban_guard.BanBreaker().limit == 5
 
     def test_small_page_generic_marker_bans(self):
         _require_ban_guard()
@@ -180,6 +250,11 @@ class TestBanGuardUnitMatrix:
         assert ban_guard.classify_ban(200, body) is False
 
     def test_strong_marker_anywhere_is_a_ban_even_large(self):
+        """[wave-93 F3] "press & hold" STAYS strong-anywhere, deliberately:
+        real PX challenge pages are LARGE (185KB yeti spike) where
+        small-page-only rules never fire; instruction-prose pages are
+        protected by F2's extract-first ordering (they extract and never
+        reach classify), not by this set."""
         _require_ban_guard()
         filler = "x" * 60_000
         body = f"<html><body>{filler}press &amp; hold to continue</body></html>".replace(
@@ -191,6 +266,93 @@ class TestBanGuardUnitMatrix:
         _require_ban_guard()
         assert ban_guard.classify_ban(200, "<html>px-captcha</html>") is True
 
+    def test_px_tech_markers_strong_anywhere_even_large(self):
+        """[wave-93 F3] the PX/vendor tech tokens survive as strong-anywhere:
+        widget DOM ids, app-id variables, vendor product names, and the PX
+        challenge-page title — none of them appear in ordinary product
+        prose."""
+        _require_ban_guard()
+        filler = "Real product content. " * 3000  # > SMALL_PAGE_BYTES
+        for marker in (
+            "px-captcha",
+            "_pxAppId",
+            "perimeterx",
+            "akamai bot manager",
+            "client side authentication",
+        ):
+            body = f"<html><body>{filler}{marker}</body></html>"
+            assert len(body) > ban_guard.SMALL_PAGE_BYTES
+            assert ban_guard.classify_ban(200, body) is True, marker
+
+    def test_demoted_prose_markers_large_page_not_a_ban(self):
+        """[wave-93 F3] the demoted tokens are ordinary English that appears
+        in novel titles, news headlines, legal footers and appliance/radio/toy
+        PDP instructions — on a LARGE page they must NOT ban. The small-page
+        GENERIC rule still catches them on a tiny interstitial."""
+        _require_ban_guard()
+        filler = "Real product content. " * 3000  # > SMALL_PAGE_BYTES
+        for phrase in (
+            "Access Denied",  # novel title / news headline / legal footer
+            "Request Blocked",
+            "Unusual Traffic",
+            "Human Challenge",
+            "Are You a Robot",
+            "Please Verify You Are a Human",
+            "access-denied",
+        ):
+            body = f"<html><body>{filler}{phrase}</body></html>"
+            assert len(body) > ban_guard.SMALL_PAGE_BYTES
+            assert ban_guard.classify_ban(200, body) is False, phrase
+
+    def test_demoted_prose_markers_small_page_still_ban(self):
+        """[wave-93 F3] demoted tokens survive in the small-page GENERIC set:
+        a tiny interstitial saying "Access Denied" is still a wall."""
+        _require_ban_guard()
+        body = "<html><body>Access Denied</body></html>"
+        assert len(body) < ban_guard.SMALL_PAGE_BYTES
+        assert ban_guard.classify_ban(200, body) is True
+
+    def test_appliance_prose_page_extracts_and_never_classifies(self):
+        """[wave-93 F2+F3] the reviewer body: "Press and hold the POWER
+        button for 3 seconds to reset." — an appliance PDP extracts a title,
+        so the EXTRACT-FIRST decision returns success and the marker scan is
+        never reached (the CTA token is strong-anywhere BY DESIGN; this
+        ordering is the prose protection)."""
+        _require_ban_guard()
+        appliance_body = (
+            "<html><head><title>Portable Radio — Operating Guide</title></head>"
+            "<body><h1>Portable Radio</h1>"
+            "<p>Press and hold the POWER button for 3 seconds to reset.</p>"
+            + ("Spec sheet line. " * 4000)
+            + "</body></html>"
+        )
+        assert len(appliance_body) > ban_guard.SMALL_PAGE_BYTES
+        assert (
+            ban_guard.decide_ban_verdict("Portable Radio", 200, appliance_body)
+            == "success"
+        )
+        # The classify layer alone WOULD call it (documented strong CTA): the
+        # protection lives in the ordering, not the vocabulary.
+        assert ban_guard.classify_ban(200, appliance_body) is True
+
+    def test_challenge_page_decision_is_ban(self):
+        """[wave-93 F2+F3] a real challenge body extracts nothing — the
+        EXTRACT-FIRST decision falls through to classify and bans."""
+        _require_ban_guard()
+        challenge = (
+            "<html><body><div id=\"px-captcha\"></div>"
+            "<script>var _pxAppId = 'PX123';</script>"
+            "<p>Press and hold to continue</p></body></html>"
+        )
+        assert ban_guard.decide_ban_verdict("", 200, challenge) == "ban"
+        assert ban_guard.decide_ban_verdict(None, 200, challenge) == "ban"
+
+    def test_empty_extraction_clean_page_decision_is_neutral(self):
+        _require_ban_guard()
+        assert ban_guard.decide_ban_verdict("", 200, "<html>thin page</html>") == "neutral"
+        assert ban_guard.decide_ban_verdict("", 404, "<html>not found</html>") == "neutral"
+        assert ban_guard.decide_ban_verdict("", 503, "") == "neutral"
+
     def test_empty_body_clean_status_not_a_ban(self):
         _require_ban_guard()
         assert ban_guard.classify_ban(200, "") is False
@@ -198,6 +360,14 @@ class TestBanGuardUnitMatrix:
         assert ban_guard.classify_ban(0, "") is False
 
     def test_block_status_codes_parity(self):
+        """[wave-93 F4] DIVERGENCE retarget: the breaker's status set is now
+        {401, 407, 429} — 503 dropped (classic transient blip: a crawl must
+        not die on it) and 403 deliberately excluded from the status-alone
+        set because delisted-PDP catalogs serve bare 403s (B: 403 is
+        marker-gated in classify_ban instead). graph.py's and probe.py's sets
+        KEEP {401,403,407,429,503} and stay pinned: a probe rung re-measure
+        may legitimately advance on a 503, so the probe parity is a separate
+        contract, not drift."""
         _require_ban_guard()
         graph_codes = _literal_from_source(
             os.path.join(ROOT, "webapp", "agents", "graph.py"), "_BLOCK_STATUS_CODES"
@@ -206,10 +376,132 @@ class TestBanGuardUnitMatrix:
             os.path.join(ROOT, "browser_service", "probe.py"),
             "_SUSTAIN_BLOCK_STATUS_CODES",
         )
-        assert set(ban_guard.BLOCK_STATUS_CODES) == {401, 403, 407, 429, 503}
+        assert set(ban_guard.BLOCK_STATUS_CODES) == {401, 407, 429}
+        assert 403 not in ban_guard.BLOCK_STATUS_CODES, "403 is marker-gated (B)"
+        assert 503 not in ban_guard.BLOCK_STATUS_CODES, "503 is transient noise (F4)"
         assert graph_codes is not None and probe_codes is not None
-        assert set(ban_guard.BLOCK_STATUS_CODES) == set(graph_codes)
-        assert set(ban_guard.BLOCK_STATUS_CODES) == set(probe_codes)
+        assert set(graph_codes) == {401, 403, 407, 429, 503}
+        assert set(probe_codes) == {401, 403, 407, 429, 503}
+
+
+# ── [wave-93 A] tail-wall recheck: cooldown + ONE re-probe, not blind abort ─
+
+
+class TestBanRecheck:
+    def test_recheck_seconds_default_45(self, monkeypatch):
+        _require_ban_guard()
+        monkeypatch.delenv("SCRAPER_BAN_ABORT_RECHECK_S", raising=False)
+        assert ban_guard.ban_recheck_seconds() == 45
+
+    def test_recheck_seconds_zero_disables(self, monkeypatch):
+        _require_ban_guard()
+        monkeypatch.setenv("SCRAPER_BAN_ABORT_RECHECK_S", "0")
+        assert ban_guard.ban_recheck_seconds() == 0
+
+    def test_recheck_seconds_malformed_defaults_negative_is_off(self, monkeypatch):
+        _require_ban_guard()
+        monkeypatch.setenv("SCRAPER_BAN_ABORT_RECHECK_S", "soon")
+        assert ban_guard.ban_recheck_seconds() == 45
+        monkeypatch.setenv("SCRAPER_BAN_ABORT_RECHECK_S", "-3")
+        assert ban_guard.ban_recheck_seconds() == 0
+
+    def test_plan_recheck_reports_cooldown_and_do(self, monkeypatch):
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        cooldown, do = br.plan_recheck()
+        assert (cooldown, do) == (45, True)
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 0)
+        assert br.plan_recheck() == (0, False)
+
+    def test_record_recheck_ok_resets_and_continues(self):
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban()
+        assert br.tripped
+        assert br.record_recheck(True) is True
+        assert br.bans == 0 and not br.tripped
+        assert br.recheck_attempted is True and br.recheck_ok is True
+
+    def test_record_recheck_fail_keeps_trip_and_records(self):
+        _require_ban_guard()
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="https://yeti.com/p/1", status=429)
+        assert br.record_recheck(False) is False
+        assert br.tripped
+        assert br.recheck_attempted is True and br.recheck_ok is False
+        assert br.last_url == "https://yeti.com/p/1"
+
+    def test_attempt_recheck_ok_after_cooldown_continues(self, monkeypatch):
+        """[wave-93 A] the tail-wall shape: on trip, sleep the cooldown, fetch
+        last_url ONCE; a content-bearing / non-ban answer RESETS the breaker
+        so the crawl continues."""
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="https://yeti.com/p/1", status=403)
+        sleeps, fetches = [], []
+
+        def _sleep(s):
+            sleeps.append(s)
+
+        def _content_fn(url):
+            fetches.append(url)
+            return True  # the wall lifted — the page extracts again
+
+        assert ban_guard.attempt_recheck(br, _content_fn, sleep_fn=_sleep) is True
+        assert sleeps == [45]
+        assert fetches == ["https://yeti.com/p/1"]
+        assert br.bans == 0 and not br.tripped
+        assert br.recheck_attempted is True and br.recheck_ok is True
+
+    def test_attempt_recheck_fail_aborts_with_flags(self, monkeypatch):
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="https://yeti.com/p/2", status=429)
+        assert (
+            ban_guard.attempt_recheck(br, lambda url: False, sleep_fn=lambda s: None)
+            is False
+        )
+        assert br.tripped
+        assert br.recheck_attempted is True and br.recheck_ok is False
+
+    def test_attempt_recheck_disabled_is_immediate_abort_no_fetch(self, monkeypatch):
+        """SCRAPER_BAN_ABORT_RECHECK_S=0 = off -> immediate abort: no sleep,
+        no fetch, no fake recheck_attempted=True."""
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 0)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="u")
+        fetches = []
+        assert (
+            ban_guard.attempt_recheck(
+                br, lambda url: fetches.append(url) or True, sleep_fn=lambda s: None
+            )
+            is False
+        )
+        assert fetches == []
+        assert br.recheck_attempted is False
+        assert br.tripped
+
+    def test_attempt_recheck_swallows_fetch_exception(self, monkeypatch):
+        _require_ban_guard()
+        monkeypatch.setattr(ban_guard, "ban_recheck_seconds", lambda: 45)
+        br = ban_guard.BanBreaker(limit=5)
+        for _ in range(5):
+            br.observe_ban(url="u")
+
+        def _boom(url):
+            raise RuntimeError("transport died")
+
+        assert ban_guard.attempt_recheck(br, _boom, sleep_fn=lambda s: None) is False
+        assert br.recheck_attempted is True and br.recheck_ok is False
 
 
 # ── constants sentinel ─────────────────────────────────────────────────────
@@ -223,6 +515,27 @@ class TestBanAbortSentinel:
         tok = constants.ban_abort_token(5, "https://yeti.com/p/1")
         assert tok == "BAN-ABORT: blocked after 5 consecutive bans (last=https://yeti.com/p/1)"
         assert constants.BAN_ABORT_SENTINEL in tok
+
+    def test_token_carries_last_status(self):
+        """[wave-93 D] 429 trips must be distinguishable downstream: the token
+        gains ``last_status`` so the classifier can route the retest/backoff
+        verdict instead of burning a strategy switch."""
+        tok = constants.ban_abort_token(5, "https://yeti.com/p/1", last_status=429)
+        assert tok == (
+            "BAN-ABORT: blocked after 5 consecutive bans "
+            "(last=https://yeti.com/p/1, last_status=429)"
+        )
+        assert constants.BAN_ABORT_SENTINEL in tok
+        # absent/zero last_status keeps the legacy shape byte-identical
+        assert "last_status" not in constants.ban_abort_token(5, "https://yeti.com/p/1")
+        assert "last_status" not in constants.ban_abort_token(5, "u", last_status=0)
+
+    def test_token_last_status_vocabulary_safe(self):
+        """[C10] the last_status suffix must not add steerable vocabulary."""
+        tok = constants.ban_abort_token(3, "https://x/", last_status=429)
+        lowered = tok.lower()
+        for bad in ("timeout", "exceeded", "launch", "selector", "traceback"):
+            assert bad not in lowered, bad
 
     def test_token_vocabulary_safe(self):
         """[C10] No earlier regex class may steal the sentinel: it must never
@@ -258,13 +571,45 @@ class TestClassifyBanAbortArm:
         assert action == "strategy"
         assert "banned_abort" in reason
 
-    def test_sentinel_with_items_still_strategy(self):
+    def test_sentinel_with_items_is_pass_with_flag(self):
+        """[wave-93 F6] item-count aware: a sample that extracted REAL rows
+        then tripped must NOT be strategy-switched (that burns uc_residential
+        where the old rc=0-with-rows shape likely PASSED) — it is a
+        PASS-with-flag verdict: action "pass", and no strategy switch."""
         tok = constants.ban_abort_token(5, "https://yeti.com/p/1")
         action, reason = rat.classify_test_failure(
             _report(tok, extracted_items=3), "http_requests"
         )
-        assert action == "strategy"
+        assert action == "pass"
         assert "banned_abort" in reason
+        assert "strategy" != action
+
+    def test_sentinel_429_routes_retest_regardless_of_count(self):
+        """[wave-93 D] a trip whose last ban was a 429 is the wave-71
+        launch-retest family: UNPROVEN window, back off and re-test the SAME
+        draft — never a strategy switch, regardless of how many rows were
+        banked."""
+        tok = constants.ban_abort_token(5, "https://yeti.com/p/1", last_status=429)
+        action, reason = rat.classify_test_failure(
+            _report(tok, extracted_items=3), "http_requests"
+        )
+        assert action == "retest"
+        assert "429" in reason
+        # zero rows takes the same retest arm
+        action0, reason0 = rat.classify_test_failure(_report(tok), "http_requests")
+        assert action0 == "retest"
+        assert "429" in reason0
+
+    def test_sentinel_403_keeps_f6_semantics(self):
+        """[wave-93 D] a 403-trip token keeps the F6 split: rows banked →
+        pass-with-flag; zero rows → strategy."""
+        tok403 = constants.ban_abort_token(5, "u", last_status=403)
+        a_items, _ = rat.classify_test_failure(
+            _report(tok403, extracted_items=7), "http_requests"
+        )
+        assert a_items == "pass"
+        a_zero, _ = rat.classify_test_failure(_report(tok403), "http_requests")
+        assert a_zero == "strategy"
 
     def test_arm_sits_above_launch_and_selector_arms(self):
         tok = constants.ban_abort_token(5, "https://yeti.com/p/1")
@@ -697,6 +1042,364 @@ class TestRunExecutionStamp:
         assert _banned_abort_stamp_token(str(tmp_path / "missing.json")) == ""
 
 
+# ── [wave-93 C] router pre-read stale-scan poisoning ───────────────────────
+
+
+class TestRouterBanPreReadFreshness:
+    """C: the pre-read must mirror run_execution's F8 mtime-floor precedent
+    and scan the WORKSPACE ONLY — once any job trips, a floor-less scan of
+    workspace AND scrapers/{slug} would poison every later failure
+    classification on that site with the stamped artifact."""
+
+    slug = "ban-preread-fresh-site"
+
+    def _write(self, tmp_path: Path, rel: str, banned_abort, mtime: float | None):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "site": {"name": "t"},
+            "products": [],
+            "metadata": {
+                "phase": "extraction",
+                **({"banned_abort": banned_abort} if banned_abort else {}),
+            },
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+
+    def _state(self):
+        return {
+            "job_id": 0,
+            "site_slug": self.slug,
+            "input_mode": "url_list",
+            "last_tested_at": time.time(),
+        }
+
+    def test_old_stamped_artifacts_in_both_dirs_not_injected(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+        old = time.time() - 3600
+        self._write(
+            tmp_path, f"workspace/{self.slug}/output_old.json",
+            {"consecutive_bans": 5, "last_url": "u", "last_status": 403}, old,
+        )
+        self._write(
+            tmp_path, f"scrapers/{self.slug}/output_old.json",
+            {"consecutive_bans": 5, "last_url": "u", "last_status": 403}, old,
+        )
+        report = _report("")
+        rat._inject_ban_abort_token(report, self._state(), root=str(tmp_path))
+        assert constants.BAN_ABORT_SENTINEL not in report.get("crash_error", "")
+
+    def test_fresh_workspace_artifact_injected(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+        self._write(
+            tmp_path, f"workspace/{self.slug}/output_fresh.json",
+            {"consecutive_bans": 5, "last_url": "u", "last_status": 403},
+            time.time(),
+        )
+        report = _report("")
+        rat._inject_ban_abort_token(report, self._state(), root=str(tmp_path))
+        assert constants.BAN_ABORT_SENTINEL in report.get("crash_error", "")
+        assert "last_status=403" in report["crash_error"]  # [D] passthrough
+
+    def test_fresh_scrapers_artifact_not_injected_by_preread(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("PROJECT_ROOT", str(tmp_path))
+        self._write(
+            tmp_path, f"scrapers/{self.slug}/output_fresh.json",
+            {"consecutive_bans": 5, "last_url": "u", "last_status": 403},
+            time.time(),
+        )
+        report = _report("")
+        rat._inject_ban_abort_token(report, self._state(), root=str(tmp_path))
+        assert constants.BAN_ABORT_SENTINEL not in report.get("crash_error", "")
+
+
+# ── [wave-93 F6] router pass-with-flag dispatch + [F7] tester-side stamp ───
+
+
+class TestRouterPassWithFlag:
+    def _state(self, job_id=0):
+        tok = constants.ban_abort_token(5, "https://yeti.com/p/1")
+        return {
+            "job_id": job_id,
+            "site_slug": "no-such-workspace-pass",
+            "input_mode": "url_list",
+            "test_retry_count": 0,
+            "scraper_analysis": {"strategy": "http_requests"},
+            "test_report": _report(tok, extracted_items=3),
+        }
+
+    def test_pass_action_routes_field_confirmation_no_strategy_switch(self):
+        """[F6] sentinel + rows > 0 → the classifier's PASS verdict shape:
+        routes to field_confirmation (the clean-PASS destination) and never
+        to the strategy ladder."""
+        assert rat.route_after_testing(self._state()) == "field_confirmation"
+
+    def test_pass_source_pin_sits_above_strategy_dispatch(self):
+        src_path = os.path.join(ROOT, "webapp", "agents", "nodes", "route_after_testing.py")
+        with open(src_path, encoding="utf-8") as fh:
+            src = fh.read()
+        pass_at = src.find('if _action == "pass":')
+        strat_at = src.find('if _action == "strategy":')
+        assert pass_at != -1 and strat_at != -1
+        assert pass_at < strat_at, "the pass arm must precede the strategy dispatch"
+
+    @pytest.mark.django_db
+    def test_pass_with_flag_stamps_job_row(self):
+        """[F7] the tester pass-with-flag path persists the structured dict
+        on the job row (wave-72 field_notes idiom — NO migration)."""
+        from scraper.models import ScrapeJob
+
+        ScrapeJob.objects.create(url="https://yeti.com/", site_folder="yeti-com")
+        job_id = ScrapeJob.objects.latest("id").id
+        state = self._state(job_id=job_id)
+        assert rat.route_after_testing(state) == "field_confirmation"
+        job = ScrapeJob.objects.get(pk=job_id)
+        ba = (job.field_notes or {}).get("banned_abort")
+        assert isinstance(ba, dict)
+        assert ba.get("consecutive_bans") == 5
+        assert ba.get("last_url") == "https://yeti.com/p/1"
+        assert ba.get("rows_banked") == 3
+        assert (job.notes or "").startswith("Partial harvest: blocked after")
+
+
+# ── [wave-93 F1/F7] finalize ladder arm + structured flag ──────────────────
+
+
+class TestFinalizeBanAbortArm:
+    """F1: an execution-lane trip must not convert a partial harvest into a
+    bare FAILED. rows > 0 → COMPLETED with the structured flag; rows == 0 →
+    FAILED with the sentinel in the diagnostic. Cancelled keeps precedence."""
+
+    def _artifact(self, tmp_path: Path, rows: int) -> str:
+        path = tmp_path / "output_run.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "site": {"name": "t"},
+                    "products": [{"title": f"p{i}", "price": "$1"} for i in range(rows)],
+                    "metadata": {
+                        "phase": "extraction",
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://yeti.com/p/9",
+                            "last_status": 403,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return str(path)
+
+    def _ladder(self, final_state=None, **kw):
+        from scraper.models import ScrapeJob
+        from scraper.tasks import _final_status_ladder
+
+        base = dict(
+            already_terminal=False,
+            was_cancelled=False,
+            error_message="",
+            output_file="",
+            execution_started=True,
+        )
+        base.update(kw)
+        status, diag = _final_status_ladder(final_state or {}, **base)
+        # normalize the model's lowercase constants to readable names
+        return (
+            {
+                ScrapeJob.STATUS_COMPLETED: "COMPLETED",
+                ScrapeJob.STATUS_FAILED: "FAILED",
+                ScrapeJob.STATUS_CANCELLED: "CANCELLED",
+            }.get(status, status),
+            diag,
+        )
+
+    def test_rows_banked_completes(self, tmp_path):
+        ba = {"consecutive_bans": 5, "last_url": "u", "last_status": 403,
+              "rows_banked": 2}
+        status, diag = self._ladder(
+            {"execution_status": "FAILED"},
+            output_file=self._artifact(tmp_path, 2),
+            banned_abort=ba,
+        )
+        assert status == "COMPLETED"
+        assert diag == ""
+
+    def test_zero_rows_fails_with_sentinel_diagnostic(self, tmp_path):
+        ba = {"consecutive_bans": 5, "last_url": "u", "last_status": 403,
+              "rows_banked": 0}
+        status, diag = self._ladder(
+            {"execution_status": "FAILED"},
+            output_file=self._artifact(tmp_path, 0),
+            banned_abort=ba,
+        )
+        assert status == "FAILED"
+        assert constants.BAN_ABORT_SENTINEL in diag
+
+    def test_cancelled_keeps_precedence(self, tmp_path):
+        ba = {"consecutive_bans": 5, "last_url": "u", "last_status": 403,
+              "rows_banked": 4}
+        status, _diag = self._ladder(
+            {"execution_status": "FAILED"},
+            was_cancelled=True,
+            output_file=self._artifact(tmp_path, 4),
+            banned_abort=ba,
+        )
+        assert status == "CANCELLED"
+
+    def test_without_banned_abort_byte_identical(self):
+        """No banned_abort kwarg → the ladder is exactly the old ladder."""
+        status, diag = self._ladder({"execution_status": "FAILED"})
+        assert status == "FAILED" and diag == ""
+        status2, diag2 = self._ladder(
+            {"execution_status": "FAILED"}, output_file="/nonexistent/out.json"
+        )
+        assert status2 == "FAILED"
+
+    def test_output_banned_abort_reader(self, tmp_path):
+        from scraper.tasks import _output_banned_abort
+
+        ba = _output_banned_abort(self._artifact(tmp_path, 3))
+        assert ba is not None and ba["rows_banked"] == 3
+        assert ba["consecutive_bans"] == 5
+        assert _output_banned_abort(str(tmp_path / "missing.json")) is None
+        bad = tmp_path / "bad.json"
+        bad.write_text("{nope", encoding="utf-8")
+        assert _output_banned_abort(str(bad)) is None
+        clean = tmp_path / "clean.json"
+        clean.write_text(
+            json.dumps({"products": [], "metadata": {"phase": "extraction"}}),
+            encoding="utf-8",
+        )
+        assert _output_banned_abort(str(clean)) is None
+
+    @pytest.mark.django_db
+    def test_apply_flag_writes_notes_and_field_notes(self):
+        """[F7] wave-72 flag-channel precedent: the structured dict rides
+        field_notes (JSONField) + a leading notes line; idempotent."""
+        from scraper.models import ScrapeJob
+        from scraper.tasks import _apply_banned_abort_flag
+
+        job = ScrapeJob.objects.create(
+            url="https://yeti.com/", site_folder="yeti-com", notes="prior note"
+        )
+        ba = {"consecutive_bans": 5, "last_url": "https://yeti.com/p/9",
+              "last_status": 403, "rows_banked": 7}
+        _apply_banned_abort_flag(job, ba)
+        job.refresh_from_db()
+        assert (job.notes or "").startswith("Partial harvest: blocked after 5")
+        assert "prior note" in job.notes
+        assert job.field_notes["banned_abort"]["rows_banked"] == 7
+        # idempotent: no duplicate leading line
+        _apply_banned_abort_flag(job, ba)
+        job.refresh_from_db()
+        assert job.notes.count("Partial harvest: blocked after") == 1
+
+
+# ── [wave-93 E] browser-lane sentinel wiring ───────────────────────────────
+
+
+class TestBrowserLaneStamp:
+    def test_stamp_on_result_appends_token(self, tmp_path):
+        from agents.nodes.run_execution import _stamp_banned_abort_on_result
+
+        out = tmp_path / "output_1.json"
+        out.write_text(
+            json.dumps(
+                {
+                    "products": [{"title": "p"}],
+                    "metadata": {
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://yeti.com/p/1",
+                            "last_status": 429,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = {
+            "execution_status": "FAILED",
+            "partial_harvest": True,
+            "output_file": str(out),
+            "error_message": "Scraper exited with code 2. boom",
+        }
+        stamped = _stamp_banned_abort_on_result(dict(result), str(out))
+        assert constants.BAN_ABORT_SENTINEL in stamped["error_message"]
+        assert stamped["error_message"].startswith("Scraper exited with code 2")
+
+    def test_stamp_on_result_without_metadata_byte_identical(self, tmp_path):
+        from agents.nodes.run_execution import _stamp_banned_abort_on_result
+
+        clean = tmp_path / "clean.json"
+        clean.write_text(json.dumps({"products": [], "metadata": {}}), encoding="utf-8")
+        result = {"execution_status": "SUCCESS", "output_file": str(clean)}
+        before = json.dumps(result, sort_keys=True)
+        after = json.dumps(_stamp_banned_abort_on_result(result, str(clean)), sort_keys=True)
+        assert before == after
+
+    def test_browser_lane_calls_stamp_in_source(self):
+        """[E] the browser lane's result paths call the stamp (salvage + the
+        normal-result return)."""
+        src_path = os.path.join(ROOT, "webapp", "agents", "nodes", "run_execution.py")
+        with open(src_path, encoding="utf-8") as fh:
+            src = fh.read()
+        assert src.count("return _stamp_banned_abort_on_result(") >= 2, (
+            "browser-lane salvage AND normal-result paths must stamp"
+        )
+
+
+# ── [wave-93 D] producers pass last_status through the token ───────────────
+
+
+class TestLastStatusPassthrough:
+    def test_shell_tools_content_token_carries_last_status(self):
+        from agents.tools.shell_tools import _ban_abort_token_from_content
+
+        tok = _ban_abort_token_from_content(
+            json.dumps(
+                {
+                    "metadata": {
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://yeti.com/p/1",
+                            "last_status": 429,
+                        }
+                    }
+                }
+            )
+        )
+        assert "last_status=429" in tok
+        assert constants.BAN_ABORT_SENTINEL in tok
+
+    def test_run_execution_stamp_token_carries_last_status(self, tmp_path):
+        from agents.nodes.run_execution import _banned_abort_stamp_token
+
+        out = tmp_path / "output_1.json"
+        out.write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://yeti.com/p/1",
+                            "last_status": 429,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert "last_status=429" in _banned_abort_stamp_token(str(out))
+
+
 # ── template source pins (plan §2c RED anti-drift) ─────────────────────────
 
 TEMPLATES = os.path.join(ROOT, "templates")
@@ -788,6 +1491,131 @@ class TestTemplateBanBreakerPins:
         assert "classify_ban(" in src
 
     def test_nav_template_throttled_is_one_ban_event(self):
+        """[wave-93 F2] the nav lane classifies through decide_ban_verdict
+        now (EXTRACT-FIRST) — the 429-exhaustion-as-one-ban-event wiring
+        ("throttled") is unchanged."""
         src = _template_src("http_navigation_scraper.py")
-        assert "classify_ban(" in src
+        assert "decide_ban_verdict(" in src
         assert "throttled" in src
+
+
+# ── [wave-93 F2/A] template order + recheck wiring pins ────────────────────
+
+
+def _top_level_function_src(src: str, name: str) -> str:
+    """Source text of a top-level function (ast-scoped so the order
+    assertions below cannot be satisfied by a comment elsewhere)."""
+    tree = ast.parse(src)
+    lines = src.splitlines(keepends=True)
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            start = node.lineno - 1
+            end = node.end_lineno
+            return "".join(lines[start:end])
+    raise AssertionError(f"top-level function {name} not found")
+
+
+class TestTemplateExtractFirstOrder:
+    """[wave-93 F2] EXTRACT-FIRST: classify must run only AFTER extraction
+    came up empty — a 200 content page that extracts a perfect row is a
+    SUCCESS (breaker reset) even if the body carries a prose marker."""
+
+    def test_nav_extract_item_extraction_precedes_classify(self):
+        src = _template_src("http_navigation_scraper.py")
+        body = _top_level_function_src(src, "_extract_item")
+        assert "decide_ban_verdict(" in body, (
+            "the nav lane must route the verdict through ban_guard's "
+            "EXTRACT-FIRST decision helper"
+        )
+        extract_at = body.find('item: dict = {')
+        decide_at = body.find("decide_ban_verdict(")
+        assert extract_at != -1 and decide_at != -1
+        assert extract_at < decide_at, (
+            "F2: _extract_item must build/extract the item BEFORE the "
+            "ban classification runs"
+        )
+        # the decision helper owns the classify call — no direct classify_ban
+        # call left in the nav extraction path (no pre-extraction verdict)
+        assert "classify_ban(" not in body, (
+            "F2: classify_ban must be owned by decide_ban_verdict in the nav lane"
+        )
+
+    def test_nav_content_bearing_is_success_regardless_of_markers(self):
+        src = _template_src("http_navigation_scraper.py")
+        body = _top_level_function_src(src, "_extract_item")
+        assert '"success" if item.get("title")' in body or (
+            'item.get("title")' in body and '"success"' in body
+        ), "a title-bearing extraction must map to the success verdict"
+
+    def test_uc_session_extraction_precedes_block_classify(self):
+        src = _template_src("undetected_chromedriver_scraper.py")
+        body = _top_level_function_src(src, "scrape_product_per_session")
+        extract_at = body.find("EXTRACT_PRODUCT_JS")
+        block_at = body.find("DETECT_BLOCK_JS")
+        classify_at = body.find("classify_ban(")
+        assert extract_at != -1 and block_at != -1 and classify_at != -1
+        assert extract_at < block_at, (
+            "F2: the UC lane must extract BEFORE the DETECT_BLOCK_JS verdict"
+        )
+        assert block_at < classify_at or classify_at == -1 or block_at < extract_at
+        assert extract_at < classify_at, (
+            "F2: the UC lane must extract BEFORE classify_ban runs"
+        )
+        # block classification only reachable from the no-title branch
+        notitle_at = body.find("if not product.title:")
+        assert notitle_at != -1 and notitle_at < block_at, (
+            "F2: the block/classify verdict must sit inside the extraction-"
+            "empty (no title) branch"
+        )
+
+    def test_requests_lane_stays_extract_first(self):
+        """[wave-93 F2] the requests template is the CORRECT pattern — pin it
+        so no refactor regresses the ordering (classify on title-miss only).
+        Scoped to the loop's feed arm (``elif classify_ban(``) so the recheck
+        closure's own classify call cannot satisfy the pin."""
+        src = _template_src("requests_scraper.py")
+        title_at = src.find('if product.get("title"):')
+        classify_at = src.find("elif classify_ban(")
+        assert title_at != -1 and classify_at != -1
+        assert title_at < classify_at, (
+            "requests must observe_success on title BEFORE classify_ban"
+        )
+
+
+class TestTemplateRecheckWiring:
+    """[wave-93 A] trip point: cooldown + ONE re-fetch, reset-on-success,
+    abort-on-fail — wired in ALL THREE lanes."""
+
+    @pytest.mark.parametrize(
+        "name,fetch_hint",
+        [
+            ("undetected_chromedriver_scraper.py", "scrape_product_per_session"),
+            ("requests_scraper.py", "fetch_page"),
+            ("http_navigation_scraper.py", "_extract_item_safe"),
+        ],
+    )
+    def test_recheck_wired_at_trip_point(self, name, fetch_hint):
+        src = _template_src(name)
+        # the UC template writes em-dashes as — escapes in main() —
+        # normalize so the message pin is encoding-style agnostic
+        src = src.replace("\\u2014", "—")
+        assert "attempt_recheck(" in src, f"{name}: recheck call missing"
+        assert "ban breaker: recheck OK after cooldown — continuing" in src, name
+        # the lane recheck closure re-fetches with the lane's own fetch
+        closure_at = src.find("def _ban_recheck_content(")
+        assert closure_at != -1, f"{name}: recheck closure missing"
+        assert fetch_hint in src[closure_at : closure_at + 1200], (
+            f"{name}: recheck closure must use the lane's fetch path"
+        )
+        # abort metadata records the recheck outcome
+        assert "recheck_attempted" in src and "recheck_ok" in src, name
+        # single re-fetch: exactly one attempt_recheck call site
+        assert src.count("attempt_recheck(") == 1, name
+
+    def test_templates_stay_syntactically_valid_after_recheck(self):
+        for name in (
+            "undetected_chromedriver_scraper.py",
+            "requests_scraper.py",
+            "http_navigation_scraper.py",
+        ):
+            ast.parse(_template_src(name))

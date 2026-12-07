@@ -3323,6 +3323,95 @@ def _output_file_has_zero_items(output_file: str) -> bool:
     return True
 
 
+def _output_banned_abort(output_file: str) -> dict | None:
+    """[wave-93 F1] ``metadata.banned_abort`` + ``rows_banked`` from the run's
+    output artifact, else None. Reads the SAME file the ladder's zero-items
+    arm reads (job.output_file; relative paths resolve against PROJECT_ROOT).
+    Exception-safe: any read/parse problem returns None — a banned_abort
+    verdict is only ever stamped on evidence WE can actually read.
+    """
+    if not output_file:
+        return None
+    try:
+        import json as _json
+        import os as _os
+
+        path = output_file
+        if not _os.path.isabs(path):
+            path = _os.path.join(_os.environ.get("PROJECT_ROOT", "/app"), path)
+        if not _os.path.isfile(path):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = _json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    meta = data.get("metadata")
+    ba = meta.get("banned_abort") if isinstance(meta, dict) else None
+    if not isinstance(ba, dict):
+        return None
+    # Row count mirrors _output_file_has_zero_items' predicate: dicts inside
+    # top-level list values (max across lists — the templates emit exactly
+    # one row list).
+    rows = 0
+    if isinstance(data, list):  # defensive: bare-array shape
+        rows = len([r for r in data if isinstance(r, dict)])
+    else:
+        for v in data.values():
+            if isinstance(v, list):
+                rows = max(rows, len([r for r in v if isinstance(r, dict)]))
+    out = dict(ba)
+    out["rows_banked"] = rows
+    return out
+
+
+_BANNED_ABORT_NOTE_MARK = "Partial harvest: blocked after"
+
+
+def _apply_banned_abort_flag(job, ba: dict) -> None:
+    """[wave-93 F7] Persist the structured partial-harvest flag on the job
+    row — the wave-72 flag-channel precedent (``fields_unavailable`` /
+    ``field_notes`` JSONFields, models.py:237/:251 — NO migration):
+    ``job.notes`` gains a LEADING ``Partial harvest: …`` line (the note the
+    UI/job detail renders first) and ``field_notes["banned_abort"]`` carries
+    the structured dict. The /intake chips read fields_unavailable; this
+    dict rides the sibling channel (job-visible via API/admin today — the
+    chips do not render field_notes keys, so no UI change is invented here).
+    Idempotent: the leading line is never duplicated.
+    """
+    try:
+        consecutive = int(ba.get("consecutive_bans") or 0)
+        rows = int(ba.get("rows_banked") or 0)
+        last_url = str(ba.get("last_url") or "")
+        last_status = int(ba.get("last_status") or 0)
+        line = (
+            f"{_BANNED_ABORT_NOTE_MARK} {consecutive} consecutive bans "
+            f"({rows} rows banked; last={last_url}"
+            + (f", last_status={last_status}" if last_status else "")
+            + ")"
+        )
+        notes = job.notes or ""
+        if _BANNED_ABORT_NOTE_MARK not in notes:
+            job.notes = f"{line}\n{notes}".strip()
+        merged = dict(getattr(job, "field_notes", None) or {})
+        merged["banned_abort"] = {
+            "consecutive_bans": consecutive,
+            "last_url": last_url,
+            "last_status": last_status,
+            "rows_banked": rows,
+        }
+        job.field_notes = merged
+        job.save(update_fields=["notes", "field_notes"])
+        logger.warning(
+            "Job %s: banned_abort partial flag stamped (rows_banked=%d, "
+            "consecutive_bans=%d, last=%s)",
+            job.id, rows, consecutive, last_url[:120],
+        )
+    except Exception as exc:
+        logger.warning("banned_abort flag stamp failed: %s", exc)
+
+
 def _final_status_ladder(
     final_state: dict,
     *,
@@ -3334,6 +3423,7 @@ def _final_status_ladder(
     rescue_count: int = 0,
     rescue_file: str = "",
     execution_started: bool = True,
+    banned_abort: dict | None = None,
 ) -> tuple[str, str]:
     """The finalize status decision, as a pure function. [wave-19 T1.5]
 
@@ -3380,6 +3470,34 @@ def _final_status_ladder(
     if _rescue_fires(final_state, rescue_count, rescue_file,
                      execution_started=execution_started):
         return ScrapeJob.STATUS_COMPLETED, ""
+    # [wave-93 F1] Execution-lane ban-breaker trip: completion-preserving
+    # partial harvest. The draft measured N consecutive bans mid-production
+    # and exited 2 with a partial artifact — the old ladder read only the
+    # rc!=0 -> FAILED verdict and converted a healthy-site transient burst on
+    # a small catalog into a bare FAILED. Here the arm reads the run's OWN
+    # output evidence (``banned_abort`` is `_output_banned_abort`'s read of
+    # the artifact the run wrote, rows included): rows > 0 → COMPLETED with
+    # the structured flag (the caller stamps it); rows == 0 → FAILED with the
+    # sentinel in the diagnostic so ops see WHY. Cancelled/rescue keep
+    # precedence (both arms above returned already).
+    if banned_abort is not None:
+        if int(banned_abort.get("rows_banked") or 0) > 0:
+            return ScrapeJob.STATUS_COMPLETED, ""
+        try:
+            from agents.constants import ban_abort_token as _ban_tok
+
+            _diag = _ban_tok(
+                int(banned_abort.get("consecutive_bans") or 0),
+                str(banned_abort.get("last_url") or ""),
+                last_status=int(banned_abort.get("last_status") or 0),
+            )
+        except Exception:
+            _diag = (
+                "BAN-ABORT: blocked after "
+                f"{int(banned_abort.get('consecutive_bans') or 0)} consecutive "
+                f"bans (last={banned_abort.get('last_url') or ''})"
+            )
+        return ScrapeJob.STATUS_FAILED, _diag
     if final_state.get("execution_status") == "FAILED":
         return ScrapeJob.STATUS_FAILED, ""
     if not final_state.get("execution_status") and not output_file:
@@ -4659,6 +4777,9 @@ def _finalize_job(job: ScrapeJob) -> None:
     # `goto="cleanup"` and no execution Step behind it. No Step start = no
     # production window, so the test phase's rows are not production output.
     _execution_ran = _execution_started_epoch(job) is not None
+    # [wave-93 F1] the run's own ban-abort evidence, read ONCE and shared by
+    # the ladder arm (rows>0 → COMPLETED) and the [F7] flag stamp below.
+    _ba_partial = _output_banned_abort(job.output_file or "")
     _status, _diag = _final_status_ladder(
         final_state,
         already_terminal=job.status in (
@@ -4673,7 +4794,12 @@ def _finalize_job(job: ScrapeJob) -> None:
         rescue_count=rescue_count,
         rescue_file=rescue_file,
         execution_started=_execution_ran,
+        banned_abort=_ba_partial,
     )
+    if _ba_partial is not None:
+        # [wave-93 F7] structured partial-harvest flag — both ladder branches
+        # (COMPLETED-with-rows and FAILED-zero-rows) carry it.
+        _apply_banned_abort_flag(job, _ba_partial)
     if _status:
         job.status = _status
     if _diag:

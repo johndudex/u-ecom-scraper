@@ -16,6 +16,7 @@ from ..constants import (
     SOFT_404_MARKERS,
     STEALTH_METHOD_PREFIXES,
     ban_abort_token,
+    parse_ban_abort_token,
 )
 from ..state import ScrapeState
 
@@ -45,7 +46,89 @@ def _carries_ban_abort(report, reason: str = "") -> bool:
     return False
 
 
-def _inject_ban_abort_token(report, state, root: str | None = None) -> None:
+def _stamp_banned_abort_partial(state, report, ba, reason: str = "") -> None:
+    """[wave-93 F7] tester-side structured partial-harvest stamp.
+
+    The router returns bare strings and cannot write state, so the flag rides
+    the job row directly (the wave-72 P1-4 ORM-stamp idiom, NO migration):
+    ``job.notes`` gains a leading ``Partial harvest: …`` line and
+    ``field_notes["banned_abort"]`` carries the structured dict. The finalize
+    arm re-stamps with the execution run's own numbers later — this write is
+    the tester-window record. Exception-safe by contract.
+    """
+    job_id = (state or {}).get("job_id") if isinstance(state, dict) else None
+    if not job_id:
+        return
+    try:
+        ban = dict(ba) if isinstance(ba, dict) else None
+        if not ban:
+            # The sentinel came from the tester's report (run_scraper appended
+            # it) rather than the pre-read — parse the token instead.
+            _sc = report.get("script_checks") if isinstance(report, dict) else None
+            crash = (
+                (report.get("crash_error") or "")
+                if isinstance(report, dict)
+                else ""
+            )
+            if isinstance(_sc, dict) and not crash:
+                crash = _sc.get("crash_error") or ""
+            ban = parse_ban_abort_token(crash)
+        if not isinstance(ban, dict):
+            return
+        ban.setdefault("rows_banked", _extracted_item_count(report or {}))
+        from scraper.models import ScrapeJob
+
+        job = ScrapeJob.objects.only("notes", "field_notes").get(pk=job_id)
+        line = (
+            f"Partial harvest: blocked after {int(ban.get('consecutive_bans') or 0)} "
+            f"consecutive bans ({int(ban.get('rows_banked') or 0)} rows banked; "
+            f"last={ban.get('last_url') or ''})"
+        )
+        notes = job.notes or ""
+        if "Partial harvest: blocked after" not in notes:
+            job.notes = f"{line}\n{notes}".strip()
+        merged = dict(job.field_notes or {})
+        merged["banned_abort"] = {
+            "consecutive_bans": int(ban.get("consecutive_bans") or 0),
+            "last_url": str(ban.get("last_url") or ""),
+            "last_status": int(ban.get("last_status") or 0),
+            "rows_banked": int(ban.get("rows_banked") or 0),
+        }
+        job.field_notes = merged
+        job.save(update_fields=["notes", "field_notes"])
+        logger.warning(
+            "route_after_testing: stamped banned_abort partial flag on job %s "
+            "(rows_banked=%s) — %s",
+            job_id, ban.get("rows_banked"), reason,
+        )
+    except Exception as exc:
+        logger.debug("banned-abort partial stamp skipped (job %s): %s", job_id, exc)
+
+
+def _ban_preread_floor(state) -> float:
+    """[wave-93 C] mtime floor for the ban pre-read: the CURRENT tester-run
+    start (``state.last_tested_at``, stamped at tester ENTRY by
+    ``_invoke_code_tester``), falling back to this job's ``started_at`` (the
+    ``_job_started_floor`` precedent) and finally to 0.0.
+
+    0.0 — not None — because a ``None`` floor re-enables ``_find_newest_output``'s
+    File-Master fallback, which would launder ANY prior job's stamped output
+    back into this verdict: exactly the stale-scan poisoning C removes.
+    """
+    lt = (state or {}).get("last_tested_at") if isinstance(state, dict) else None
+    try:
+        lt_f = float(lt)
+    except (TypeError, ValueError):
+        lt_f = 0.0
+    if lt_f > 0:
+        return max(0.0, lt_f - 2.0)
+    floor = _job_started_floor(state)
+    if floor is not None:
+        return floor
+    return 0.0
+
+
+def _inject_ban_abort_token(report, state, root: str | None = None):
     """[B5-belt] Deterministic pre-read BEFORE the classify call.
 
     The tester LLM may drop the sentinel ``run_scraper`` appended to its tool
@@ -55,14 +138,22 @@ def _inject_ban_abort_token(report, state, root: str | None = None) -> None:
     metadata carries ``banned_abort`` — guaranteeing the strategy verdict
     even if the tester was silent. Exception-safe: any read failure leaves
     the report byte-identical.
+
+    [wave-93 C] The scan is WORKSPACE-ONLY with an mtime floor (the current
+    tester-run start): once any job trips, a floor-less scan of workspace AND
+    ``scrapers/{slug}`` would let the stamped artifact poison every later
+    failure classification on that site forever.
+
+    Returns the ``banned_abort`` metadata dict when the pre-read found one
+    (else None) — the [F6/F7] pass-with-flag stamp consumes it.
     """
     if _carries_ban_abort(report):
-        return
+        return None
     if not isinstance(report, dict):
-        return
+        return None
     slug = str((state or {}).get("site_slug") or "").strip()
     if not slug:
-        return
+        return None
     try:
         import json as _json
         import os as _os
@@ -72,19 +163,21 @@ def _inject_ban_abort_token(report, state, root: str | None = None) -> None:
         base = root if root is not None else _os.environ.get("PROJECT_ROOT", "/app")
         path = _find_newest_output(
             _os.path.join(base, "workspace", slug),
-            _os.path.join(base, "scrapers", slug),
             slug=slug,
+            mtime_floor=_ban_preread_floor(state),
         )
         if not path or not _os.path.isfile(path):
-            return
+            return None
         with open(path, encoding="utf-8", errors="replace") as fh:
             data = _json.load(fh)
         meta = (data.get("metadata") or {}) if isinstance(data, dict) else {}
         ba = meta.get("banned_abort") if isinstance(meta, dict) else None
         if not isinstance(ba, dict):
-            return
+            return None
         token = ban_abort_token(
-            int(ba.get("consecutive_bans") or 0), str(ba.get("last_url") or "")
+            int(ba.get("consecutive_bans") or 0),
+            str(ba.get("last_url") or ""),
+            last_status=int(ba.get("last_status") or 0),
         )
         crash = report.get("crash_error") or ""
         report["crash_error"] = ((crash + "\n") if crash else "") + token
@@ -92,8 +185,10 @@ def _inject_ban_abort_token(report, state, root: str | None = None) -> None:
             "route_after_testing: injected ban-abort sentinel from persisted "
             "output %s — %s", path, token,
         )
+        return ba
     except Exception as exc:
         logger.debug("ban-abort pre-read skipped: %s", exc)
+        return None
 
 # Strategies where "0 items extracted" means ACCESS failed (the strategy can't
 # reach the content) — switch strategy, don't retry the same one.
@@ -573,7 +668,7 @@ def classify_test_failure(
     """Classify a failed test into an action + reason.
 
     Returns (action, reason) where action ∈ {"strategy", "scraper", "mapping",
-    "refine", "retest", "absent", "park_unhealthy"}:
+    "refine", "retest", "absent", "park_unhealthy", "pass"}:
     - "strategy": access/strategy-class failure → switch strategy (timeout, 0-item
       http/api run, blocked). The current strategy can't reach the content.
     - "scraper": a code bug (Python traceback, not a timeout) → fix the scraper.
@@ -586,6 +681,9 @@ def classify_test_failure(
       draft re-generation, not a strategy verdict.
     - "park_unhealthy": [wave-16 B3] browser_service itself was DOWN during the
       run (stop_reason=navigate_unavailable) — the router picks retest vs park.
+    - "pass": [wave-93 F6] ban-abort sentinel with REAL rows banked — a
+      PASS-with-flag verdict: the router routes it to the clean-PASS
+      destination (field_confirmation) and stamps the F7 structured flag.
 
     ``state`` (optional trailing kwarg) only scopes the navigate_error coverage
     signal; every existing two-arg caller is unchanged.
@@ -601,19 +699,42 @@ def classify_test_failure(
         if isinstance(_sc, dict):
             crash = _sc.get("crash_error") or _sc.get("error_message") or ""
     # [wave-93 B5/C10] Fail-fast ban abort: the draft measured N consecutive
-    # bans and exited 2 with a partial artifact. This is a STRATEGY verdict
-    # (same family as navigate_throttled/all_tiers_blocked) — NOT a code bug,
-    # NOT a refine, NOT a retest. TOP placement is load-bearing: "blocked"
-    # appears in the sentinel text, so any lower placement lets _BLOCKED_RE
-    # (zero-item-blocked arm) or an LLM "scraper got blocked" remediation
-    # steal the verdict; the launch/selector/429 arms below would likewise
-    # misread it.
+    # bans and exited 2 with a partial artifact. TOP placement is load-
+    # bearing: "blocked" appears in the sentinel text, so any lower placement
+    # lets _BLOCKED_RE (zero-item-blocked arm) or an LLM "scraper got
+    # blocked" remediation steal the verdict; the launch/selector/429 arms
+    # below would likewise misread it.
+    # [wave-93 F6/D] the arm is item- and status-aware:
+    #   sentinel + last_status=429 → "retest" (D: the UNPROVEN-window
+    #     family — same action/vocabulary as the launch-death and rate-limit
+    #     arms below; back off and re-test the SAME draft, never a strategy
+    #     switch, regardless of the row count);
+    #   sentinel + rows > 0 → "pass" (F6 PASS-with-flag: the sample banked
+    #     REAL rows before the wall — strategy-switching would burn
+    #     uc_residential where the old rc=0-with-rows shape likely PASSED;
+    #     the router routes "pass" to field_confirmation and stamps the F7
+    #     flag);
+    #   sentinel + 0 rows → "strategy" (today's verdict: the current
+    #     transport cannot reach the content).
+    items = _extracted_item_count(report or {})
     if BAN_ABORT_SENTINEL in crash:
+        _ban_last = re.search(r"last_status=(\d{1,3})", crash)
+        if _ban_last and int(_ban_last.group(1)) == 429:
+            return (
+                "retest",
+                f"banned_abort with last_status=429 — rate limited at the "
+                f"abort window, back off and re-test ({crash[:80]})",
+            )
+        if items > 0:
+            return (
+                "pass",
+                f"banned_abort partial harvest — {items} rows banked before "
+                f"the wall ({crash[:120]})",
+            )
         return (
             "strategy",
             f"banned_abort — site blocked the transport mid-crawl ({crash[:120]})",
         )
-    items = _extracted_item_count(report or {})
     is_absent_draft = bool(_ABSENT_DRAFT_RE.search(crash))
     is_timeout = bool(_TIMEOUT_RE.search(crash))
     is_blocked = bool(_BLOCKED_RE.search(crash))
@@ -3610,8 +3731,9 @@ def route_after_testing(state: ScrapeState) -> str:
     _strategy = (state.get("scraper_analysis") or {}).get("strategy", "")
     # [wave-93 B5-belt] The tester LLM may have dropped the sentinel run_scraper
     # appended — read the persisted workspace output BEFORE classifying so the
-    # ban verdict survives regardless of what the tester wrote.
-    _inject_ban_abort_token(report, state)
+    # ban verdict survives regardless of what the tester wrote. The returned
+    # banned_abort dict feeds the [F7] pass-with-flag stamp below.
+    _ba_preread = _inject_ban_abort_token(report, state)
     _action, _reason = classify_test_failure(report, _strategy, state)
     # Anti-bot guard: for anti-bot sites, playwright+cloak is the ONLY viable
     # strategy (http/api are blocked too), so switching away is futile — a 0-item
@@ -3661,6 +3783,22 @@ def route_after_testing(state: ScrapeState) -> str:
             _action, _reason = "mapping", f"field gap: {remediation.get('fields')}"
         elif remediation.get("target") == "strategy":
             _action, _reason = "strategy", "code_tester: strategy"
+
+    # [wave-93 F6] PASS-with-flag: the classifier said "pass" (ban-abort
+    # sentinel + REAL rows banked). Mirror the clean-PASS route exactly —
+    # field_confirmation (which under skip_approvals advances to execution) —
+    # and stamp the [F7] structured flag on the job row so the partial
+    # harvest is visible regardless of how execution later lands. No strategy
+    # switch, no code fix, no budget burn.
+    if _action == "pass":
+        logger.warning(
+            "route_after_testing: banned_abort PASS-with-flag — %s → "
+            "field_confirmation (no strategy switch)",
+            _reason,
+        )
+        _log_cascade(state, "banned-abort-partial-pass", _reason)
+        _stamp_banned_abort_partial(state, report, _ba_preread, _reason)
+        return "field_confirmation"
 
     # [T1.4] ABSENT-DRAFT arm — ABOVE the retry-exhausted gate (absent cycles
     # deliberately never touch test_retry_count, so the exhausted gate can't

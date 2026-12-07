@@ -144,7 +144,7 @@ from src.page_analysis import (  # noqa: E402  (pure-python helper, no browser i
 )
 # [wave-93] Fail-fast ban breaker (single source of truth, shared with the
 # UC/requests drafts): classify a measured block + count consecutive bans.
-from src.ban_guard import BanBreaker, classify_ban  # noqa: E402
+from src.ban_guard import BanBreaker, attempt_recheck, decide_ban_verdict  # noqa: E402
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION — code_writer substitutes {PLACEHOLDERS} from analysis artifacts.
@@ -1622,15 +1622,12 @@ def _extract_item(item_url: str, src_url: str) -> dict:
         return _with_verdict(_error_item(item_url, src_url, "404 not found"), "neutral")
 
     html = resp.get("html", "")
-    if classify_ban(_resp_status, html):
-        # [wave-93] A 200 that is really a wall: block-class status from the
-        # server, or strong challenge markers anywhere / generic markers on a
-        # small page (classify_ban's parity rules with the probe ladder).
-        return _with_verdict(
-            _error_item(item_url, src_url, f"blocked (status {_resp_status or 'unknown'}, ban markers)"),
-            "ban",
-            _resp_status,
-        )
+    # [wave-93 F2] EXTRACT-FIRST: the item is built and extracted BEFORE any
+    # ban classification — a 200 content page that extracts a perfect row is
+    # a SUCCESS (breaker reset) even when the body carries prose markers
+    # ("press and hold the POWER button…"). Only an extraction that came up
+    # EMPTY falls through to classify (block-class status, strong challenge
+    # markers anywhere / generic markers on a small page).
     item: dict = {
         "url": item_url,
         "src_url": src_url,
@@ -1685,9 +1682,17 @@ def _extract_item(item_url: str, src_url: str) -> dict:
                 item["locale_escalated_url"] = alt_url
                 break
 
-    # [wave-93] Reset signal: a page fetched AND a title extracted proves the
-    # transport still serves content — the breaker's consecutive counter resets.
-    return _with_verdict(item, "success" if item.get("title") else "neutral")
+    # [wave-93 F2] the EXTRACT-FIRST decision: content-bearing -> "success"
+    # (breaker reset) regardless of markers; extraction empty -> classify_ban
+    # (via the helper) decides ban vs neutral.
+    _verdict = decide_ban_verdict(item.get("title"), _resp_status, html)
+    if _verdict == "ban":
+        return _with_verdict(
+            _error_item(item_url, src_url, f"blocked (status {_resp_status or 'unknown'}, ban markers)"),
+            "ban",
+            _resp_status,
+        )
+    return _with_verdict(item, _verdict)
 
 
 def _extract_item_safe(item_url: str, src_url: str) -> dict:
@@ -2076,6 +2081,14 @@ def main():
         # artifact instead of bleeding a ban per URL. SCRAPER_BAN_ABORT_N,
         # default 5, 0 = off.
         ban_breaker = BanBreaker()
+
+        # [wave-93 A] tail-wall recheck closure: ONE fresh fetch of the last
+        # banned URL through this lane's own extraction path — content-bearing
+        # or non-ban means the wall lifted and the crawl continues.
+        def _ban_recheck_content(recheck_url: str) -> bool:
+            _it = _extract_item_safe(recheck_url, src_url_base)
+            return _it.pop("_ban_verdict", "neutral") != "ban"
+
         completed = 0
         phase2_start = time.monotonic()
         with ThreadPoolExecutor(max_workers=PHASE2_WORKERS) as pool:
@@ -2120,6 +2133,14 @@ def main():
                     completed, total, (completed / total) * 100, status, url[:90],
                 )
                 if ban_breaker.tripped:
+                    # [wave-93 A] not a blind abort: cooldown, then ONE fresh
+                    # fetch of the last banned URL. Wall lifted -> breaker
+                    # reset, crawl continues; still walled -> abort below.
+                    if attempt_recheck(ban_breaker, _ban_recheck_content, time.sleep):
+                        logger.info(
+                            "ban breaker: recheck OK after cooldown — continuing"
+                        )
+                        continue
                     logger.error(
                         f"BLOCKED after {ban_breaker.bans} consecutive bans — "
                         "aborting crawl honestly"
@@ -2135,6 +2156,8 @@ def main():
                         "consecutive_bans": ban_breaker.bans,
                         "last_url": ban_breaker.last_url or url,
                         "last_status": ban_breaker.last_status,
+                        "recheck_attempted": ban_breaker.recheck_attempted,
+                        "recheck_ok": ban_breaker.recheck_ok,
                     }
                     try:
                         _write_output_atomic()
