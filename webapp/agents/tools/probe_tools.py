@@ -350,6 +350,31 @@ def _classify_method(step_name: str) -> str:
     return "browser"
 
 
+# [wave-93] the uc rung's /probe-single payload wall. The uc rung pays a full
+# SeleniumBase launch PER sustain fetch (~19s measured), so at the HTTP rungs'
+# 90s wall the wave-92 sustain loop enters and then dies MID-LOOP around
+# fetch 3-4 with sustained_fail_reason="budget" — producing NO evidence and
+# silently disabling uc_residential for exactly the PX-class sites that need
+# it. Read at CALL time (Railway env flip, no redeploy); consumed by BOTH
+# _try_single_step (the ladder walk) and probe_single_rung (the reverify
+# floor). ``SCRAPER_PROBE_UC_STEP_TIMEOUT_S=90`` restores today's walls
+# exactly on both surfaces.
+UC_STEP_TIMEOUT_ENV = "SCRAPER_PROBE_UC_STEP_TIMEOUT_S"
+_UC_STEP_TIMEOUT_DEFAULT_S = 300
+
+
+def _uc_step_timeout_s() -> int:
+    """The uc rung's payload timeout in seconds (default 300, the server's
+    ``ProbeRequest.timeout`` ceiling). Tolerant read: unset/empty/malformed/
+    non-positive values fall back to the default — only an explicit positive
+    integer (e.g. ``90``) changes it."""
+    try:
+        val = int(os.environ.get(UC_STEP_TIMEOUT_ENV, "") or _UC_STEP_TIMEOUT_DEFAULT_S)
+    except (TypeError, ValueError):
+        return _UC_STEP_TIMEOUT_DEFAULT_S
+    return val if val > 0 else _UC_STEP_TIMEOUT_DEFAULT_S
+
+
 def probe_single_rung(
     url: str, method: str, job_id: int = 0, timeout_s: int = 90
 ) -> dict:
@@ -361,6 +386,15 @@ def probe_single_rung(
     transport error comes back as ``{"success": False, "transport_error":
     ...}`` so the caller can tell "the site blocked us" (a block signature)
     from "the probe itself failed" (advisory — keep the pick).
+
+    [wave-93] uc rungs (``uc_`` and NOT the deprecated ``uc_chrome_`` aliases
+    — the same gate as the reverify mapping) get a FLOOR from
+    ``SCRAPER_PROBE_UC_STEP_TIMEOUT_S`` (default 300): the only production
+    caller (graph.py's reverify) passes NO ``timeout_s``, so a cap idea was a
+    no-op — the floor fires INSIDE on the method name. The raised floor
+    carries a +40 client margin (server deadline = payload + 30);
+    ``SCRAPER_PROBE_UC_STEP_TIMEOUT_S=90`` restores today's walls exactly.
+    Non-uc rungs are byte-identical (``min(timeout_s, 120)`` / ``+10``).
     """
     service_url = _get_browser_service_url()
     try:
@@ -370,15 +404,25 @@ def probe_single_rung(
     except Exception:
         country = ""
     try:
+        _name = str(method or "")
+        if _name.startswith("uc_") and not _name.startswith("uc_chrome_"):
+            floored_timeout = max(int(timeout_s), _uc_step_timeout_s())
+            payload_timeout = min(floored_timeout, 300)
+            client_timeout = int(floored_timeout) + (
+                40 if floored_timeout > int(timeout_s) else 10
+            )
+        else:
+            payload_timeout = min(int(timeout_s), 120)
+            client_timeout = int(timeout_s) + 10
         resp = httpx.post(
             f"{service_url}/probe-single",
             json={
                 "url": url,
                 "method": method,
-                "timeout": min(int(timeout_s), 120),
+                "timeout": payload_timeout,
                 "country": country,
             },
-            timeout=int(timeout_s) + 10,
+            timeout=client_timeout,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -582,10 +626,24 @@ def run_probe_with_captcha_check(
         nonlocal methods_tried, captcha_info, akamai_count, not_found_status
         nonlocal throttle_wait, captcha_count, rung_outcomes, last_status_code
 
+        # [wave-93] step-shaped payload wall: the uc rung (a full browser
+        # launch per sustain fetch) sends SCRAPER_PROBE_UC_STEP_TIMEOUT_S
+        # (default 300) so the sustain phase fits; every other rung keeps
+        # today's min(PROBE_TIMEOUT, 90) byte-identically. The uc client
+        # covers the server's own deadline (payload + 30) with headroom;
+        # the kill env (=90) restores today's 90/190 walls exactly.
+        _is_uc_step = step_name.startswith("uc_") and not step_name.startswith(
+            "uc_chrome_"
+        )
+        if _is_uc_step:
+            _step_timeout = _uc_step_timeout_s()
+        else:
+            _step_timeout = min(PROBE_TIMEOUT, 90)
+
         probe_payload: dict = {
             "url": url,
             "method": step_name,
-            "timeout": min(PROBE_TIMEOUT, 90),
+            "timeout": _step_timeout,
             "country": country,
         }
 
@@ -600,7 +658,11 @@ def run_probe_with_captcha_check(
             resp = httpx.post(
                 f"{service_url}/probe-single",
                 json=probe_payload,
-                timeout=PROBE_TIMEOUT + 10,
+                timeout=(
+                    max(PROBE_TIMEOUT + 10, _step_timeout + 40)
+                    if _is_uc_step
+                    else PROBE_TIMEOUT + 10
+                ),
             )
             resp.raise_for_status()
             data = resp.json()

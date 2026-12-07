@@ -1,8 +1,9 @@
 """[wave-92] sustained-fetch probe verification — server core (Build 1).
 
 A probe tier may only be declared GOOD (become ``method_that_worked``
-upstream) if it SUSTAINS: the same URL fetched N× consecutively (default 3,
-incl. the initial), each passing the rung's OWN single-shot success
+upstream) if it SUSTAINS: the same URL fetched N× consecutively (default 3
+at wave-92; 5 with cap 10 since wave-93), incl. the initial, each passing
+the rung's OWN single-shot success
 predicate — no new detector anywhere. PX-class sites serve the first request
 and block sustained crawling, so single-shot successes LIE (job 2425:
 ``fingerprint_chrome_none`` probed SUCCEEDED → strategy ``http_requests`` →
@@ -167,8 +168,9 @@ _UC_SUCCESS_KEYS = frozenset({
 
 @pytest.fixture(autouse=True)
 def _clean_sustain_env(monkeypatch):
-    """Prod-default env for every test (switch on, N=3, delay 1.5, auto
-    budget); the captured-html side-channel resets around each test."""
+    """Prod-default env for every test (switch on, N default 5 since
+    wave-93, delay 1.5, auto budget); the captured-html side-channel resets
+    around each test."""
     for name in (SUSTAIN_ENV, SUSTAIN_N_ENV, SUSTAIN_DELAY_ENV, SUSTAIN_BUDGET_ENV):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv(probe.UC_TRANSPORT_ENV, raising=False)
@@ -511,28 +513,30 @@ _SUSTAIN_FIELD_KEYS = frozenset({
 
 
 class TestS1SustainedGoodOnly:
-    def test_fingerprint_three_passes_three_fetches(self, monkeypatch, sleep_recorder):
+    def test_fingerprint_sustains_default_n(self, monkeypatch, sleep_recorder):
+        """[wave-93 retarget] the DEFAULT sustain count is 5 total fetches
+        (was 3 at wave-92); SCRAPER_PROBE_SUSTAIN_N=3 reproduces wave-92."""
         monkeypatch.setenv(SUSTAIN_DELAY_ENV, "0")
         calls = _arm_fingerprint(monkeypatch, [(200, CLEAN_HTML)])
         out = probe._try_fingerprint(URL, "none", profile="chrome", timeout=20)
         assert out is not None and out["success"] is True
-        assert out["sustained_fetches"] == 3, "TOTAL fetches incl. initial"
+        assert out["sustained_fetches"] == 5, "TOTAL fetches incl. initial"
         assert out["sustained_ok"] is True
         assert out["sustained_verify"] is True
         assert out["sustained_fail_reason"] == ""
-        assert out["sustained_status_codes"] == [200, 200, 200]
-        assert len(out["sustained_fetch_elapsed_s"]) == 3
-        assert calls == [200, 200, 200], "initial + 2 refetches (today: 1)"
-        assert sleep_recorder == [0.0, 0.0], "two inter-fetch sleeps, injected"
+        assert out["sustained_status_codes"] == [200] * 5
+        assert len(out["sustained_fetch_elapsed_s"]) == 5
+        assert calls == [200] * 5, "initial + 4 refetches"
+        assert sleep_recorder == [0.0] * 4, "four inter-fetch sleeps, injected"
 
-    def test_direct_http_three_passes_three_fetches(self, monkeypatch, sleep_recorder):
+    def test_direct_http_sustains_default_n(self, monkeypatch, sleep_recorder):
         monkeypatch.setenv(SUSTAIN_DELAY_ENV, "0")
         calls = _arm_direct_http(monkeypatch, [(200, CLEAN_HTML)])
         out = probe._try_direct_http(URL, timeout=10)
         assert out is not None and out["success"] is True
-        assert out["sustained_fetches"] == 3
+        assert out["sustained_fetches"] == 5
         assert out["sustained_ok"] is True
-        assert calls == [200, 200, 200]
+        assert calls == [200] * 5
         # single-shot key set is PRESERVED and extended (additive-safe)
         assert set(out.keys()) == set(_DIRECT_SUCCESS_KEYS) | set(_SUSTAIN_FIELD_KEYS)
 
@@ -664,10 +668,10 @@ class TestS10BrowserCtxReuse:
         out = probe._try_playwright(URL, "none", timeout=10)
         assert out is not None and out["success"] is True
         assert len(launches) == 1, "ONE _launch_page for all N fetches"
-        assert gotos == [URL, URL, URL], "N gotos on the SAME ctx (today: 1 goto)"
-        assert out["sustained_fetches"] == 3
+        assert gotos == [URL] * 5, "N gotos on the SAME ctx (today: 1 goto)"
+        assert out["sustained_fetches"] == 5
         assert out["sustained_ok"] is True
-        assert sleep_recorder == [0.0, 0.0]
+        assert sleep_recorder == [0.0] * 4
 
     def test_cloak_one_launch_n_gotos_same_ctx(self, monkeypatch, sleep_recorder):
         monkeypatch.setenv(SUSTAIN_DELAY_ENV, "0")
@@ -677,8 +681,8 @@ class TestS10BrowserCtxReuse:
         out = probe._try_cloak(URL, "none", timeout=10)
         assert out is not None and out["success"] is True
         assert len(launches) == 1
-        assert gotos == [URL, URL, URL]
-        assert out["sustained_fetches"] == 3
+        assert gotos == [URL] * 5
+        assert out["sustained_fetches"] == 5
         assert out["sustained_ok"] is True
         assert set(out.keys()) == set(_CLOAK_SUCCESS_KEYS) | set(_SUSTAIN_FIELD_KEYS)
 
@@ -742,7 +746,9 @@ def caller_budget():
 
 
 class TestS5UcSessionPerFetch:
-    def test_three_sessions_each_opened_once(self, monkeypatch, sleep_recorder):
+    def test_session_per_fetch_at_default_n(self, monkeypatch, sleep_recorder):
+        """[wave-93 retarget] the default is N=5 (was 3 at wave-92); the
+        session-per-fetch shape is unchanged."""
         monkeypatch.setenv(SUSTAIN_DELAY_ENV, "0")
         _arm_uc_rung(monkeypatch, CLEAN_HTML)
         capacity_calls: list = []
@@ -757,20 +763,20 @@ class TestS5UcSessionPerFetch:
             launch_hook=lambda ctx: hooks.append(ctx),
         )
         assert out is not None and out["success"] is True
-        assert len(_FakeSB.instances) == 3, "a NEW complete SB session per fetch"
+        assert len(_FakeSB.instances) == 5, "a NEW complete SB session per fetch"
         for sb in _FakeSB.instances:
             assert sb.opens == [URL], "no instance opened twice (W91-11)"
-        assert len(capacity_calls) == 3, "capacity gate consulted per fetch"
-        assert len(hooks) == 3 and all(
+        assert len(capacity_calls) == 5, "capacity gate consulted per fetch"
+        assert len(hooks) == 5 and all(
             h.root_pid == 424242 for h in hooks
         ), "orphan-hygiene pid captured per session (F9)"
-        assert out["sustained_fetches"] == 3
+        assert out["sustained_fetches"] == 5
         assert out["sustained_ok"] is True
-        assert out["sustained_status_codes"] == [0, 0, 0], (
+        assert out["sustained_status_codes"] == [0] * 5, (
             "uc entries 0 — no status by design"
         )
         assert set(out.keys()) == set(_UC_SUCCESS_KEYS) | set(_SUSTAIN_FIELD_KEYS)
-        assert sleep_recorder == [0.0, 0.0]
+        assert sleep_recorder == [0.0] * 4
 
     def test_mid_sustain_block_honest_and_d12_preserved(self, monkeypatch):
         monkeypatch.setenv(SUSTAIN_DELAY_ENV, "0")
@@ -799,8 +805,13 @@ class TestS5UcSessionPerFetch:
 
 class TestS5UcBudgetFitAndFloor:
     def test_fit_case_three_sessions_under_ladder_budget(self, monkeypatch, caller_budget):
-        """90s-ladder shape: 3×~19s + delays ≈ 60s < 90−10 → all 3 run."""
+        """90s-ladder shape: 3×~19s + delays ≈ 60s < 90−10 → all 3 run.
+
+        [wave-93] N pinned to the wave-92 value 3 — this pin's intent is the
+        90s-ladder BUDGET MATH, not the default count (the default moved to
+        5, and its fit under the RAISED walls is wave-93's own file)."""
         monkeypatch.setenv(SUSTAIN_DELAY_ENV, "0")
+        monkeypatch.setenv(SUSTAIN_N_ENV, "3")
         clock = _FakeClock()
         monkeypatch.setattr(probe, "time", clock)
         _FakeSB.clock_advance = clock.advance
@@ -871,17 +882,18 @@ class TestS9Knobs:
         assert out["sustained_fetches"] == 2
         assert calls == [200, 200], "N=2 → 2 fetches, not 3"
 
-    def test_n_clamped_to_five(self, monkeypatch):
-        monkeypatch.setenv(SUSTAIN_N_ENV, "9")
+    def test_n_clamped_to_ten(self, monkeypatch):
+        """[wave-93] the cost-bound clamp moved 5 → 10."""
+        monkeypatch.setenv(SUSTAIN_N_ENV, "15")
         out, calls = self._run_fp(monkeypatch)
-        assert out["sustained_fetches"] == 5, "cost bound: clamp to ≤5"
-        assert calls == [200] * 5
+        assert out["sustained_fetches"] == 10, "cost bound: clamp to ≤10"
+        assert calls == [200] * 10
 
-    def test_malformed_n_falls_back_to_default_three(self, monkeypatch):
+    def test_malformed_n_falls_back_to_default_five(self, monkeypatch):
         monkeypatch.setenv(SUSTAIN_N_ENV, "abc")
         out, calls = self._run_fp(monkeypatch)
-        assert out["sustained_fetches"] == 3
-        assert calls == [200] * 3
+        assert out["sustained_fetches"] == 5
+        assert calls == [200] * 5
 
     def test_n_below_two_is_single_shot(self, monkeypatch):
         monkeypatch.setenv(SUSTAIN_N_ENV, "1")
@@ -892,14 +904,14 @@ class TestS9Knobs:
 
     def test_delay_honored_via_injected_sleep(self, monkeypatch, sleep_recorder):
         out, calls = self._run_fp(monkeypatch, delay="0.75")
-        assert out["sustained_fetches"] == 3
-        assert sleep_recorder == [0.75, 0.75], "inter-fetch delay via the seam"
+        assert out["sustained_fetches"] == 5
+        assert sleep_recorder == [0.75] * 4, "inter-fetch delay via the seam"
 
     def test_malformed_delay_falls_back_to_default(self, monkeypatch, sleep_recorder):
         monkeypatch.setenv(SUSTAIN_DELAY_ENV, "abc")
         out, calls = self._run_fp(monkeypatch, delay="zzz")
-        assert out["sustained_fetches"] == 3
-        assert sleep_recorder == [1.5, 1.5], "malformed delay → default 1.5"
+        assert out["sustained_fetches"] == 5
+        assert sleep_recorder == [1.5] * 4, "malformed delay → default 1.5"
 
     def test_budget_floor_at_loop_entry_positive_but_infeasible(
         self, monkeypatch, caller_budget
@@ -1135,8 +1147,8 @@ class TestS7ObservabilityFields:
         assert out["sustained_fetches"] >= 2
         assert out["sustained_ok"] is True
         assert out["sustained_fail_reason"] == ""
-        assert out["sustained_status_codes"] == [200, 200, 200]
-        assert len(out["sustained_fetch_elapsed_s"]) == 3
+        assert out["sustained_status_codes"] == [200] * 5
+        assert len(out["sustained_fetch_elapsed_s"]) == 5
         assert all(isinstance(e, float) for e in out["sustained_fetch_elapsed_s"])
 
     def test_failure_dicts_carry_all_six_fields_per_class(self, monkeypatch):

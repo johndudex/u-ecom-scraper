@@ -116,8 +116,9 @@ def fingerprint_step_enabled() -> bool:
 
 # ── [wave-92] sustained-fetch verification (verify-on-success-only) ────────
 # A probe tier may only be declared GOOD (become ``method_that_worked``
-# upstream) if it SUSTAINS: the same URL fetched N× consecutively (default 3,
-# incl. the initial), each fetch passing the rung's OWN existing single-shot
+# upstream) if it SUSTAINS: the same URL fetched N× consecutively (default 5,
+# cap 10 since wave-93 — SCRAPER_PROBE_SUSTAIN_N=3 reproduces wave-92),
+# incl. the initial, each fetch passing the rung's OWN existing single-shot
 # success predicate — NO new detector anywhere (the i18n false-positive
 # guard: this loop only re-applies what each rung's gate already applies).
 # PX-class sites serve the first request and block sustained crawling, so a
@@ -158,7 +159,7 @@ _SUSTAIN_BUDGET_MARGIN_S = 10.0
 # floored honestly at LOOP ENTRY (see _sustained_verify), never short-
 # circuited to the single-shot success dict.
 _SUSTAIN_MIN_REFETCH_S = 2.0
-_SUSTAIN_MAX_N = 5
+_SUSTAIN_MAX_N = 10
 _SUSTAIN_MAX_DELAY_S = 30.0
 # Measured-block status set — the same "measured block only" spirit as
 # graph.py _BLOCK_STATUS_CODES/_is_block_signature: a probe failure is not a
@@ -196,11 +197,12 @@ def sustained_probe_enabled() -> bool:
 def _sustain_count() -> int:
     """TOTAL sustained fetches incl. the initial. Tolerant parse (_env_int
     style); <2 means single-shot (the wiring treats it as off); clamped to
-    ≤5 (cost bound)."""
+    ≤10 (cost bound). [wave-93] default 3 → 5 (cap 5 → 10);
+    ``SCRAPER_PROBE_SUSTAIN_N=3`` reproduces wave-92 exactly."""
     try:
-        n = int(os.environ.get(SUSTAIN_N_ENV, "") or 3)
+        n = int(os.environ.get(SUSTAIN_N_ENV, "") or 5)
     except (TypeError, ValueError):
-        return 3
+        return 5
     return max(1, min(_SUSTAIN_MAX_N, n))
 
 
@@ -2648,10 +2650,11 @@ def _try_uc_residential(
     auth is dead on Chrome 158).
 
     [wave-92] A GOOD declaration requires the rung to SUSTAIN: N total
-    fetches (owner-directed N=3), each a COMPLETE new SB session via
-    :func:`_uc_fetch_once` — the WEAKEST session model of the five rungs
-    ("3 cold sessions each got one page" does not prove one session gets N
-    pages; documented, owner-accepted residual risk ~60s total). The
+    fetches (owner-directed, default 5 cap 10 since wave-93 —
+    SCRAPER_PROBE_SUSTAIN_N=3 reproduces wave-92), each a COMPLETE new SB
+    session via :func:`_uc_fetch_once` — the WEAKEST session model of the
+    five rungs ("N cold sessions each got one page" does not prove one
+    session gets N pages; documented, owner-accepted residual risk). The
     availability gates re-check per fetch (no hammering on refusal).
     Verify-on-success-only; kill switch → single-shot byte for byte. A
     mid-sustain measured block keeps the uc D12 contract
