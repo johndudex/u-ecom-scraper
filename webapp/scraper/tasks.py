@@ -3351,16 +3351,25 @@ def _output_banned_abort(output_file: str) -> dict | None:
     ba = meta.get("banned_abort") if isinstance(meta, dict) else None
     if not isinstance(ba, dict):
         return None
-    # Row count mirrors _output_file_has_zero_items' predicate: dicts inside
-    # top-level list values (max across lists — the templates emit exactly
-    # one row list).
+    # [wave-93 R-N1 P0] rows_banked counts SUBSTANTIVE rows only — the row
+    # quality predicate: a dict row is substantive iff it has a truthy
+    # ``title`` (the field every content domain's real extraction set carries;
+    # error rows carry ``remarks`` and no/empty title). The trip write is
+    # UNFILTERED (templates append ``_error_item`` / no-title block rows
+    # BEFORE the trip check), so the old raw dict count let a zero-real-row
+    # trip read rows_banked=5 → the finalize arm below flipped it COMPLETED —
+    # the exact false-success class this wave prevents. Artifact shape is
+    # unchanged; only this reader's count is filtered.
+    def _row_is_substantive(row: object) -> bool:
+        return isinstance(row, dict) and bool(row.get("title"))
+
     rows = 0
     if isinstance(data, list):  # defensive: bare-array shape
-        rows = len([r for r in data if isinstance(r, dict)])
+        rows = len([r for r in data if _row_is_substantive(r)])
     else:
         for v in data.values():
             if isinstance(v, list):
-                rows = max(rows, len([r for r in v if isinstance(r, dict)]))
+                rows = max(rows, len([r for r in v if _row_is_substantive(r)]))
     out = dict(ba)
     out["rows_banked"] = rows
     return out

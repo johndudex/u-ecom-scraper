@@ -1302,6 +1302,153 @@ class TestFinalizeBanAbortArm:
         )
         assert _output_banned_abort(str(clean)) is None
 
+    # ── [wave-93 R-N1 P0] rows_banked counts SUBSTANTIVE rows ──────────────
+    # The nav template appends _error_item dicts BEFORE the trip check and
+    # the trip write is UNFILTERED — a trip artifact can be 100% junk rows.
+    # The finalize arm reads rows_banked > 0 → COMPLETED, so a raw dict count
+    # converts a zero-real-row trip into a false COMPLETED (the exact
+    # false-success class wave-93 exists to prevent). rows_banked must use
+    # the row-substantive predicate: a dict row is substantive iff it has a
+    # truthy ``title`` — the field all three lanes' real extraction sets
+    # carry; error rows carry remarks and no/empty title.
+
+    def _error_item_artifact(self, tmp_path: Path, n: int) -> str:
+        """The nav template's ACTUAL ``_error_item`` shape (templates/
+        http_navigation_scraper.py:1492) — no ``title`` key at all."""
+        path = tmp_path / "output_errors.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "site": {"name": "t"},
+                    "products": [
+                        {
+                            "url": f"https://yeti.com/p/{i}",
+                            "src_url": "https://yeti.com/",
+                            "status_code": 0,
+                            "scraped_at": "2026-12-07T00:00:00+00:00",
+                            "remarks": "Error: blocked (anti-bot wall)",
+                        }
+                        for i in range(n)
+                    ],
+                    "metadata": {
+                        "phase": "extraction",
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://yeti.com/p/9",
+                            "last_status": 403,
+                            "recheck_attempted": True,
+                            "recheck_ok": False,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return str(path)
+
+    def _uc_no_title_row(self, i: int) -> dict:
+        """The UC template's no-title/block row shape (templates/
+        undetected_chromedriver_scraper.py:409) — ``title`` present but ""."""
+        return {
+            "id": i,
+            "title": "",
+            "price": "",
+            "availability": "",
+            "original_price": "",
+            "currency": "USD",
+            "url": f"https://yeti.com/p/{i}",
+            "src_url": "https://yeti.com/",
+            "location": "",
+            "status_code": 403,
+            "scraped_at": "2026-12-07T00:00:00+00:00",
+            "remarks": "Redirect/block on initial page load",
+        }
+
+    def test_pure_error_row_trip_artifact_fails_not_completes(self, tmp_path):
+        """A trip artifact of ONLY _error_item rows reads rows_banked == 0
+        and the finalize ladder returns FAILED (sentinel diagnostic) — never
+        COMPLETED on junk."""
+        from scraper.tasks import _output_banned_abort
+
+        artifact = self._error_item_artifact(tmp_path, 5)
+        ba = _output_banned_abort(artifact)
+        assert ba is not None
+        assert ba["rows_banked"] == 0
+        status, diag = self._ladder(
+            {"execution_status": "FAILED"},
+            output_file=artifact,
+            banned_abort=ba,
+        )
+        assert status == "FAILED"
+        assert constants.BAN_ABORT_SENTINEL in diag
+
+    def test_mixed_trip_artifact_counts_substantive_rows(self, tmp_path):
+        """2 real rows (titles) + 3 nav-template error rows → rows_banked == 2."""
+        from scraper.tasks import _output_banned_abort
+
+        path = tmp_path / "output_mixed.json"
+        rows: list[dict] = [{"title": f"p{i}", "price": "$1"} for i in range(2)]
+        rows += [
+            {
+                "url": f"https://yeti.com/p/e{i}",
+                "src_url": "https://yeti.com/",
+                "status_code": 0,
+                "scraped_at": "2026-12-07T00:00:00+00:00",
+                "remarks": "Error: 404 not found",
+            }
+            for i in range(3)
+        ]
+        path.write_text(
+            json.dumps(
+                {
+                    "site": {"name": "t"},
+                    "products": rows,
+                    "metadata": {
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://yeti.com/p/9",
+                            "last_status": 403,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        ba = _output_banned_abort(str(path))
+        assert ba is not None and ba["rows_banked"] == 2
+
+    def test_uc_no_title_block_rows_are_not_substantive(self, tmp_path):
+        """UC lane's no-title/block rows (title "") are excluded by the same
+        predicate; a trip artifact of only those fails, not completes."""
+        from scraper.tasks import _output_banned_abort
+
+        path = tmp_path / "output_uc.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "site": {"name": "t"},
+                    "products": [self._uc_no_title_row(i) for i in range(4)],
+                    "metadata": {
+                        "banned_abort": {
+                            "consecutive_bans": 5,
+                            "last_url": "https://yeti.com/p/9",
+                            "last_status": 403,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        ba = _output_banned_abort(str(path))
+        assert ba is not None and ba["rows_banked"] == 0
+        status, diag = self._ladder(
+            {"execution_status": "FAILED"},
+            output_file=str(path),
+            banned_abort=ba,
+        )
+        assert status == "FAILED"
+        assert constants.BAN_ABORT_SENTINEL in diag
+
     @pytest.mark.django_db
     def test_apply_flag_writes_notes_and_field_notes(self):
         """[F7] wave-72 flag-channel precedent: the structured dict rides
