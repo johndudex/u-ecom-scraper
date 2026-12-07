@@ -60,7 +60,13 @@ GENERIC_BAN_MARKERS = ("captcha", "challenge", "blocked", "perimeterx", "px=")
 # probe.py ``_UC_SMALL_PAGE_BYTES`` parity.
 SMALL_PAGE_BYTES = 50_000
 
-DEFAULT_BAN_ABORT_N = 5
+# [wave-93 review] DEFAULT OFF until the adversarial-fix pass lands: three
+# independent reviews found false-ban shapes (prose-phrase strong markers,
+# pre-extraction ordering, 403-as-delisted, stale sentinel pre-read) that
+# could convert healthy crawls into failures. The fix pass re-enables with
+# corrected semantics; until then the breaker is opt-in via
+# SCRAPER_BAN_ABORT_N=<N> set in the executing container.
+DEFAULT_BAN_ABORT_N = 0
 BAN_ABORT_ENV = "SCRAPER_BAN_ABORT_N"
 
 

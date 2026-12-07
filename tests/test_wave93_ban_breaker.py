@@ -145,10 +145,12 @@ class TestBanGuardUnitMatrix:
             br.observe_ban()
         assert not br.tripped
 
-    def test_limit_reads_env_with_default_five(self, monkeypatch):
+    def test_limit_reads_env_with_default(self, monkeypatch):
+        """[wave-93 review] the shipped default is OFF (0) pending the
+        adversarial-fix pass — the breaker is opt-in via env until then."""
         _require_ban_guard()
         monkeypatch.delenv("SCRAPER_BAN_ABORT_N", raising=False)
-        assert ban_guard.BanBreaker().limit == 5
+        assert ban_guard.BanBreaker().limit == 0
 
     def test_env_zero_disables(self, monkeypatch):
         _require_ban_guard()
@@ -159,10 +161,10 @@ class TestBanGuardUnitMatrix:
             br.observe_ban()
         assert not br.tripped
 
-    def test_env_malformed_falls_back_to_five(self, monkeypatch):
+    def test_env_malformed_falls_back_to_default(self, monkeypatch):
         _require_ban_guard()
         monkeypatch.setenv("SCRAPER_BAN_ABORT_N", "five")
-        assert ban_guard.BanBreaker().limit == 5
+        assert ban_guard.BanBreaker().limit == 0
 
     def test_small_page_generic_marker_bans(self):
         _require_ban_guard()
