@@ -46,6 +46,7 @@ PROJECT_ROOT = os.environ.get(
 sys.path.insert(0, PROJECT_ROOT)
 
 from src.proxy import ProxyConfig
+from src.ban_guard import BanBreaker, classify_ban
 
 SITE_NAME = "{SITE_NAME}"
 SITE_URL = "{SITE_URL}"
@@ -59,7 +60,6 @@ SRC_URL = "{PRODUCT_LISTING_URL}"
 DELAY_BETWEEN_REQUESTS = {DELAY_BETWEEN_REQUESTS}
 WARMUP_WAIT = 15
 UC_RECONNECT_TIME = 4
-BLOCK_RESET_THRESHOLD = 2
 SESSIONS_BEFORE_FULL_RESET = 10
 
 # Unique per process: a second-resolution timestamp collides when two runs
@@ -415,6 +415,36 @@ def scrape_product_per_session(url: str, src_url: str, index: int, no_proxy: boo
                     "remarks": "Redirect/block on initial page load",
                 }
 
+            # [wave-93] Measured-block evidence: the in-page DETECT_BLOCK_JS
+            # verdict (Akamai/Cloudflare/generic) or a ban-marker hit anywhere
+            # in the served DOM (classify_ban's strong markers; generic tokens
+            # only on small pages). Both surface as status 403 so the main
+            # loop's BanBreaker sees a measured ban — a clean 200 with an
+            # empty title stays neutral.
+            try:
+                _block_verdict = driver.execute_script(DETECT_BLOCK_JS)
+            except Exception:
+                _block_verdict = None
+            try:
+                _page_html = driver.page_source or ""
+            except Exception:
+                _page_html = ""
+            if _block_verdict or classify_ban(200, _page_html):
+                return {
+                    "id": index,
+                    "title": "",
+                    "price": "",
+                    "availability": "",
+                    "original_price": "",
+                    "currency": CURRENCY,
+                    "url": url,
+                    "src_url": src_url,
+                    "location": "",
+                    "status_code": 403,
+                    "scraped_at": datetime.now(timezone.utc).isoformat(),
+                    "remarks": f"Block detected: {_block_verdict or 'ban markers'}",
+                }
+
             data = driver.execute_script(EXTRACT_PRODUCT_JS, src_url)
             images = driver.execute_script(EXTRACT_IMAGES_JS) or []
 
@@ -491,6 +521,33 @@ def save_urls_to_file(filepath: str, urls: list[str]) -> None:
 # NOTE: run_execution passes --fresh-discovery/--listing-url on nav jobs; this
 # template does not declare them (they are stripped). Its main() exits 1 with
 # no URLs — an honest crash, never a silent seed-only run.
+def write_output(results, failed, start_time, banned_abort=None) -> None:
+    """Write the standard output artifact (rows gathered so far). When
+    ``banned_abort`` is set, stamp ``metadata.banned_abort`` so the cascade's
+    classifier sees a measured mid-crawl block, not a vague low-count run."""
+    output = {
+        "site": {
+            "name": SITE_NAME,
+            "url": SITE_URL,
+            "platform": PLATFORM,
+            "scraping_method": SCRAPING_METHOD,
+            "scraped_at": datetime.now(timezone.utc).isoformat(),
+        },
+        "products": results,
+        "metadata": {
+            "scraping_duration_seconds": round(time.time() - start_time, 2),
+            "failed_products": failed,
+            "rate_limit_delay": DELAY_BETWEEN_REQUESTS,
+        },
+    }
+    if banned_abort:
+        output["metadata"]["banned_abort"] = banned_abort
+
+    os.makedirs(os.path.dirname(OUTPUT_FILE) if os.path.dirname(OUTPUT_FILE) else ".", exist_ok=True)
+    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+        json.dump(output, f, indent=2, ensure_ascii=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=f"Scraper for {SITE_NAME} (SeleniumBase UC Mode)")
     parser.add_argument("--sample", action="store_true", help="Scrape only 5 products")
@@ -564,11 +621,20 @@ def main():
     logger.info(f"Total products to scrape: {len(product_urls)}")
     logger.info("Using PER-PAGE SESSION architecture (new SB() per product page)")
 
+    # [wave-93] Fail-fast ban breaker: a measured wall (403-class status or
+    # block markers) N times in a row means the transport is refused \u2014 stop
+    # the crawl honestly with the partial artifact instead of bleeding a ~5s
+    # ban per URL until the runner's wall clock. N from SCRAPER_BAN_ABORT_N
+    # (default 5, 0 = off).
+    ban_breaker = BanBreaker()
+
     for i, url in enumerate(product_urls):
+        product = None
         try:
             product = scrape_product_per_session(url, SRC_URL, i + 1, no_proxy=no_proxy)
             if product.get("title"):
                 results.append(product)
+                ban_breaker.observe_success()
                 logger.info(
                     f"  [{i + 1}/{len(product_urls)}] "
                     f"{product['title'][:60]} \u2014 {product['price']}"
@@ -577,10 +643,35 @@ def main():
                 logger.warning(f"  [{i + 1}/{len(product_urls)}] No title: {url}")
                 failed += 1
                 results.append(product)
+                if classify_ban(product.get("status_code")):
+                    ban_breaker.observe_ban(url=url, status=product.get("status_code"))
+                else:
+                    ban_breaker.observe_neutral()
 
         except Exception as e:
             logger.error(f"  [{i + 1}/{len(product_urls)}] Error: {url}: {e}")
             failed += 1
+            ban_breaker.observe_neutral()
+
+        if ban_breaker.tripped:
+            logger.error(
+                f"BLOCKED after {ban_breaker.bans} consecutive bans \u2014 "
+                "aborting crawl honestly"
+            )
+            print(
+                f"BLOCKED after {ban_breaker.bans} consecutive bans \u2014 "
+                "aborting crawl honestly",
+                file=sys.stderr,
+            )
+            write_output(
+                results, failed, start_time,
+                banned_abort={
+                    "consecutive_bans": ban_breaker.bans,
+                    "last_url": ban_breaker.last_url or url,
+                    "last_status": ban_breaker.last_status,
+                },
+            )
+            sys.exit(2)
 
         if (i + 1) % 25 == 0:
             percent = ((i + 1) / len(product_urls)) * 100
@@ -589,25 +680,7 @@ def main():
         if i < len(product_urls) - 1:
             time.sleep(DELAY_BETWEEN_REQUESTS)
 
-    output = {
-        "site": {
-            "name": SITE_NAME,
-            "url": SITE_URL,
-            "platform": PLATFORM,
-            "scraping_method": SCRAPING_METHOD,
-            "scraped_at": datetime.now(timezone.utc).isoformat(),
-        },
-        "products": results,
-        "metadata": {
-            "scraping_duration_seconds": round(time.time() - start_time, 2),
-            "failed_products": failed,
-            "rate_limit_delay": DELAY_BETWEEN_REQUESTS,
-        },
-    }
-
-    os.makedirs(os.path.dirname(OUTPUT_FILE) if os.path.dirname(OUTPUT_FILE) else ".", exist_ok=True)
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        json.dump(output, f, indent=2, ensure_ascii=False)
+    write_output(results, failed, start_time)
 
     logger.info("=" * 80)
     logger.info("EXTRACTION COMPLETE")

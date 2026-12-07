@@ -109,6 +109,9 @@ HEADERS = {
 # mechanism the shared discovery module drives. Full rationale: src/http_fetch.py.
 from src.http_fetch import create_fetch_page, create_fetch_text
 from src.page_analysis import phase2_instant_fail
+# [wave-93] Fail-fast ban breaker (single source of truth, shared with the
+# UC/navigation drafts): classify a measured block + count consecutive bans.
+from src.ban_guard import BanBreaker, classify_ban
 
 fetch_page = create_fetch_page(delay_s=DELAY_BETWEEN_REQUESTS, headers=HEADERS)
 # [wave-50] Raw-HTML fetch through the SAME ladder — the Algolia pre-step
@@ -620,12 +623,24 @@ def main():
     if not args.discover_only:
         # Phase 2: extract fields from each discovered item page.
         phase2_start = time.monotonic()
+        # [wave-93] Fail-fast ban breaker: a measured wall (block-class status
+        # or a small body carrying challenge markers) N times in a row means
+        # this transport is refused — stop the crawl honestly with the partial
+        # artifact instead of bleeding a ban per URL until the runner's wall.
+        # N from SCRAPER_BAN_ABORT_N (default 5, 0 = off).
+        ban_breaker = BanBreaker()
         for i, url in enumerate(product_urls):
             result = fetch_page(url)
             if result:
                 soup, status_code = result
                 product = extract_product_from_page(soup, url, status_code, SRC_URL)
                 product["id"] = i + 1
+                if product.get("title"):
+                    ban_breaker.observe_success()
+                elif classify_ban(status_code, str(soup)):
+                    ban_breaker.observe_ban(url=url, status=status_code)
+                else:
+                    ban_breaker.observe_neutral()
                 # Emission filter (ported from playwright_scraper): a row with
                 # NO substantive field beyond the boilerplate keys is a page
                 # that rendered nothing — shipping it as a product poisons the
@@ -639,6 +654,43 @@ def main():
             else:
                 logger.error(f"Failed to fetch: {url}")
                 failed += 1
+                ban_breaker.observe_neutral()
+
+            if ban_breaker.tripped:
+                logger.error(
+                    f"BLOCKED after {ban_breaker.bans} consecutive bans — "
+                    "aborting crawl honestly"
+                )
+                print(
+                    f"BLOCKED after {ban_breaker.bans} consecutive bans — "
+                    "aborting crawl honestly",
+                    file=sys.stderr,
+                )
+                output = {
+                    "site": {
+                        "name": SITE_NAME,
+                        "url": SITE_URL,
+                        "platform": PLATFORM,
+                        "scraping_method": SCRAPING_METHOD,
+                        "scraped_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    "products": results,
+                    "metadata": {
+                        "phase": "extraction",
+                        "scraping_duration_seconds": round(time.time() - start_time, 2),
+                        "failed_products": failed,
+                        "rate_limit_delay": DELAY_BETWEEN_REQUESTS,
+                        "discovered_urls": discovered_urls_raw,
+                        "banned_abort": {
+                            "consecutive_bans": ban_breaker.bans,
+                            "last_url": ban_breaker.last_url or url,
+                            "last_status": ban_breaker.last_status,
+                        },
+                    },
+                }
+                with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+                    json.dump(output, f, indent=2, ensure_ascii=False)
+                sys.exit(2)
 
             if (i + 1) % 25 == 0:
                 percent = ((i + 1) / len(product_urls)) * 100

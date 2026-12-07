@@ -142,6 +142,9 @@ from src.page_analysis import (  # noqa: E402  (pure-python helper, no browser i
     extract_jsonld,
     phase2_instant_fail,
 )
+# [wave-93] Fail-fast ban breaker (single source of truth, shared with the
+# UC/requests drafts): classify a measured block + count consecutive bans.
+from src.ban_guard import BanBreaker, classify_ban  # noqa: E402
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION — code_writer substitutes {PLACEHOLDERS} from analysis artifacts.
@@ -1570,24 +1573,64 @@ def _extract_item(item_url: str, src_url: str) -> dict:
     if DELAY_BETWEEN_REQUESTS:
         time.sleep(DELAY_BETWEEN_REQUESTS)
 
+    # [wave-93] Ban verdict carried out-of-band on the item dict under a
+    # private key; the single-threaded as_completed consumer pops it and feeds
+    # the BanBreaker (worker threads never touch shared state).
+    #   "ban"     — measured block (block-class status, block markers, or a
+    #               429-exhaustion throttle counted as ONE ban event);
+    #   "success" — page fetched AND a title extracted (content-bearing);
+    #   "neutral" — 404/transport/gateway noise: neither increments nor resets.
+    def _with_verdict(item: dict, verdict: str, status: int = 0) -> dict:
+        item["_ban_verdict"] = verdict
+        if status:
+            item["_ban_status"] = int(status)
+        return item
+
     resp = _navigate(item_url)
     if not resp:
-        return _error_item(item_url, src_url, "navigate failed after retries")
+        return _with_verdict(
+            _error_item(item_url, src_url, "navigate failed after retries"), "neutral"
+        )
     if resp.get("navigate_unavailable"):
         # B3: the gateway, not the site — carry the server's diagnosis into
         # the error item so a gateway-outage run is identifiable in output.
-        return _error_item(
-            item_url,
-            src_url,
-            "browser-service unavailable"
-            + (f" ({resp.get('server_error_class') or 'http ' + str(resp.get('status'))})" if resp.get("server_error_class") or resp.get("status") else ""),
+        return _with_verdict(
+            _error_item(
+                item_url,
+                src_url,
+                "browser-service unavailable"
+                + (f" ({resp.get('server_error_class') or 'http ' + str(resp.get('status'))})" if resp.get("server_error_class") or resp.get("status") else ""),
+            ),
+            "neutral",
         )
+    _resp_status = resp.get("status_code") or resp.get("status") or 0
     if resp.get("blocked"):
-        return _error_item(item_url, src_url, "blocked (anti-bot wall)")
+        return _with_verdict(
+            _error_item(item_url, src_url, "blocked (anti-bot wall)"),
+            "ban",
+            _resp_status or 403,
+        )
+    if resp.get("throttled"):
+        # [wave-93] 429-exhaustion is ONE ban event (the ladder already burned
+        # its retries) — never N observations for one item.
+        return _with_verdict(
+            _error_item(item_url, src_url, "navigate throttled (429 exhaustion)"),
+            "ban",
+            429,
+        )
     if resp.get("status_code") == 404:
-        return _error_item(item_url, src_url, "404 not found")
+        return _with_verdict(_error_item(item_url, src_url, "404 not found"), "neutral")
 
     html = resp.get("html", "")
+    if classify_ban(_resp_status, html):
+        # [wave-93] A 200 that is really a wall: block-class status from the
+        # server, or strong challenge markers anywhere / generic markers on a
+        # small page (classify_ban's parity rules with the probe ladder).
+        return _with_verdict(
+            _error_item(item_url, src_url, f"blocked (status {_resp_status or 'unknown'}, ban markers)"),
+            "ban",
+            _resp_status,
+        )
     item: dict = {
         "url": item_url,
         "src_url": src_url,
@@ -1642,7 +1685,9 @@ def _extract_item(item_url: str, src_url: str) -> dict:
                 item["locale_escalated_url"] = alt_url
                 break
 
-    return item
+    # [wave-93] Reset signal: a page fetched AND a title extracted proves the
+    # transport still serves content — the breaker's consecutive counter resets.
+    return _with_verdict(item, "success" if item.get("title") else "neutral")
 
 
 def _extract_item_safe(item_url: str, src_url: str) -> dict:
@@ -1745,6 +1790,10 @@ def main():
     output_filename = os.path.join(
         SCRIPT_DIR, f"output_{timestamp}_{os.getpid()}.json"
     )
+    # [wave-93] Set when the ban breaker trips: stamped into every write of
+    # the artifact (partial flushes included) so the cascade reads a measured
+    # mid-crawl block, never a vague low-count run.
+    _banned_abort_meta: dict | None = None
 
     def _write_output_atomic() -> None:
         """Full output shape (gate-readable even as a partial harvest),
@@ -1784,6 +1833,8 @@ def main():
                 "discovery_coverage": coverage,
             },
         }
+        if _banned_abort_meta:
+            output["metadata"]["banned_abort"] = _banned_abort_meta
         tmp_path = output_filename + ".json.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(output, f, indent=2, ensure_ascii=False, default=str)
@@ -2019,6 +2070,12 @@ def main():
             "Phase 2: Extracting data from %d items (%d workers)",
             total, PHASE2_WORKERS,
         )
+        # [wave-93] Fail-fast ban breaker: N consecutive measured bans (block
+        # markers, block-class statuses, 429-exhaustion as ONE event) mean the
+        # transport is refused — stop the crawl honestly with the partial
+        # artifact instead of bleeding a ban per URL. SCRAPER_BAN_ABORT_N,
+        # default 5, 0 = off.
+        ban_breaker = BanBreaker()
         completed = 0
         phase2_start = time.monotonic()
         with ThreadPoolExecutor(max_workers=PHASE2_WORKERS) as pool:
@@ -2046,12 +2103,46 @@ def main():
                 except Exception as exc:
                     # _extract_item_safe already guards this, but be defensive.
                     item = _error_item(url, src_url_base, str(exc))
+                # [wave-93] Feed the breaker BEFORE the private verdict keys
+                # can leak into the artifact (the flush below writes `items`).
+                _verdict = item.pop("_ban_verdict", "neutral")
+                _ban_status = item.pop("_ban_status", 0)
                 items.append(item)
+                if _verdict == "ban":
+                    ban_breaker.observe_ban(url=url, status=_ban_status)
+                elif _verdict == "success":
+                    ban_breaker.observe_success()
+                else:
+                    ban_breaker.observe_neutral()
                 status = "ok" if item.get("title") else "skip"
                 logger.info(
                     "Progress: [%d/%d] (%.1f%%) %s — %s",
                     completed, total, (completed / total) * 100, status, url[:90],
                 )
+                if ban_breaker.tripped:
+                    logger.error(
+                        f"BLOCKED after {ban_breaker.bans} consecutive bans — "
+                        "aborting crawl honestly"
+                    )
+                    print(
+                        f"BLOCKED after {ban_breaker.bans} consecutive bans — "
+                        "aborting crawl honestly",
+                        file=sys.stderr,
+                    )
+                    for _f in futures:
+                        _f.cancel()
+                    _banned_abort_meta = {
+                        "consecutive_bans": ban_breaker.bans,
+                        "last_url": ban_breaker.last_url or url,
+                        "last_status": ban_breaker.last_status,
+                    }
+                    try:
+                        _write_output_atomic()
+                    except Exception as _ban_write_exc:
+                        logger.error(
+                            "Ban-abort partial write failed: %s", _ban_write_exc
+                        )
+                    sys.exit(2)
                 # [wave-63] Periodic partial-output flush (crash/timeout
                 # salvage). GIL-safe: this is the single writer thread — the
                 # worker threads only mutate their own future-local item.

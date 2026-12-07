@@ -83,6 +83,30 @@ STEALTH_METHOD_PREFIXES: tuple[str, ...] = ("uc_chrome", "cloak", "uc_")
 # this prefix (context.py T3.6 documents the same exclusion).
 FINGERPRINT_METHOD_PREFIXES: tuple[str, ...] = ("fingerprint",)
 
+# ── [wave-93] Fail-fast ban circuit breaker (cascade sentinel) ───────────────
+#
+# When a generated scraper aborts its own crawl after N consecutive bans
+# (src/ban_guard.BanBreaker, plan §2a), it writes metadata.banned_abort into
+# the output artifact and exits 2. The testing cascade needs a DETERMINISTIC
+# consumer for that exit: run_scraper (both lanes), route_after_testing's
+# pre-read + classify arm, and run_execution's production record all key on
+# the token below. Wording constraint [C10]: it must NEVER contain
+# "timeout"/"exceeded"/launch/selector/traceback vocabulary so no earlier
+# failure class can steal it — and it is deliberately placed at the TOP of
+# classify_test_failure because "blocked" (a real word in the token) is also
+# matched by _BLOCKED_RE further down.
+BAN_ABORT_SENTINEL: str = "BAN-ABORT:"
+
+
+def ban_abort_token(n: int, last_url: str = "") -> str:
+    """Deterministic sentinel for a ban-breaker abort, e.g.
+    ``"BAN-ABORT: blocked after 5 consecutive bans (last=https://...)"``."""
+    return (
+        f"BAN-ABORT: blocked after {int(n)} consecutive bans "
+        f"(last={last_url or ''})"
+    )
+
+
 NAV_INPUT_MODES: frozenset[str] = frozenset({"navigation", "list_page", "search_term"})
 # Matches _select_template_file's api family (graph.py) — "api" / "internal_api".
 API_STRATEGIES: frozenset[str] = frozenset({"api", "internal_api"})

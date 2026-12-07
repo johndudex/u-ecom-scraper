@@ -21,6 +21,45 @@ from .browser_http import post_scrape_with_retry
 
 logger = logging.getLogger(__name__)
 
+
+def _ban_abort_token_from_content(content: str) -> str:
+    """[wave-93 B5] Sentinel token for a ban-breaker abort, read from an
+    output JSON string's ``metadata.banned_abort``.
+
+    The scraper exits 2 cleanly with a partial artifact; this is what makes
+    the exit VISIBLE to the tester LLM and (via its report) to the cascade's
+    deterministic classifier — without it the run reads as a vague low-count
+    FAIL and burns writer windows on code that is not wrong. Exception-safe:
+    absent/malformed metadata yields "" (byte-identical tool result).
+    """
+    if not content:
+        return ""
+    try:
+        data = json.loads(content)
+        meta = (data.get("metadata") or {}) if isinstance(data, dict) else {}
+        ba = meta.get("banned_abort") if isinstance(meta, dict) else None
+        if not isinstance(ba, dict):
+            return ""
+        from agents.constants import ban_abort_token
+
+        return ban_abort_token(
+            int(ba.get("consecutive_bans") or 0), str(ba.get("last_url") or "")
+        )
+    except Exception:
+        return ""
+
+
+def _ban_abort_token_from_file(path: str) -> str:
+    """[wave-93 B5] Same contract as ``_ban_abort_token_from_content`` for a
+    locally-run draft's persisted output file (http lane). Never raises."""
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return _ban_abort_token_from_content(fh.read())
+    except Exception:
+        return ""
+
 MAX_OUTPUT_CHARS = 10000
 DEFAULT_TIMEOUT = 120
 
@@ -885,6 +924,13 @@ def get_shell_tools(
                     output += f"\n{_scope_note}"
                 if _seed_note:
                     output += f"\n[{_seed_note}]"
+                # [wave-93 B5] The draft aborted its own crawl after N
+                # consecutive bans (clean exit 2 + partial artifact). Surface
+                # the sentinel so the tester's report can carry it and the
+                # cascade's classifier sees a strategy verdict, not a code bug.
+                _ban_token = _ban_abort_token_from_content(_output_content)
+                if _ban_token:
+                    output += f"\n{_ban_token}"
                 return output
             except httpx.ConnectError:
                 return f"Error: browser_service ({_get_browser_service_url()}) is unreachable"
@@ -951,6 +997,12 @@ def get_shell_tools(
                     _out += f"\n{_scope_note}"
                 if _seed_note:
                     _out += f"\n[{_seed_note}]"
+                # [wave-93 B5] Ban-breaker abort on the local lane: same
+                # sentinel surface as the browser lane, read from the output
+                # file the draft just wrote next to itself.
+                _ban_token = _ban_abort_token_from_file(_out_path)
+                if _ban_token:
+                    _out += f"\n{_ban_token}"
                 return _out
             except subprocess.TimeoutExpired as exc:
                 # [wave-73 fix-3] The captured output IS the hang forensics —

@@ -23,7 +23,7 @@ from langchain_core.runnables import RunnableConfig
 from src.field_mapping import union_output_fields
 from src.listing_discovery import CHECKPOINT_FILENAME, CHECKPOINT_REUSE_ENV
 
-from ..constants import STEALTH_METHOD_PREFIXES
+from ..constants import STEALTH_METHOD_PREFIXES, ban_abort_token
 from ..state import ScrapeState
 
 logger = logging.getLogger(__name__)
@@ -2442,14 +2442,34 @@ def _run_in_process(
             _salvage = _inprocess_partial_harvest(
                 workspace_folder, site_folder, start, job_id, why="crash"
             )
+            # [wave-93 B4] Ban-breaker abort (clean rc=2 + partial artifact):
+            # stamp the sentinel into the persisted execution record so the
+            # production row names the measured wall, not a vague crash.
             if _salvage:
                 _salvage["error_message"] = (
                     f"Scraper exited with code {returncode}. {stderr[-4000:]}"
                 )
+                _ban_token = _banned_abort_stamp_token(
+                    _salvage.get("output_file") or ""
+                )
+                if _ban_token:
+                    logger.error(
+                        "run_execution: BAN-ABORT — %s", _ban_token,
+                    )
+                    _salvage["error_message"] += f"\n{_ban_token}"
                 return _salvage
+            _ban_token = _banned_abort_stamp_token(
+                _find_newest_output(
+                    workspace_folder, site_folder, slug=None, mtime_floor=start
+                )
+            )
+            _ban_suffix = f"\n{_ban_token}" if _ban_token else ""
             return {
                 "execution_status": "FAILED",
-                "error_message": f"Scraper exited with code {returncode}. {stderr[-4000:]}",
+                "error_message": (
+                    f"Scraper exited with code {returncode}. {stderr[-4000:]}"
+                    f"{_ban_suffix}"
+                ),
             }
 
         _slug = os.path.basename(site_folder.rstrip("/")) if site_folder else None
@@ -3933,6 +3953,30 @@ def _find_newest_output(
     scored = [(mtime, _substantive_item_count(path), path) for mtime, path in candidates]
     scored.sort(key=lambda t: (t[1], t[0]), reverse=True)
     return scored[0][2]
+
+
+def _banned_abort_stamp_token(output_path: str) -> str:
+    """[wave-93 B4] Sentinel token when a persisted output carries
+    ``metadata.banned_abort`` (the breaker's partial artifact), else "".
+
+    Production-record honesty: a clean ``sys.exit(2)`` with partial rows must
+    not read as a vague crash — the execution record names the measured wall.
+    Exception-safe by contract.
+    """
+    if not output_path or not os.path.isfile(output_path):
+        return ""
+    try:
+        with open(output_path, encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        meta = (data.get("metadata") or {}) if isinstance(data, dict) else {}
+        ba = meta.get("banned_abort") if isinstance(meta, dict) else None
+        if not isinstance(ba, dict):
+            return ""
+        return ban_abort_token(
+            int(ba.get("consecutive_bans") or 0), str(ba.get("last_url") or "")
+        )
+    except Exception:
+        return ""
 
 
 def _inprocess_partial_harvest(

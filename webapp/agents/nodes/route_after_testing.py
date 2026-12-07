@@ -7,6 +7,7 @@ import logging
 import re
 
 from ..constants import (
+    BAN_ABORT_SENTINEL,
     DEAD_STATUS_CODES,
     FINAL_RETRY_SENTINEL,
     FINGERPRINT_METHOD_PREFIXES,
@@ -14,10 +15,85 @@ from ..constants import (
     MAX_TEST_RETRIES,
     SOFT_404_MARKERS,
     STEALTH_METHOD_PREFIXES,
+    ban_abort_token,
 )
 from ..state import ScrapeState
 
 logger = logging.getLogger(__name__)
+
+
+# ── [wave-93 B5] Fail-fast ban-abort transport ─────────────────────────────
+
+
+def _carries_ban_abort(report, reason: str = "") -> bool:
+    """True when the verdict evidence carries the ban-abort sentinel.
+
+    Reads the same crash channels ``classify_test_failure`` reads (top-level
+    ``crash_error`` + nested ``script_checks.crash_error``) plus the verdict
+    reason. Deterministic — no LLM reliance.
+    """
+    if BAN_ABORT_SENTINEL in (reason or ""):
+        return True
+    if isinstance(report, dict):
+        if BAN_ABORT_SENTINEL in (report.get("crash_error") or ""):
+            return True
+        _sc = report.get("script_checks")
+        if isinstance(_sc, dict) and BAN_ABORT_SENTINEL in (
+            _sc.get("crash_error") or ""
+        ):
+            return True
+    return False
+
+
+def _inject_ban_abort_token(report, state, root: str | None = None) -> None:
+    """[B5-belt] Deterministic pre-read BEFORE the classify call.
+
+    The tester LLM may drop the sentinel ``run_scraper`` appended to its tool
+    result. When the report's crash channels lack it, read the persisted
+    workspace output directly (the ``_find_newest_output`` ground-truth
+    precedent) and inject the token into ``report["crash_error"]`` when its
+    metadata carries ``banned_abort`` — guaranteeing the strategy verdict
+    even if the tester was silent. Exception-safe: any read failure leaves
+    the report byte-identical.
+    """
+    if _carries_ban_abort(report):
+        return
+    if not isinstance(report, dict):
+        return
+    slug = str((state or {}).get("site_slug") or "").strip()
+    if not slug:
+        return
+    try:
+        import json as _json
+        import os as _os
+
+        from .run_execution import _find_newest_output
+
+        base = root if root is not None else _os.environ.get("PROJECT_ROOT", "/app")
+        path = _find_newest_output(
+            _os.path.join(base, "workspace", slug),
+            _os.path.join(base, "scrapers", slug),
+            slug=slug,
+        )
+        if not path or not _os.path.isfile(path):
+            return
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            data = _json.load(fh)
+        meta = (data.get("metadata") or {}) if isinstance(data, dict) else {}
+        ba = meta.get("banned_abort") if isinstance(meta, dict) else None
+        if not isinstance(ba, dict):
+            return
+        token = ban_abort_token(
+            int(ba.get("consecutive_bans") or 0), str(ba.get("last_url") or "")
+        )
+        crash = report.get("crash_error") or ""
+        report["crash_error"] = ((crash + "\n") if crash else "") + token
+        logger.warning(
+            "route_after_testing: injected ban-abort sentinel from persisted "
+            "output %s — %s", path, token,
+        )
+    except Exception as exc:
+        logger.debug("ban-abort pre-read skipped: %s", exc)
 
 # Strategies where "0 items extracted" means ACCESS failed (the strategy can't
 # reach the content) — switch strategy, don't retry the same one.
@@ -524,6 +600,19 @@ def classify_test_failure(
         _sc = report.get("script_checks")
         if isinstance(_sc, dict):
             crash = _sc.get("crash_error") or _sc.get("error_message") or ""
+    # [wave-93 B5/C10] Fail-fast ban abort: the draft measured N consecutive
+    # bans and exited 2 with a partial artifact. This is a STRATEGY verdict
+    # (same family as navigate_throttled/all_tiers_blocked) — NOT a code bug,
+    # NOT a refine, NOT a retest. TOP placement is load-bearing: "blocked"
+    # appears in the sentinel text, so any lower placement lets _BLOCKED_RE
+    # (zero-item-blocked arm) or an LLM "scraper got blocked" remediation
+    # steal the verdict; the launch/selector/429 arms below would likewise
+    # misread it.
+    if BAN_ABORT_SENTINEL in crash:
+        return (
+            "strategy",
+            f"banned_abort — site blocked the transport mid-crawl ({crash[:120]})",
+        )
     items = _extracted_item_count(report or {})
     is_absent_draft = bool(_ABSENT_DRAFT_RE.search(crash))
     is_timeout = bool(_TIMEOUT_RE.search(crash))
@@ -3519,6 +3608,10 @@ def route_after_testing(state: ScrapeState) -> str:
     # recorded into state.strategies_tried by _decide_strategy (the router
     # can't update state), so scraper_analyzer picks a DIFFERENT strategy.
     _strategy = (state.get("scraper_analysis") or {}).get("strategy", "")
+    # [wave-93 B5-belt] The tester LLM may have dropped the sentinel run_scraper
+    # appended — read the persisted workspace output BEFORE classifying so the
+    # ban verdict survives regardless of what the tester wrote.
+    _inject_ban_abort_token(report, state)
     _action, _reason = classify_test_failure(report, _strategy, state)
     # Anti-bot guard: for anti-bot sites, playwright+cloak is the ONLY viable
     # strategy (http/api are blocked too), so switching away is futile — a 0-item
@@ -3537,12 +3630,16 @@ def route_after_testing(state: ScrapeState) -> str:
         or (isinstance(_ab, dict) and _ab.get("detected"))
         or str(_meth).startswith(STEALTH_METHOD_PREFIXES)
     )
-    if _action == "strategy" and _anti_bot and _strategy in ("playwright", "stealth_browser", "seleniumbase_uc", "http_navigation", "") and not _cov_reason:
+    if _action == "strategy" and _anti_bot and _strategy in ("playwright", "stealth_browser", "seleniumbase_uc", "http_navigation", "") and not _cov_reason and not _carries_ban_abort(report, _reason):
         # Coverage failures are exempt from the anti-bot downgrade: a coverage gap
         # (gave-up / partial iteration) is a discovery-mechanics problem, not a
         # cloak problem — downgrading to "scraper" would swallow the switch and
         # silently rubber-stamp the under-coverage. (Only non-coverage strategy
         # failures on anti-bot sites get downgraded, as before.)
+        # [wave-93 C11] Ban-abort verdicts are exempt too: a measured mid-crawl
+        # block on the CURRENT transport is exactly the evidence a strategy
+        # ladder needs — a flipped (anti-bot) yeti-class job must not eat the
+        # verdict as a code-fix.
         # [W26-8/prod-420] the downgrade must not rewrite the reason to blame
         # the bot wall when the tester's own remediation.target says the draft
         # is at fault — 420/419's cascade rows said "anti-bot site" for what
