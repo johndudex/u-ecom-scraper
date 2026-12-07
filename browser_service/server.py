@@ -1932,7 +1932,13 @@ class SingleProbeRequest(BaseModel):
             "(uc_chrome_* are accepted as deprecated aliases for cloak_*.)"
         )
     )
-    timeout: int = Field(default=60, ge=10, le=120)
+    # [wave-93] le 120 -> 300 (matching ProbeRequest): the django uc-step
+    # floor sends payload timeout 300 (SCRAPER_PROBE_UC_STEP_TIMEOUT_S) and
+    # a le=120 cap rejected it with 422 BEFORE any fetch — caught by the
+    # live yeti E2E (both critique rounds verified the /probe model only).
+    # The sustained-uc caller walls derive from this payload
+    # (_run_with_sustain_budget(request.timeout) + deadline +30).
+    timeout: int = Field(default=60, ge=10, le=300)
     country: Optional[str] = Field(default=None)
 
 

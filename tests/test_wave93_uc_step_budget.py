@@ -504,3 +504,48 @@ class TestUcSustainUnderRaisedBudget:
         assert len(_FakeSB.instances) == out["sustained_fetches"], (
             "one session per recorded fetch"
         )
+
+
+class TestProbeSingleServerModelCeiling:
+    """[wave-93 E2E-caught] /probe-single's SingleProbeRequest caps timeout at
+    le=120 — the raised uc payload (300) is a 422 BEFORE any fetch. The
+    round-1 wall map verified ProbeRequest (the /probe model, le=300) but
+    missed this sibling model. The two models must agree: a uc-shaped payload
+    the django floor sends must be ACCEPTABLE to the server model. Source pin
+    (browser_service/server.py cannot be imported in the django test env —
+    fastapi lives only in the browser_service image)."""
+
+    def _single_probe_request_timeout_field(self, src: str) -> str:
+        import ast as _ast
+
+        tree = _ast.parse(src)
+        for node in _ast.walk(tree):
+            if (
+                isinstance(node, _ast.ClassDef)
+                and node.name == "SingleProbeRequest"
+            ):
+                for stmt in node.body:
+                    if (
+                        isinstance(stmt, _ast.AnnAssign)
+                        and getattr(stmt.target, "id", "") == "timeout"
+                    ):
+                        return _ast.unparse(stmt)
+        raise AssertionError("SingleProbeRequest.timeout field not found")
+
+    def test_single_probe_request_accepts_uc_payload_ceiling(self):
+        import pathlib
+
+        src = pathlib.Path(
+            pathlib.Path(__file__).resolve().parent.parent
+            / "browser_service"
+            / "server.py"
+        ).read_text(encoding="utf-8")
+        field = self._single_probe_request_timeout_field(src)
+        assert "le=120" not in field, (
+            "RED [E2E-caught]: SingleProbeRequest.timeout still caps at 120 — "
+            f"the raised uc payload (300) is a 422 before any fetch; got: {field}"
+        )
+        assert "le=300" in field, (
+            "the uc payload ceiling (300, matching ProbeRequest) must be "
+            f"legal on /probe-single too; got: {field}"
+        )
