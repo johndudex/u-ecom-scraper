@@ -183,6 +183,26 @@ def _parse_archive(data: bytes) -> list[dict]:
 
 @pytest.mark.django_db
 class TestArchiveScope:
+    def test_fm_seam_resolves_src_artifacts(self):
+        # [wave-94 G7, critique R2 B-MAIN] The FM seam must resolve at
+        # runtime WITHOUT mocking ret._fm_write/_fm_read: retention.py used
+        # to import `from artifacts import write/read`, but the module
+        # lives at src/artifacts.py and no container has /app/src on
+        # sys.path (Dockerfile pins PYTHONPATH=/app "for the `from src...`
+        # imports") — every _archive_thread died at ModuleNotFoundError,
+        # was caught as jobs_failed, and the job purged UNARCHIVED (D1's
+        # insurance never fired). Mock the INNER module functions (never
+        # the ret seam) so the real import line is what is exercised.
+        # No network, no FM state touched.
+        from src import artifacts as fm
+
+        with mock.patch.object(fm, "write", return_value=5) as w, \
+                mock.patch.object(fm, "read", return_value=b"archived") as r:
+            assert ret._fm_write("checkpoints/probe.ndjson.gz", b"data") == 5
+            assert ret._fm_read("checkpoints/probe.ndjson.gz") == b"archived"
+        assert w.call_count == 1
+        assert r.call_count == 1
+
     def test_failed_job_archived_before_delete(self, checkpoint_tables):
         job = _seed_job("failed", OLD)
         _seed_checkpoints(job.id)

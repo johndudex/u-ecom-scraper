@@ -160,13 +160,21 @@ def _archive_cap_bytes() -> int:
 
 
 def _fm_write(key: str, data: bytes) -> int:
-    from artifacts import write
+    # [wave-94 G7] `from artifacts import write` was unresolvable in every
+    # deployment container (module lives at src/artifacts.py; PYTHONPATH is
+    # /app, not /app/src — Dockerfile:36 pins it "for the `from src...`
+    # imports"), so every _archive_thread died at ModuleNotFoundError, was
+    # counted archives.jobs_failed, and the job purged UNARCHIVED — the D1
+    # archive insurance never fired once. Aligned to the codebase-wide
+    # `from src...` convention; guarded by the unmocked seam-resolution
+    # test (test_fm_seam_resolves_src_artifacts).
+    from src.artifacts import write
 
     return write(key, data)
 
 
 def _fm_read(key: str) -> bytes:
-    from artifacts import read
+    from src.artifacts import read
 
     return read(key)
 
