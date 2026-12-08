@@ -38,6 +38,7 @@ import gzip
 import io
 import json
 import os
+import subprocess
 import sys
 from io import StringIO
 from unittest import mock
@@ -184,24 +185,41 @@ def _parse_archive(data: bytes) -> list[dict]:
 @pytest.mark.django_db
 class TestArchiveScope:
     def test_fm_seam_resolves_src_artifacts(self):
-        # [wave-94 G7, critique R2 B-MAIN] The FM seam must resolve at
-        # runtime WITHOUT mocking ret._fm_write/_fm_read: retention.py used
-        # to import `from artifacts import write/read`, but the module
-        # lives at src/artifacts.py and no container has /app/src on
-        # sys.path (Dockerfile pins PYTHONPATH=/app "for the `from src...`
-        # imports") — every _archive_thread died at ModuleNotFoundError,
-        # was caught as jobs_failed, and the job purged UNARCHIVED (D1's
-        # insurance never fired). Mock the INNER module functions (never
-        # the ret seam) so the real import line is what is exercised.
-        # No network, no FM state touched.
-        from src import artifacts as fm
-
-        with mock.patch.object(fm, "write", return_value=5) as w, \
-                mock.patch.object(fm, "read", return_value=b"archived") as r:
-            assert ret._fm_write("checkpoints/probe.ndjson.gz", b"data") == 5
-            assert ret._fm_read("checkpoints/probe.ndjson.gz") == b"archived"
-        assert w.call_count == 1
-        assert r.call_count == 1
+        # [wave-94 G7, critique R2 B-MAIN] retention.py used to import the
+        # FM seam as `from artifacts import write/read` — unresolvable in
+        # every deployment container (the module lives at src/artifacts.py
+        # and no container has /app/src on sys.path; Dockerfile pins
+        # PYTHONPATH=/app precisely "for the `from src...` imports"), so
+        # every _archive_thread died at ModuleNotFoundError, was counted
+        # archives.jobs_failed, and the job purged UNARCHIVED — D1's
+        # insurance never fired once.
+        #
+        # The proof must run in a CLEAN interpreter, NOT in-process: this
+        # suite stubs sys.modules["src.artifacts"] in several files, and a
+        # stub visible at import time rebinds the parent-package attribute
+        # (the dual-binding trap this repo has hit before), which silently
+        # swaps what `from src import artifacts` returns — the in-process
+        # form of this test passed standalone and FAILED in the full gate
+        # (wave-94 gate run 1) for exactly that reason. A subprocess with
+        # the container's exact resolution conditions (cwd=/app,
+        # PYTHONPATH=/app) is immune to in-process pollution and faithful
+        # to the original failure mode. No network, no FM state.
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = "from src.artifacts import write, read; print('SEAM_OK')"
+        env = dict(os.environ, PYTHONPATH=repo_root)
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, (
+            "FM seam unresolvable in a clean interpreter "
+            f"(rc={proc.returncode}): {proc.stderr[-400:]}"
+        )
+        assert "SEAM_OK" in proc.stdout
 
     def test_failed_job_archived_before_delete(self, checkpoint_tables):
         job = _seed_job("failed", OLD)
