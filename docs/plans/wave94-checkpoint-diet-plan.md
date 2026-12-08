@@ -550,3 +550,92 @@ status` at commit time, stop — scope creep.
 5. §5 live E2E (pre-dry-run recorded FIRST; synchronous in django only).
 6. §7 fresh full gate (orchestrator's detached recipe).
 7. Commit 4 (evidence appendix).
+
+---
+
+## 10. Evidence appendix (filled by the orchestrator, 2026-12-08)
+
+### 10.1 Critique verdicts
+- ROUND 1 (adversarial, 9 surfaces): **REVISE** — zero code blockers;
+  amendments A1 (§6.5 premise corrected: UI cancel stamps completed_at via
+  wave-55 H10 views.py:510, API writers.py:471; created_at fallback =
+  legacy pre-H10 rows), A2 (E2E archives + step-4 [:5]-truncation
+  weakening), A3 (gate judged by PYTEST_EXIT, not a predicted count).
+  Shipped diet confirmed sound (thread-id, selectors, idempotency, kill
+  switches, zero-readers strengthened by H2-guard + terminal post_save
+  approval auto-close verification).
+- ROUND 2 (amendment verification + fresh angles): **REVISE** — A1-A3
+  verified correct; **B-MAIN (blocking, fix-first adopted)**: the
+  FM-archive arm was DEAD CODE in every container
+  (`from artifacts import` unresolvable; PYTHONPATH=/app per
+  Dockerfile:36-37 + railway-migration.md; orchestrator re-verified all
+  legs incl. import failures in django AND celery-events, FM volume with
+  no checkpoints/ dir ever, codebase `from src...` convention). Fixed in
+  a0882ab. A5 nits applied. B1 (FM PUTs inside per-batch atomic) recorded
+  as design note §3-7. B5: handback math must use row-89 MEASURED numbers
+  (~12MB/job reclaimed, not the 98MB estimate; steady-state ~flat volume
+  under the 8GiB reclaim floor).
+
+### 10.2 TDD
+- §4.2 seam test: **RED** on the unfixed tree (ModuleNotFoundError: No
+  module named 'artifacts' at scraper/retention.py:163 — the real import
+  line, unmocked) -> 2-line fix -> **GREEN** (a0882ab).
+- §4.1 idempotency pin: straight GREEN as argued (behavior pin on shipped
+  83780ba; double-purge, exact 3/1/0 counters) (aee48e3).
+- File-scoped: test_retention_archive.py 35P; test_wave35_retention.py 14P.
+
+### 10.3 Live E2E (full evidence: scratch/wave94_guardian/e2e.md)
+- PRE-dry-run verbatim: 162 expired / 6,739 purge threads; 126 diet jobs /
+  2,516 diet parent rows.
+- Seed: fake completed pk784 (2d old) + fake running pk785 (grace-now),
+  real-schema trio (3 rows each); sanity dry-run 127 diet jobs (+1 exact).
+- LIVE run 1 (synchronous, django container): DIET ran=True,
+  **jobs_dieted=127 (EXACT), checkpoint_rows_deleted=14,317**; PURGED 162
+  jobs / 34,220 trio rows; SL 17,859 / TCL 6,165 / STEP 584 (ALL EXACT
+  dry-run matches); ARCHIVES jobs_archived=4 / bytes=5,690,126 /
+  jobs_failed=0 / over_cap=6; SESSIONS 43,885; MCP ping 56; RECLAIM
+  skipped 'jobs_active:[612, 629, 705, 706, 785]' (quiet-coast, running
+  fake visible, NO VACUUM FULL); DBSIZE 12,727,647,255.
+- Asserts: fake-completed trio 0 / fake-running trio 3 / both job rows
+  alive. FM: 11 archive keys exist where ZERO existed pre-fix (tiny 7 +
+  big 4; big-4 sum == report bytes to the byte).
+- MICRO-RUN (controlled, 1 fake failed job): counter<->disk EXACT
+  (1 archived / 246B key present on FM).
+- LIVE run 2 (idempotency): **jobs_dieted=127 (scan metric re-counts, as
+  pinned), checkpoint_rows_deleted=0**, archives 0/0/0/0, PURGED trio 0,
+  reclaim still skipped, no error.
+- Cleanup: residue zeros across all 3 tables for both fake threads; fake
+  job rows gone.
+
+### 10.4 Full gate
+- RUN 1: **PYTEST_EXIT=1** — 1 failed / 7151 passed / 2 skipped / 1
+  xfailed (38:43). Sole failure = the new seam test (in-process form
+  vulnerable to the suite's own sys.modules["src.artifacts"] stubs — the
+  dual-binding parent-attribute trap). 5b5e129 moved the proof to a
+  subprocess (cwd=/app, PYTHONPATH=/app): passes standalone AND under a
+  deliberately-leaked fake stub (reproducer validated).
+- RUN 2: **PYTEST_EXIT=0 — 7152 passed / 2 skipped / 1 xfailed (28:51).**
+  (tail -45 recipe for triage.)
+
+### 10.5 Findings carried to the handback (not fixed this wave)
+- G6 sharpened: the local nightly purge has been dark since ~Nov 17
+  (events-pool); TONIGHT the 03:17-UTC beat send finally executed there
+  and was **OOM-killed mid-archive-stream** (events memory.events
+  oom_kill 4 -> 5 during the E2E window) — its FM keys persist across the
+  rollback, its report never printed, and my concurrent django run blocked
+  on its row locks ~15 min. PROD-RISK: `_archive_thread` buffers the
+  whole raw trio in RAM (io.BytesIO; 200MB cap -> ~200-400MB RSS peak) —
+  any memory-tight events pool dies silently mid-archive. Candidate
+  follow-up: stream+gzip incrementally or raise events-pool headroom.
+- §6.5 wording nit fixed in this appendix's commit (step-2 sanity "+3"
+  was a leftover error: diet_checkpoint_threads counts parent-table rows
+  of diet-eligible jobs only, so +1 per newly-eligible fake is exact).
+
+### 10.6 Commits (branch wave-87-perm-simplification; NOTHING pushed)
+1. `1a807aa` docs(wave94): plan doc.
+2. `a0882ab` fix(wave94): FM-archive arm dead-code import fix + unmocked
+   seam regression test.
+3. `aee48e3` test(wave94): diet idempotent re-run pin.
+4. `5b5e129` test(wave94): seam proof moved to a clean interpreter
+   (full-gate pollution fix).
+5. THIS commit: evidence appendix.
