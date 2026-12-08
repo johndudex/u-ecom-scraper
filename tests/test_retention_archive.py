@@ -714,6 +714,38 @@ class TestCheckpointDiet:
         assert dj_settings.RETENTION_DIET_ENABLED is True
         assert dj_settings.RETENTION_DIET_GRACE_HOURS == 24
 
+    def test_diet_rerun_is_idempotent(self, checkpoint_tables):
+        # [wave-94 G3] Re-runs re-select the same stale jobs (nothing marks
+        # a job "dieted") and must be a no-op: 0 rows deleted, no error,
+        # state unchanged. The jobs_dieted counter RE-COUNTS stale jobs
+        # nightly by design — a scan metric ("jobs matching the selector,
+        # processed this run"); the accurate damage metric is
+        # checkpoint_rows_deleted (plan §6.1 — PINNED, not changed).
+        job = _seed_done_job(
+            "completed", timezone.now() - timezone.timedelta(days=2)
+        )
+        _seed_checkpoints(job.pk)
+
+        first = self._purge()
+        assert first["diet"]["ran"] is True
+        assert first["diet"]["checkpoint_rows_deleted"] == 3
+        assert _thread_rows(ret._thread_id(job.pk)) == 0
+
+        second = self._purge()
+        diet = second["diet"]
+        assert diet["ran"] is True
+        assert diet["skipped"] is None
+        assert diet["jobs_dieted"] == 1, (
+            "stale jobs re-match the selector nightly — documented scan metric"
+        )
+        assert diet["checkpoint_rows_deleted"] == 0, (
+            "already dieted: nothing left to delete"
+        )
+        assert _thread_rows(ret._thread_id(job.pk)) == 0
+        assert models.ScrapeJob.objects.filter(pk=job.pk).exists(), (
+            "job row still survives repeat diets"
+        )
+
     def test_diet_runs_before_reclaim(self, checkpoint_tables):
         order: list[str] = []
 
