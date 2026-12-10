@@ -203,7 +203,13 @@ class TestPurgeSemantics:
             pk__in=[old_failed.pk, old_cancelled.pk, old_completed.pk]
         ).count() == 3
 
+    @override_settings(RETENTION_RECLAIM_MAX_WAIT_MINUTES=-1)
     def test_parked_and_resumable_statuses_never_purged(self, checkpoint_tables):
+        # [wave-95] seeds pending/running/waiting_approval (wait-trigger
+        # blockers) and calls the LIVE purge whose reclaim tail would
+        # otherwise poll under the new default dial — strict dial = zero
+        # wait, byte-identical to this test's pre-wave-95 behavior. The
+        # zero-purge assertions are untouched.
         parked = [
             _seed_job(status, OLD)
             for status in (

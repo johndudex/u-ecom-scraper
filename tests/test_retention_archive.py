@@ -40,6 +40,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from io import StringIO
 from unittest import mock
 
@@ -308,9 +309,513 @@ class TestArchiveScope:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# P3: size trend in reports + completed window
+# [wave-95 item 3] FM-archive streaming: bounded RAM via a disk stage file
 # ═══════════════════════════════════════════════════════════════════════════
 
+
+@pytest.mark.django_db
+class TestWave95Streaming:
+    """[wave-95 item 3] ``_archive_thread`` streams NDJSON+gzip onto a DISK
+    stage file instead of buffering the full raw payload in a BytesIO (the
+    ~2x-raw peak that OOM-killed the 512 MiB celery-events container —
+    wave-94 kill #5). The decompressed payload stays byte-identical; only
+    the staging changes."""
+
+    def test_archive_stage_is_disk_backed(self, checkpoint_tables):
+        job = _seed_job("failed", OLD)
+        _seed_checkpoints(job.id)
+        captured: dict = {}
+        real_gzipfile = gzip.GzipFile
+
+        def _recording_gzipfile(*args, **kwargs):
+            fileobj = kwargs.get("fileobj")
+            captured["fileobj"] = fileobj
+            name = getattr(fileobj, "name", None)
+            captured["name"] = name
+            captured["existed_at_call"] = bool(name) and os.path.exists(name)
+            return real_gzipfile(*args, **kwargs)
+
+        with (
+            mock.patch.object(ret, "_fm_write", return_value=1),
+            mock.patch("gzip.GzipFile", side_effect=_recording_gzipfile),
+        ):
+            res = ret._archive_thread(ret._thread_id(job.id), ret._archive_cap_bytes())
+
+        assert res["archived"] is True
+        assert "fileobj" in captured, (
+            "the archiver must construct gzip.GzipFile over a file object"
+        )
+        assert not isinstance(captured["fileobj"], io.BytesIO), (
+            "stage must be disk-backed, not the ~2x-raw BytesIO buffer"
+        )
+        assert captured["name"] and captured["existed_at_call"], (
+            "stage file must exist on disk when GzipFile opens it, got "
+            f"{captured.get('name')!r}"
+        )
+
+    def test_archive_roundtrip_through_staged_stream(self, checkpoint_tables):
+        # 512 KB of RANDOM bytes (worst-case entropy for the hex tag) plus a
+        # multibyte-UTF-8 checkpoint payload. The purge window stays wide
+        # (30 d) and the seed at 10 d sits inside it, so the PURGE arm never
+        # touches the seed trio — the streaming asserts are isolated from
+        # purge deletion and the archive is produced by a direct
+        # _archive_thread call (R2-8).
+        blob = os.urandom(512 * 1024)
+        multibyte = "héllø-wörld-日本語"
+        job = _seed_job("failed", timezone.now() - timezone.timedelta(days=10))
+        thread = ret._thread_id(job.id)
+        _seed_checkpoints(job.id)  # guarantees all three tables contribute rows
+        with connection.cursor() as cur:
+            cur.execute(
+                "INSERT INTO checkpoint_blobs (thread_id, channel, version,"
+                " type, blob) VALUES (%s, %s, %s, %s, %s)",
+                [thread, "state", "v-random", "json", psycopg_binary(blob)],
+            )
+            cur.execute(
+                "INSERT INTO checkpoints (thread_id, checkpoint_id,"
+                " checkpoint, metadata) VALUES (%s, %s, %s, %s)",
+                [thread, "cp-mb", multibyte, None],
+            )
+        writes: list[tuple[str, bytes]] = []
+        with mock.patch.object(
+            ret, "_fm_write", side_effect=lambda k, d: writes.append((k, d)) or len(d)
+        ):
+            res = ret._archive_thread(thread, ret._archive_cap_bytes())
+
+        assert res["archived"] is True
+        rows = _parse_archive(writes[0][1])
+        assert {r["table"] for r in rows} == set(ret._CHECKPOINT_TABLES), (
+            "all three tables present in the streamed archive"
+        )
+        blob_row = next(
+            r
+            for r in rows
+            if r["table"] == "checkpoint_blobs" and r["row"]["version"] == "v-random"
+        )
+        assert bytes.fromhex(blob_row["row"]["blob"]["__b64__"]) == blob, (
+            "random bytea round-trips exactly through the CRC-framed stream"
+        )
+        cp_row = next(
+            r
+            for r in rows
+            if r["table"] == "checkpoints" and r["row"]["checkpoint_id"] == "cp-mb"
+        )
+        assert cp_row["row"]["checkpoint"] == multibyte, (
+            "multibyte UTF-8 intact through the streamed gzip"
+        )
+
+    def test_staged_bound_skips_over_cap(self, checkpoint_tables):
+        # ~3 MB of RANDOM blob: raw line bytes (~6 MB hex) sit far under the
+        # 200 MB raw cap, but hex-of-random caps DEFLATE at ~2x of raw, so
+        # the compressed stage exceeds the 1 MB staged bound → over_cap, the
+        # SAME skip reason the raw cap uses → the purge's own disposition
+        # (delete unarchived) applies.
+        blob = os.urandom(3 * 1024 * 1024)
+        job = _seed_job("failed", OLD)
+        thread = ret._thread_id(job.id)
+        with connection.cursor() as cur:
+            cur.execute(
+                "INSERT INTO checkpoint_blobs (thread_id, channel, version,"
+                " type, blob) VALUES (%s, %s, %s, %s, %s)",
+                [thread, "state", "v-big", "json", psycopg_binary(blob)],
+            )
+        writes: list[tuple[str, bytes]] = []
+        seen_dirs: list[str] = []
+        real_tmpdir = tempfile.TemporaryDirectory
+
+        def _recording_tmpdir(*args, **kwargs):
+            d = real_tmpdir(*args, **kwargs)
+            seen_dirs.append(d.name)
+            return d
+
+        with (
+            mock.patch.object(
+                ret,
+                "_fm_write",
+                side_effect=lambda k, d: writes.append((k, d)) or len(d),
+            ),
+            mock.patch("tempfile.TemporaryDirectory", side_effect=_recording_tmpdir),
+            override_settings(RETENTION_ARCHIVE_STAGE_MAX_MB=1),
+        ):
+            report = ret.purge_retention(days_failed=7, days_completed=90)
+
+        assert report["archives"]["jobs_skipped_over_cap"] == 1
+        assert writes == [], "nothing uploaded past the staged bound"
+        assert report["jobs_purged"] == 1, "bound skips the ARCHIVE, not the purge"
+        assert _thread_rows(thread) == 0, "job still purged (unarchived)"
+        for d in seen_dirs:
+            assert not os.path.exists(d), (
+                "staged temp directory cleaned up on the over_cap abort"
+            )
+
+    def test_archive_thread_result_dict_keys_frozen(self, checkpoint_tables):
+        job = _seed_job("failed", timezone.now() - timezone.timedelta(days=10))
+        _seed_checkpoints(job.id)
+        with mock.patch.object(ret, "_fm_write", return_value=1):
+            res = ret._archive_thread(ret._thread_id(job.id), ret._archive_cap_bytes())
+        assert set(res.keys()) == {"archived", "bytes", "rows", "skipped", "error"}, (
+            "result shape is contract for both purge and diet callers"
+        )
+
+    def test_archive_thread_empty_thread_makes_no_fm_call(self, checkpoint_tables):
+        # [wave-95 regression pin — CAUGHT BY E2E, not by the unit suite]
+        # the nightly re-purge re-processes stale expired jobs whose trios
+        # are long gone; the empty guard (pre-wave-95 :235-237 semantics,
+        # kept by plan item 3 point 6) must return BEFORE any FM call —
+        # an empty archive would OVERWRITE the job's real D1 archive on
+        # File-Master (data-loss class).
+        job = _seed_job("failed", OLD)
+        with mock.patch.object(
+            ret,
+            "_fm_write",
+            side_effect=AssertionError("empty thread must not call FM"),
+        ):
+            res = ret._archive_thread(ret._thread_id(job.id), ret._archive_cap_bytes())
+        assert res["skipped"] == "empty"
+        assert res["archived"] is False
+        assert res["rows"] == 0
+        assert res["bytes"] == 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [wave-95 item 1] Failed-trail diet: archive-then-trim inside the purge window
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.django_db
+class TestWave95FailedDiet:
+    """[wave-95 item 1] Failed jobs whose terminal stamp sits in the band
+    ``[purge_failed_cutoff, diet_failed_cutoff)`` — older than
+    RETENTION_DIET_FAILED_DAYS but still inside the purge window — get their
+    checkpoint trio FM-ARCHIVED then trimmed (ScrapeJob row + children stay).
+    At the default 7/7 the band is arithmetic-empty: the purge already owns
+    those rows, the leg does zero work with zero queries."""
+
+    def _purge(self, **kw):
+        return ret.purge_retention(**{"days_failed": 7, "days_completed": 90, **kw})
+
+    @staticmethod
+    def _capture_fm():
+        writes: list[tuple[str, bytes]] = []
+        return writes, mock.patch.object(
+            ret, "_fm_write", side_effect=lambda k, d: writes.append((k, d)) or len(d)
+        )
+
+    @override_settings(RETENTION_DIET_FAILED_DAYS=2)
+    def test_failed_diet_bites_below_purge_window(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=3)
+        job = _seed_done_job("failed", died)
+        _seed_checkpoints(job.pk)
+        models.SessionLog.objects.create(job=job, content="keep me")
+        writes, fm = self._capture_fm()
+
+        with fm:
+            report = self._purge()
+
+        leg = report["diet_failed"]
+        assert leg["ran"] is True
+        assert leg["jobs_dieted"] == 1
+        assert leg["checkpoint_rows_deleted"] == 3
+        assert leg["archives"]["jobs_archived"] == 1
+        assert leg["aborted_on_fm_error"] is False
+        assert leg["jobs_unprocessed_after_abort"] == 0
+        assert report["jobs_purged"] == 0, (
+            "3 d-old is inside the band but outside the 7 d purge window"
+        )
+        assert writes[0][0] == f"checkpoints/{job.id}-job-{job.id}.ndjson.gz"
+        assert _thread_rows(ret._thread_id(job.pk)) == 0, "trio dieted"
+        assert models.ScrapeJob.objects.filter(pk=job.pk).exists(), (
+            "job row survives the diet"
+        )
+        assert models.SessionLog.objects.filter(job=job).count() == 1, (
+            "children survive the diet"
+        )
+
+    @override_settings(RETENTION_DIET_FAILED_DAYS=2)
+    def test_failed_diet_empty_trio_is_skipped_not_archived(self, checkpoint_tables):
+        # Idempotent nightly re-run: a band job whose trio is ALREADY gone
+        # (e.g. dieted on an earlier night) is counted scanned, skipped as
+        # empty, and produces NO FM write, NO bytes, NO delete — and is NOT
+        # counted archived. (E2E-caught regression companion.)
+        died = timezone.now() - timezone.timedelta(days=3)
+        _seed_done_job("failed", died)  # NOTE: no trio seeded
+        writes, fm = self._capture_fm()
+
+        with fm:
+            report = self._purge()
+
+        leg = report["diet_failed"]
+        assert leg["ran"] is True
+        assert leg["jobs_scanned"] == 1
+        assert leg["jobs_dieted"] == 0
+        assert leg["checkpoint_rows_deleted"] == 0
+        assert leg["archives"] == {
+            "jobs_archived": 0,
+            "jobs_skipped_over_cap": 0,
+            "jobs_failed": 0,
+            "bytes": 0,
+        }
+        assert writes == [], "empty trio must never reach File-Master"
+
+    @override_settings(RETENTION_DIET_FAILED_DAYS=2)
+    def test_failed_diet_archives_before_delete(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=3)
+        job = _seed_done_job("failed", died)
+        _seed_checkpoints(job.pk)
+        writes, fm = self._capture_fm()
+
+        with fm:
+            report = self._purge()
+
+        assert len(writes) == 1, "D1 order: archive exists for the dieted job"
+        rows = _parse_archive(writes[0][1])
+        assert {r["table"] for r in rows} == set(ret._CHECKPOINT_TABLES)
+        assert report["diet_failed"]["archives"]["bytes"] > 0
+        assert _thread_rows(ret._thread_id(job.pk)) == 0, "trio gone after archive"
+
+    @override_settings(RETENTION_DIET_FAILED_DAYS=2)
+    def test_failed_diet_keeps_rows_on_fm_error(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=3)
+        job = _seed_done_job("failed", died)
+        _seed_checkpoints(job.pk)
+
+        with mock.patch.object(
+            ret, "_fm_write", side_effect=RuntimeError("file-master 503")
+        ):
+            report = self._purge()
+
+        leg = report["diet_failed"]
+        assert _thread_rows(ret._thread_id(job.pk)) == 3, (
+            "a transient FM outage must never convert the diet into the "
+            "uninsured deletion the purge exists to prevent"
+        )
+        assert leg["archives"]["jobs_failed"] == 1
+        assert leg["checkpoint_rows_deleted"] == 0
+        assert leg["aborted_on_fm_error"] is True
+        assert leg["jobs_unprocessed_after_abort"] == 0, (
+            "its single band job is the one that errored — the loop aborted, "
+            "it did not continue"
+        )
+        assert models.ScrapeJob.objects.filter(pk=job.pk).exists()
+
+    @override_settings(RETENTION_DIET_FAILED_DAYS=2)
+    def test_failed_diet_over_cap_deletes_unarchived(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=3)
+        job = _seed_done_job("failed", died)
+        _seed_checkpoints(job.pk, big=64 * 1024)
+        writes, fm = self._capture_fm()
+
+        with fm, mock.patch.object(ret, "_archive_cap_bytes", return_value=1024):
+            report = self._purge()
+
+        leg = report["diet_failed"]
+        assert leg["archives"]["jobs_skipped_over_cap"] == 1
+        assert writes == []
+        assert _thread_rows(ret._thread_id(job.pk)) == 0, (
+            "purge-consistent disposition: deleted unarchived"
+        )
+
+    @override_settings(RETENTION_DIET_FAILED_DAYS=2, RETENTION_ARCHIVE_ENABLED=False)
+    def test_failed_diet_unarchived_when_archive_disabled(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=3)
+        job = _seed_done_job("failed", died)
+        _seed_checkpoints(job.pk)
+        writes, fm = self._capture_fm()
+
+        with fm:
+            report = self._purge()
+
+        assert writes == []
+        assert report["archives"]["disabled"] is True
+        assert report["diet_failed"]["checkpoint_rows_deleted"] == 3
+        assert _thread_rows(ret._thread_id(job.pk)) == 0
+
+    def test_failed_diet_default_is_noop_fast_path(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=8)
+        job = _seed_done_job("failed", died)
+        _seed_checkpoints(job.pk)
+        calls: list[str] = []
+        real_archive = ret._archive_thread
+
+        def _counting(thread_id, cap_bytes):
+            # PASS-THROUGH (R2-9): record the call, then run the REAL
+            # archiver — the trio is genuinely archived; the assert is about
+            # the count, not a shadow.
+            calls.append(thread_id)
+            return real_archive(thread_id, cap_bytes)
+
+        writes, fm = self._capture_fm()
+
+        with mock.patch.object(ret, "_archive_thread", side_effect=_counting), fm:
+            report = self._purge(days_completed=30)
+
+        leg = report["diet_failed"]
+        assert leg["ran"] is True
+        assert leg["jobs_scanned"] == 0, (
+            "band [cutoff, cutoff) is empty by arithmetic at 7/7 — zero "
+            "queries, zero FM calls, zero bytes"
+        )
+        assert leg["checkpoint_rows_deleted"] == 0
+        assert leg["archives"]["jobs_archived"] == 0
+        assert len(calls) == 1, "only the purge arm archives at 7/7"
+        assert _thread_rows(ret._thread_id(job.pk)) == 0, (
+            "the purge archived + deleted it"
+        )
+        assert report["archives"]["jobs_archived"] == 1
+
+    def test_failed_diet_respects_window_and_fallback(self, checkpoint_tables):
+        # 6 d-old terminal (dial 7 / purge 30): NEWER than the diet cutoff →
+        # outside the band, intact.
+        young = _seed_done_job("failed", timezone.now() - timezone.timedelta(days=6))
+        _seed_checkpoints(young.pk)
+        # never terminally stamped: the created_at fallback branch carries it
+        nullstamp = _seed_job("failed", timezone.now() - timezone.timedelta(days=8))
+        _seed_checkpoints(nullstamp.pk)
+        writes, fm = self._capture_fm()
+
+        with fm:
+            report = self._purge(days_failed=30, days_completed=90)
+
+        assert _thread_rows(ret._thread_id(young.pk)) == 3, (
+            "younger than the diet cutoff: intact"
+        )
+        assert _thread_rows(ret._thread_id(nullstamp.pk)) == 0, (
+            "NULL-completed failed job dieted via the created_at fallback"
+        )
+        assert report["diet_failed"]["jobs_dieted"] == 1
+
+    def test_failed_diet_covers_failed_only(self, checkpoint_tables):
+        job = _seed_done_job("cancelled", timezone.now() - timezone.timedelta(days=8))
+        _seed_checkpoints(job.pk)
+
+        report = self._purge(days_failed=30, days_completed=90)
+
+        assert report["diet"]["jobs_dieted"] == 1, (
+            "the 24 h leg owns cancelled — single ownership (cancelled has "
+            "no forensic premium: that leg diets it unarchived already)"
+        )
+        assert report["diet_failed"]["jobs_dieted"] == 0
+        assert report["diet_failed"]["jobs_scanned"] == 0
+        assert _thread_rows(ret._thread_id(job.pk)) == 0
+
+    @override_settings(RETENTION_DIET_FAILED_DAYS=0)
+    def test_failed_diet_dial_zero_disables(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=3)
+        job = _seed_done_job("failed", died)
+        _seed_checkpoints(job.pk)
+        writes, fm = self._capture_fm()
+
+        with fm:
+            report = self._purge()
+
+        leg = report["diet_failed"]
+        assert leg["ran"] is False
+        assert leg["skipped"] == "disabled"
+        assert report["jobs_purged"] == 0
+        assert _thread_rows(ret._thread_id(job.pk)) == 3, "trio intact"
+
+    @override_settings(RETENTION_DIET_ENABLED=False)
+    def test_master_diet_switch_kills_failed_leg(self, checkpoint_tables):
+        died = timezone.now() - timezone.timedelta(days=3)
+        job = _seed_done_job("failed", died)
+        _seed_checkpoints(job.pk)
+        writes, fm = self._capture_fm()
+
+        with fm:
+            report = self._purge()
+
+        assert report["diet"]["skipped"] == "disabled"
+        leg = report["diet_failed"]
+        assert leg["skipped"] == "disabled"
+        assert leg["ran"] is False
+        assert _thread_rows(ret._thread_id(job.pk)) == 3
+
+    @override_settings(RETENTION_DIET_FAILED_DAYS=2)
+    def test_dry_run_previews_failed_diet(self, checkpoint_tables):
+        inband = _seed_done_job("failed", timezone.now() - timezone.timedelta(days=3))
+        below = _seed_done_job("failed", timezone.now() - timezone.timedelta(days=10))
+        _seed_checkpoints(inband.pk)
+        _seed_checkpoints(below.pk)
+        models.SessionLog.objects.create(job=inband, content="a")
+        models.SessionLog.objects.create(job=below, content="b")
+
+        report = self._purge(dry_run=True)
+
+        assert report["dry_run"] is True
+        assert report["diet_failed_jobs"] == 1, (
+            "the 10 d-old sits BELOW the band's lower edge [now-7d, now-2d), "
+            "not 'subtracted' — one band predicate, two consumers"
+        )
+        assert report["diet_failed_checkpoint_threads"] == 1
+        assert report["diet_checkpoint_threads"] == 0, (
+            "the 24 h diet preview is untouched by the failed band"
+        )
+        assert _thread_rows(ret._thread_id(inband.pk)) == 3, "deletes nothing"
+        assert _thread_rows(ret._thread_id(below.pk)) == 3
+
+    def test_failed_diet_runs_before_reclaim(self, checkpoint_tables):
+        order: list[str] = []
+
+        def _diet(now, batch_size):
+            order.append("diet")
+            return {
+                "ran": True,
+                "skipped": None,
+                "jobs_dieted": 1,
+                "checkpoint_rows_deleted": 9,
+            }
+
+        def _diet_failed(now, batch_size, days_failed):
+            order.append("diet_failed")
+            return {
+                "ran": True,
+                "skipped": None,
+                "jobs_scanned": 1,
+                "jobs_dieted": 1,
+                "checkpoint_rows_deleted": 3,
+                "archives": {
+                    "jobs_archived": 1,
+                    "jobs_skipped_over_cap": 0,
+                    "jobs_failed": 0,
+                    "bytes": 10,
+                },
+                "aborted_on_fm_error": False,
+                "jobs_unprocessed_after_abort": 0,
+            }
+
+        def _fake_vacuum(cur, tables):
+            order.append("vacuum")
+            return {t: 100 for t in tables}
+
+        job = _seed_done_job("failed", timezone.now() - timezone.timedelta(days=3))
+        _seed_checkpoints(job.pk)
+
+        with (
+            mock.patch.object(
+                ret, "_database_size_bytes", side_effect=[_BIG, _BIG, _SMALL]
+            ),
+            mock.patch.object(
+                ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+            ),
+            mock.patch.object(ret, "_vacuum_full_tables", side_effect=_fake_vacuum),
+            mock.patch.object(ret, "_diet_checkpoints", side_effect=_diet),
+            mock.patch.object(
+                ret, "_diet_failed_checkpoints", side_effect=_diet_failed
+            ),
+        ):
+            report = self._purge()
+
+        assert order == ["diet", "diet_failed", "vacuum"], (
+            "the failed leg runs after the 24 h diet, before the reclaim — "
+            "its deletes feed the same dead-tuple bar"
+        )
+        assert report["diet_failed"]["jobs_dieted"] == 1
+        assert report["reclaim"]["ran"] is True
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# P3: size trend in reports + completed window
+# ═══════════════════════════════════════════════════════════════════════════
 
 @pytest.mark.django_db
 class TestSizeReporting:
@@ -506,7 +1011,12 @@ class TestAutoReclaim:
         assert reclaim["database_size_bytes_before"] == _BIG
         assert reclaim["database_size_bytes_after"] == _SMALL
 
+    @override_settings(RETENTION_RECLAIM_MAX_WAIT_MINUTES=-1)
     def test_skips_while_jobs_active(self, checkpoint_tables):
+        # [wave-95] this seeds a RUNNING job and runs the LIVE reclaim
+        # tail. Under the new default dial (15) the coast is a bounded
+        # wait-then-proceed; -1 pins the STRICT rollback mode this test has
+        # always meant (coast skips, zero wait, vacuum not called).
         _seed_job("running", FRESH)
         with mock.patch.object(
             ret, "_vacuum_full_tables",
@@ -596,6 +1106,13 @@ class TestAutoReclaim:
 
         assert dj_settings.RETENTION_RECLAIM_AUTO is True
         assert dj_settings.RETENTION_RECLAIM_MIN_GB == 8
+        # [wave-95] tri-state coast dial. Default 15 = poll the (scoped)
+        # coast for up to 15 min then proceed anyway; -1 is the
+        # byte-identical strict rollback (no wait, no ceiling gate).
+        assert dj_settings.RETENTION_RECLAIM_MAX_WAIT_MINUTES == 15
+        # [wave-95] per-candidate pre-vacuum headroom ceiling (F3/R2-1) —
+        # a candidate is vacuumed when db_bytes + its own bytes fit under it.
+        assert dj_settings.RETENTION_RECLAIM_DB_CEILING_GB == 64
 
     def test_blocking_statuses_single_source(self):
         from scraper.management.commands import reclaim_checkpoint_space as rcs
@@ -604,6 +1121,278 @@ class TestAutoReclaim:
             "one definition — command and beat hook must never drift"
         )
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+# [wave-95 item 2] Reclaim quiet-coast: bounded wait, scoped, proceed-anyway
+# ═══════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.django_db
+class TestWave95ReclaimCoast:
+    """[wave-95 item 2] Tri-state coast dial. Default 15 = poll the SCOPED
+    coast (checkpoint-writing statuses only) up to 15 min then PROCEED
+    ANYWAY; -1 = strict legacy coast, byte-identical rollback (no wait, no
+    ceiling gate); 0 = proceed immediately. The team runs jobs 24/7, so
+    the old never-quiet coast meant the reclaim fired ~never."""
+
+    def _purge(self):
+        return ret.purge_retention(days_failed=7, days_completed=30)
+
+    def test_reclaim_proceeds_after_bounded_wait(self, checkpoint_tables):
+        job = _seed_job("running", FRESH)
+        seen_sleeps: list[float] = []
+        clock = {"now": 1000.0}
+
+        def _fake_sleep(seconds):
+            seen_sleeps.append(seconds)
+            clock["now"] += seconds
+
+        def _fake_monotonic():
+            return clock["now"]
+
+        def _fake_vacuum(cur, tables):
+            return {t: 100 for t in tables}
+
+        # Drive exactly what the loop reads (N15c): the module attribute
+        # for the cadence and the module-level time import for sleeper+clock.
+        with (
+            mock.patch.object(
+                ret, "_database_size_bytes", side_effect=[_BIG, _BIG, _SMALL]
+            ),
+            mock.patch.object(
+                ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+            ),
+            mock.patch.object(ret, "_vacuum_full_tables", side_effect=_fake_vacuum),
+            mock.patch.object(ret, "_RECLAIM_POLL_INTERVAL_S", 15.0),
+            mock.patch.object(ret.time, "sleep", side_effect=_fake_sleep),
+            mock.patch.object(ret.time, "monotonic", side_effect=_fake_monotonic),
+            override_settings(RETENTION_RECLAIM_MAX_WAIT_MINUTES=1),
+        ):
+            report = self._purge()
+
+        reclaim = report["reclaim"]
+        assert reclaim["ran"] is True
+        assert reclaim["waited_seconds"] >= 55, "the deadline was reached"
+        assert reclaim["jobs_active_waited"] == [job.id]
+        assert seen_sleeps, "the loop actually polled"
+        assert all(s <= 15.0 for s in seen_sleeps), "cadence from the dial"
+
+    def test_reclaim_parked_jobs_do_not_trigger_the_wait(self, checkpoint_tables):
+        _seed_job("captcha_blocked", FRESH)
+
+        def _fake_vacuum(cur, tables):
+            return {t: 100 for t in tables}
+
+        with (
+            mock.patch.object(
+                ret, "_database_size_bytes", side_effect=[_BIG, _BIG, _SMALL]
+            ),
+            mock.patch.object(
+                ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+            ),
+            mock.patch.object(ret, "_vacuum_full_tables", side_effect=_fake_vacuum),
+        ):
+            report = self._purge()  # DEFAULT dial — must not wait
+
+        reclaim = report["reclaim"]
+        assert reclaim["ran"] is True
+        assert reclaim["waited_seconds"] == 0, (
+            "parked statuses write nothing while parked — excluded from the "
+            "wait trigger (identical lock-wait risk on resume, by design)"
+        )
+        assert reclaim["jobs_active_waited"] == []
+
+    @override_settings(RETENTION_RECLAIM_MAX_WAIT_MINUTES=-1)
+    def test_reclaim_strict_mode_is_the_rollback(self, checkpoint_tables):
+        _seed_job("running", FRESH)
+        with mock.patch.object(
+            ret,
+            "_vacuum_full_tables",
+            side_effect=AssertionError("vacuum must not run"),
+        ):
+            report = self._purge()
+
+        reclaim = report["reclaim"]
+        assert reclaim["ran"] is False
+        assert reclaim["skipped"].startswith("jobs_active")
+        assert reclaim["waited_seconds"] == 0
+        assert reclaim["jobs_active_waited"] == []
+
+    @override_settings(RETENTION_RECLAIM_AUTO=False)
+    def test_reclaim_disabled_beats_blockers(self, checkpoint_tables):
+        _seed_job("running", FRESH)
+        with mock.patch.object(
+            ret,
+            "_vacuum_full_tables",
+            side_effect=AssertionError("vacuum must not run"),
+        ):
+            report = self._purge()
+        assert report["reclaim"]["skipped"] == "disabled", (
+            "gate #1 keeps first position in every mode"
+        )
+
+    def test_reclaim_report_keys_additive(self, checkpoint_tables):
+        def _fake_vacuum(cur, tables):
+            return {t: 100 for t in tables}
+
+        with (
+            mock.patch.object(
+                ret, "_database_size_bytes", side_effect=[_BIG, _BIG, _SMALL]
+            ),
+            mock.patch.object(
+                ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+            ),
+            mock.patch.object(ret, "_vacuum_full_tables", side_effect=_fake_vacuum),
+        ):
+            report = self._purge()
+
+        reclaim = report["reclaim"]
+        assert reclaim["ran"] is True
+        assert reclaim["waited_seconds"] == 0
+        assert reclaim["jobs_active_waited"] == []
+        assert reclaim["tables_dropped_over_ceiling"] == []
+
+    def test_size_floor_and_bloat_precede_the_wait_non_strict(self, checkpoint_tables):
+        _seed_job("running", FRESH)
+        with (
+            mock.patch.object(ret, "_database_size_bytes", return_value=_SMALL),
+            mock.patch.object(
+                ret,
+                "_vacuum_full_tables",
+                side_effect=AssertionError("vacuum must not run"),
+            ),
+        ):
+            report = self._purge()  # default dial
+
+        reclaim = report["reclaim"]
+        assert reclaim["ran"] is False
+        assert reclaim["skipped"].startswith("size_below_threshold")
+        assert reclaim["waited_seconds"] == 0, (
+            "F6: the cheap floor short-circuits BEFORE the wait loop — "
+            "no blocked-and-small DB pays polled minutes"
+        )
+
+        # STRICT companion: the same seed reports jobs_active — today's
+        # exact order preserved (the precedence flip is the default's).
+        with (
+            override_settings(RETENTION_RECLAIM_MAX_WAIT_MINUTES=-1),
+            mock.patch.object(ret, "_database_size_bytes", return_value=_SMALL),
+            mock.patch.object(
+                ret,
+                "_vacuum_full_tables",
+                side_effect=AssertionError("vacuum must not run"),
+            ),
+        ):
+            strict = self._purge()["reclaim"]
+        assert strict["skipped"].startswith("jobs_active")
+
+    @override_settings(RETENTION_RECLAIM_DB_CEILING_GB=1)
+    def test_reclaim_skips_when_over_db_ceiling(self, checkpoint_tables):
+        _seed_job("failed", OLD)  # not a wait blocker — no coast noise
+        with (
+            mock.patch.object(ret, "_database_size_bytes", return_value=_BIG),
+            mock.patch.object(
+                ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+            ),
+            mock.patch.object(
+                ret,
+                "_reclaim_headroom",
+                return_value={
+                    "db_bytes": 2 * 2**30,
+                    "tables": {"checkpoint_blobs": 2**30},
+                },
+            ),
+            mock.patch.object(
+                ret,
+                "_vacuum_full_tables",
+                side_effect=AssertionError("vacuum must not run"),
+            ),
+        ):
+            report = self._purge()
+
+        reclaim = report["reclaim"]
+        assert reclaim["ran"] is False
+        assert reclaim["skipped"].startswith("db_over_ceiling"), (
+            "F3/R2-1: nothing fits under the ceiling → named skip, no lock"
+        )
+        assert "checkpoint_blobs" in reclaim["skipped"]
+        assert reclaim["waited_seconds"] == 0, "ceiling gate precedes the wait"
+        assert reclaim["tables_dropped_over_ceiling"] == ["checkpoint_blobs"]
+
+    @override_settings(RETENTION_RECLAIM_DB_CEILING_GB=3)
+    def test_reclaim_feasible_subset_descends(self, checkpoint_tables):
+        # R2-1 prod night-1 path: the largest candidate does not fit next to
+        # a big db, the smaller one does — the FEASIBLE SUBSET descends in
+        # the existing order instead of skipping everything.
+        seen: list[list[str]] = []
+
+        def _fake_vacuum(cur, tables):
+            seen.append(list(tables))
+            return {t: 100 for t in tables}
+
+        with (
+            mock.patch.object(
+                ret, "_database_size_bytes", side_effect=[_BIG, _BIG, _SMALL]
+            ),
+            mock.patch.object(
+                ret,
+                "_reclaim_candidates",
+                return_value=["checkpoint_blobs", "checkpoint_writes"],
+            ),
+            mock.patch.object(
+                ret,
+                "_reclaim_headroom",
+                return_value={
+                    "db_bytes": 2 * 2**30,
+                    "tables": {
+                        "checkpoint_blobs": 4 * 2**30,
+                        "checkpoint_writes": 100 * 2**20,
+                    },
+                },
+            ),
+            mock.patch.object(ret, "_vacuum_full_tables", side_effect=_fake_vacuum),
+        ):
+            report = self._purge()
+
+        reclaim = report["reclaim"]
+        assert reclaim["ran"] is True
+        assert seen == [["checkpoint_writes"]], (
+            "order preserved, over-ceiling name filtered out"
+        )
+        assert reclaim["tables_dropped_over_ceiling"] == ["checkpoint_blobs"]
+
+    @override_settings(
+        RETENTION_RECLAIM_MAX_WAIT_MINUTES=-1,
+        RETENTION_RECLAIM_DB_CEILING_GB=1,
+    )
+    def test_reclaim_ceiling_does_not_exist_in_strict_mode(self, checkpoint_tables):
+        # The byte-identical rollback contract: strict mode has NO ceiling
+        # gate and NO headroom read — a big, bloated, quiet DB still vacuums
+        # with a 1 GiB ceiling set.
+        seen: list[list[str]] = []
+
+        def _fake_vacuum(cur, tables):
+            seen.append(list(tables))
+            return {t: 100 for t in tables}
+
+        with (
+            mock.patch.object(
+                ret, "_database_size_bytes", side_effect=[_BIG, _BIG, _SMALL]
+            ),
+            mock.patch.object(
+                ret, "_reclaim_candidates", return_value=["checkpoint_blobs"]
+            ),
+            mock.patch.object(ret, "_vacuum_full_tables", side_effect=_fake_vacuum),
+            mock.patch.object(
+                ret,
+                "_reclaim_headroom",
+                side_effect=AssertionError("no headroom read in strict mode"),
+            ),
+        ):
+            report = self._purge()
+
+        assert report["reclaim"]["ran"] is True
+        assert seen == [["checkpoint_blobs"]]
+        assert report["reclaim"]["tables_dropped_over_ceiling"] == []
 
 @pytest.mark.django_db
 class TestCheckpointDiet:
@@ -684,7 +1473,12 @@ class TestCheckpointDiet:
             "failed = D1 forensics — 7d purge FM-archives first, diet never"
         )
 
+    @override_settings(RETENTION_RECLAIM_MAX_WAIT_MINUTES=-1)
     def test_diet_never_touches_resumable(self, checkpoint_tables):
+        # [wave-95] seeds running + waiting_approval (wait-trigger blockers)
+        # and runs the LIVE reclaim tail — strict dial = zero wait. The
+        # diet assertions themselves are untouched (the failed leg is
+        # STATUS_FAILED only).
         threads = []
         for status in ("running", "waiting_approval", "captcha_blocked"):
             job = _seed_done_job(
@@ -731,6 +1525,10 @@ class TestCheckpointDiet:
 
         assert dj_settings.RETENTION_DIET_ENABLED is True
         assert dj_settings.RETENTION_DIET_GRACE_HOURS == 24
+        # [wave-95] failed-trail diet dial (DAYS). 0 disables the leg; at the
+        # default 7 the band [purge_cutoff, diet_cutoff) is arithmetic-empty
+        # (the purge owns those rows and already archived+deleted them).
+        assert dj_settings.RETENTION_DIET_FAILED_DAYS == 7
 
     def test_diet_rerun_is_idempotent(self, checkpoint_tables):
         # [wave-94 G3] Re-runs re-select the same stale jobs (nothing marks
