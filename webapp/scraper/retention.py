@@ -27,17 +27,57 @@ File-Master outage logs and purges anyway: retention must never fail
 because its insurance failed. The reports carry ``database_size_bytes`` so
 the beat log shows the size trend forever.
 
-[railway-db-offload P1] Deleting rows never shrinks the volume — Postgres
-keeps the dead-tuple high-water mark until ``VACUUM FULL`` rewrites the
-relation. The beat hook ``_maybe_reclaim`` runs that rewrite at the tail of
-a successful purge, under four gates: kill switch
-(``RETENTION_RECLAIM_AUTO``), quiet coast (no non-terminal job — the
-exclusive lock would stall its writes), size floor
-(``RETENTION_RECLAIM_MIN_GB``, so a healthy small DB never pays a rewrite),
-and a per-table dead-tuple bar (only tables that are actually bloated get
-rewritten, blobs first). A reclaim failure is reported, never raised — the
-purge already succeeded. ``reclaim_checkpoint_space`` stays as the manual
-path for an operator-directed run.
+[wave-95 failed-trail diet] Failed jobs inside the purge window but past
+``RETENTION_DIET_FAILED_DAYS`` (when it is dialed BELOW
+``RETENTION_DAYS_FAILED``) get their trio FM-ARCHIVED then trimmed by
+``_diet_failed_checkpoints``, in the same sweep, after the purge loop and
+before the reclaim. What the leg is honestly for: it is NOT crash recovery
+and NOT failure-mode independence — it runs in the same task as the purge,
+so an OOM in the archive arm kills both (the wave-95 staged-streaming
+archiver is what unblocks deletion; and the purge arm's SECOND failure
+mode remains a named residual: its archive PUTs run inside the per-batch
+atomic, so an FM stall burns up to the 120 s httpx timeout per job and a
+500-id batch can blow the 13320 s events task budget mid-batch → rollback
+→ the id-ASCENDING cursor re-wedges on the same batch nightly until FM
+recovers; a first-FM-failure circuit breaker is the follow-up). At the
+defaults (7/7) the band ``[purge_cutoff, diet_cutoff)`` is EMPTY BY
+ARITHMETIC and the leg returns ``jobs_scanned: 0`` without issuing a
+single query. On an FM error the leg keeps that job's rows and ABORTS
+(first failure wins — continuing could outlive the task budget; the purge
+would retry at its own window with a possibly-healthy FM). Otherwise the
+dispositions are purge-consistent: over-cap trims unarchived, empty skips.
+Cancelled is deliberately not in the leg's set — cancelled has no forensic
+premium: the 24 h grace leg already diets it unarchived, so nothing
+forensic is being declined, and two legs owning cancelled would make the
+window ambiguous.
+
+[railway-db-offload P1, wave-95 gate order] Deleting rows never shrinks
+the volume — Postgres keeps the dead-tuple high-water mark until
+``VACUUM FULL`` rewrites the relation. The beat hook ``_maybe_reclaim``
+runs that rewrite at the tail of a successful purge. STRICT mode
+(``RETENTION_RECLAIM_MAX_WAIT_MINUTES=-1``, the byte-identical rollback)
+keeps the original four gates: kill switch (``RETENTION_RECLAIM_AUTO``),
+quiet coast (no non-terminal job — the exclusive lock would stall its
+writes), size floor (``RETENTION_RECLAIM_MIN_GB``, so a healthy small DB
+never pays a rewrite), and a per-table dead-tuple bar (only actually
+bloated tables get rewritten, blobs first). The DEFAULT mode (15) hoists
+the cheap read-only gates ahead of a bounded wait and adds two: a
+per-candidate headroom ceiling (``RETENTION_RECLAIM_DB_CEILING_GB`` —
+``pg_database_size`` + the candidate's OWN bytes must fit under it; the
+feasible subset descends blobs-first, over-ceiling names are reported in
+``tables_dropped_over_ceiling``, and ONLY a nothing-fits run skips as
+``db_over_ceiling:...`` before taking any lock) and a scoped quiet-coast
+wait — poll ONLY the checkpoint-writing statuses (pending / running /
+waiting_approval; the four parked statuses write nothing while parked)
+every ``_RECLAIM_POLL_INTERVAL_S`` for up to the dial, then PROCEED
+ANYWAY: the ACCESS EXCLUSIVE lock makes a starting/running writer WAIT on
+its next superstep rather than fail, and a stall outrunning
+EXECUTION_MAX_TIMEOUT / CELERY_TASK_SOFT_TIME_LIMIT would convert live
+jobs into failures — measured rewrites are minutes (plan §6 carries the
+number), and on prod nights with live jobs the operator dials -1 (defer).
+A reclaim failure is reported, never raised — the purge already
+succeeded. ``reclaim_checkpoint_space`` stays as the manual path for an
+operator-directed run and keeps the strict all-status coast.
 
 [wave-55 C5] the failed window used to key ``created_at``, so a job that sat
 parked/pending for weeks and then failed yesterday was already past the line
@@ -82,10 +122,12 @@ anything.
 from __future__ import annotations
 
 import gzip
-import io
 import json
 import logging
+import os
 import shutil
+import tempfile
+import time
 from pathlib import Path
 
 from celery import shared_task
@@ -137,6 +179,22 @@ _BLOCKING_STATUSES = (
     ScrapeJob.STATUS_PROVIDER_DEAD,
 )
 
+# [wave-95] The WAIT trigger is deliberately NARROWER than
+# ``_BLOCKING_STATUSES``: only the statuses that WRITE checkpoint rows now
+# (pending starts within a pool slot; waiting_approval resumes into
+# writes). The four parked statuses are EXCLUDED — they write nothing
+# while parked (admission-park + 15 min re-probe + 24 h TTL), so including
+# them only burns the wait window and recreates never-quiet; if one
+# resumes mid-vacuum it becomes a lock-waiter exactly like a fresh job
+# (identical approved risk). ``_BLOCKING_STATUSES`` stays untouched: it
+# remains the manual ``reclaim_checkpoint_space`` command's strict gate —
+# operator-directed timing is a human at a console.
+_RECLAIM_WAIT_BLOCKERS = (
+    ScrapeJob.STATUS_PENDING,
+    ScrapeJob.STATUS_RUNNING,
+    ScrapeJob.STATUS_WAITING_APPROVAL,
+)
+
 # Rewrite order — bulk carriers first, so a partially-completed reclaim has
 # already taken the biggest bite. The bloat bar: a table whose dead-tuple
 # share is under this is already compact and must not pay a rewrite just
@@ -150,6 +208,12 @@ _THREAD_PREFIX = "job-"
 # job; the loader reads it back by job id.
 _ARCHIVE_KEY_FMT = "checkpoints/{job_id}-job-{job_id}.ndjson.gz"
 
+# [wave-95] Poll cadence for the reclaim's bounded quiet-coast wait (see
+# _maybe_reclaim). Read off the module attribute at CALL time (not bound at
+# def time) so tests can shorten it; the wait loop takes its sleeper and
+# clock from this module's ``time`` import for the same reason.
+_RECLAIM_POLL_INTERVAL_S = 60.0
+
 
 def _archive_enabled() -> bool:
     return bool(getattr(settings, "RETENTION_ARCHIVE_ENABLED", True))
@@ -159,6 +223,15 @@ def _archive_cap_bytes() -> int:
     return int(getattr(settings, "RETENTION_ARCHIVE_CAP_MB", 200)) * 1024 * 1024
 
 
+def _stage_bound_bytes() -> int:
+    """[wave-95] Bound on the STAGED compressed archive file. 0 ties the
+    bound to the raw cap. Note this narrows archival coverage INDEPENDENTLY
+    of RETENTION_ARCHIVE_CAP_MB — an operator raising the raw cap alone is
+    silently defeated (staged > bound → over_cap → unarchived deletion)."""
+    mb = int(getattr(settings, "RETENTION_ARCHIVE_STAGE_MAX_MB", 128))
+    if mb <= 0:
+        return _archive_cap_bytes()
+    return mb * 1024 * 1024
 def _fm_write(key: str, data: bytes) -> int:
     # [wave-94 G7] `from artifacts import write` was unresolvable in every
     # deployment container (module lives at src/artifacts.py; PYTHONPATH is
@@ -198,53 +271,95 @@ def _archive_thread(thread_id: str, cap_bytes: int) -> dict:
     strictly smaller, so the compressed archive is always under cap when this
     passes. Never raises: an FM outage is logged and reported, because the
     purge that follows must proceed regardless.
+
+    [wave-95] The stream is staged to a temp file on disk, not buffered:
+    the old code held the full raw NDJSON in a ``BytesIO`` and then
+    ``gzip.compress``ed it — a ~2x-raw RAM peak (400-800 MB for a
+    200 MB-cap payload) that OOM-killed the 512 MiB celery-events container
+    (wave-94 kill #5). Peak now is one fetch batch plus the staged upload
+    gulp. Two bounds apply: the RAW cap still aborts mid-stream (unchanged
+    semantics), and after ``gz.close()`` (which writes the gzip CRC trailer)
+    the staged file must fit ``RETENTION_ARCHIVE_STAGE_MAX_MB`` — same
+    "over_cap" skip reason, so callers' dispositions are unchanged. The
+    decompressed payload is byte-identical to the pre-wave-95 archive.
     """
     result: dict = {
-        "archived": False, "bytes": 0, "rows": 0, "skipped": None, "error": None,
+        "archived": False,
+        "bytes": 0,
+        "rows": 0,
+        "skipped": None,
+        "error": None,
     }
     if not checkpoint_tables_present():
         result["skipped"] = "tables_absent"
         return result
-    buf = io.BytesIO()
     total_raw = 0
     rows = 0
-    with connection.cursor() as cur:
-        for table in ("checkpoint_blobs", "checkpoint_writes", "checkpoints"):
-            cur.execute(
-                f"SELECT * FROM {table} WHERE thread_id = %s",  # noqa: S608
-                [thread_id],
+    with tempfile.TemporaryDirectory(prefix="ret-archive-") as stage_dir:
+        stage_path = os.path.join(stage_dir, "stage.ndjson.gz")
+        with (
+            open(stage_path, "wb") as raw_out,
+            gzip.GzipFile(fileobj=raw_out, mode="wb") as gz,
+        ):
+            with connection.cursor() as cur:
+                for table in ("checkpoint_blobs", "checkpoint_writes", "checkpoints"):
+                    cur.execute(
+                        f"SELECT * FROM {table} WHERE thread_id = %s",  # noqa: S608
+                        [thread_id],
+                    )
+                    cols = [d[0] for d in cur.description]
+                    while True:
+                        batch = cur.fetchmany(500)
+                        if not batch:
+                            break
+                        for row in batch:
+                            line = (
+                                json.dumps(
+                                    {
+                                        "table": table,
+                                        "row": dict(zip(cols, map(_json_value, row))),
+                                    },
+                                    default=str,
+                                )
+                                + "\n"
+                            )
+                            encoded = line.encode("utf-8")
+                            total_raw += len(encoded)
+                            if total_raw > cap_bytes:
+                                result["skipped"] = "over_cap"
+                                result["bytes"] = total_raw
+                                return result  # TemporaryDirectory cleans up
+                            rows += 1
+                            gz.write(encoded)
+        # gz.close() above flushed the deflate blocks + CRC32 trailer.
+        # [wave-95 E2E-caught regression] the empty guard MUST sit before
+        # any FM call (pre-wave-95 :235-237 semantics): the nightly
+        # re-purge re-processes stale expired jobs whose trios are long
+        # gone, and an empty archive would OVERWRITE the job's real D1
+        # archive on File-Master.
+        if rows == 0:
+            result["skipped"] = "empty"
+            return result  # TemporaryDirectory cleans up; NO FM call
+        # Now enforce the staged bound on the COMPRESSED file
+        # (hex-of-random bytea caps DEFLATE at ~2x raw, so a legal raw-cap
+        # payload stages at ~100-110 MB against the 128 MB default — see
+        # plan §2.3).
+        staged_bytes = os.path.getsize(stage_path)
+        if staged_bytes > _stage_bound_bytes():
+            result["skipped"] = "over_cap"
+            result["bytes"] = total_raw
+            return result  # TemporaryDirectory cleans up
+        try:
+            with open(stage_path, "rb") as stage:
+                data = stage.read()
+            _fm_write(
+                _ARCHIVE_KEY_FMT.format(job_id=_job_id_from_thread(thread_id)), data
             )
-            cols = [d[0] for d in cur.description]
-            while True:
-                batch = cur.fetchmany(500)
-                if not batch:
-                    break
-                for row in batch:
-                    line = json.dumps(
-                        {"table": table, "row": dict(zip(cols, map(_json_value, row)))},
-                        default=str,
-                    ) + "\n"
-                    encoded = line.encode("utf-8")
-                    total_raw += len(encoded)
-                    if total_raw > cap_bytes:
-                        result["skipped"] = "over_cap"
-                        result["bytes"] = total_raw
-                        return result
-                    rows += 1
-                    buf.write(encoded)
-    if rows == 0:
-        result["skipped"] = "empty"
+        except Exception as exc:
+            result["error"] = str(exc)[:300]
+            return result  # TemporaryDirectory cleans up
+        result.update(archived=True, bytes=len(data), rows=rows)
         return result
-    gz = gzip.compress(buf.getvalue())
-    try:
-        _fm_write(_ARCHIVE_KEY_FMT.format(job_id=_job_id_from_thread(thread_id)), gz)
-    except Exception as exc:
-        result["error"] = str(exc)[:300]
-        return result
-    result.update(archived=True, bytes=len(gz), rows=rows)
-    return result
-
-
 def _job_id_from_thread(thread_id: str) -> int | None:
     try:
         return int(thread_id.removeprefix(_THREAD_PREFIX))
@@ -283,6 +398,60 @@ def _reclaim_min_bytes() -> int:
     return int(getattr(settings, "RETENTION_RECLAIM_MIN_GB", 8)) * 2**30
 
 
+def _reclaim_max_wait_minutes() -> int:
+    """[wave-95] Tri-state coast dial: -1 strict legacy coast (rollback),
+    0 proceed immediately, N>0 bounded wait then proceed anyway."""
+    return int(getattr(settings, "RETENTION_RECLAIM_MAX_WAIT_MINUTES", 15))
+
+
+def _reclaim_headroom(cur, tables: list[str]) -> dict:
+    """[wave-95] DB-visible headroom read for the per-candidate ceiling:
+    ``pg_database_size`` ONCE + each candidate's ``pg_total_relation_size``.
+
+    Deliberately its OWN cursor queries and NOT a third
+    ``_database_size_bytes`` call, so the mocked-size-sequence pins keep
+    their exact call order. SQL cannot see the Railway host volume's free
+    space — this is the DB-visible proxy the ceiling gate reasons from
+    (docs/plans/wave95-db-shrink-plan.md §2.2). Returns
+    ``{"db_bytes": int, "tables": {name: total_bytes}}``.
+    """
+    cur.execute("SELECT pg_database_size(current_database())")
+    db_bytes = int(cur.fetchone()[0])
+    sizes: dict[str, int] = {}
+    for table in tables:
+        cur.execute("SELECT pg_total_relation_size(%s)", [f"public.{table}"])
+        sizes[table] = int(cur.fetchone()[0])
+    return {"db_bytes": db_bytes, "tables": sizes}
+
+
+def _reclaim_wait_blockers() -> list[int]:
+    """≤5 id sample of the checkpoint-WRITING statuses (scoped — parked
+    statuses excluded; see ``_RECLAIM_WAIT_BLOCKERS``)."""
+    return list(
+        ScrapeJob.objects.filter(status__in=_RECLAIM_WAIT_BLOCKERS)
+        .order_by("id")
+        .values_list("id", flat=True)[:5]
+    )
+
+
+def _wait_for_quiet_coast(max_wait_minutes: int) -> tuple[int, list[int]]:
+    """[wave-95] Poll the SCOPED coast until quiet or the deadline, then
+    report what was waited past (proceed-anyway happens in the caller).
+
+    The cadence comes from the module attribute
+    ``_RECLAIM_POLL_INTERVAL_S`` and BOTH the sleeper and the clock from
+    this module's ``time`` import — all three read at CALL time, so tests
+    can drive them without real sleeps. Runs OUTSIDE any transaction
+    (autocommit, one indexed count per poll)."""
+    started = time.monotonic()
+    deadline = started + max_wait_minutes * 60
+    while True:
+        blockers = _reclaim_wait_blockers()
+        if not blockers:
+            return int(time.monotonic() - started), []
+        if time.monotonic() >= deadline:
+            return int(time.monotonic() - started), blockers
+        time.sleep(_RECLAIM_POLL_INTERVAL_S)
 def _reclaim_candidates(cur) -> list[str]:
     """Trio tables whose dead-tuple share clears the bloat bar, blobs first.
 
@@ -311,48 +480,150 @@ def _maybe_reclaim(report: dict) -> dict:
     The Railway DB is internal-only with no exec path, so this hook is how
     the approved reclaim actually happens (docs/plans/railway-db-offload-plan.md
     §5-D3): the operator merges the PR, the next 03:17 beat does the rest.
-    Gates, cheapest and most explicit first:
 
+    STRICT mode — ``RETENTION_RECLAIM_MAX_WAIT_MINUTES=-1``, the
+    byte-identical rollback dial — keeps today's exact gate sequence:
     1. ``RETENTION_RECLAIM_AUTO=0`` — kill switch, everything skipped.
     2. quiet coast — any non-terminal job (live/awaiting-approval/parked)
        skips the run; the exclusive lock would stall its checkpoint writes.
-       A job starting mid-vacuum WAITS on the lock rather than failing
-       (approved risk, plan §6).
-    3. size floor — under ``RETENTION_RECLAIM_MIN_GB`` the volume is healthy;
-       never pay a rewrite for it.
+    3. size floor — under ``RETENTION_RECLAIM_MIN_GB`` the volume is
+       healthy; never pay a rewrite for it.
     4. bloat bar — only tables whose dead-tuple share clears 20% are
        rewritten, blobs first.
+
+    NON-STRICT modes (>= 0, including the default 15) hoist the CHEAP
+    read-only gates ahead of the potentially minutes-long wait and add two:
+    1. kill switch (unchanged first position).
+    2. size floor.
+    3. bloat bar.
+    4. headroom ceiling (wave-95) — per candidate, ``pg_database_size`` +
+       the candidate's OWN ``pg_total_relation_size`` must fit under
+       ``RETENTION_RECLAIM_DB_CEILING_GB``; the FEASIBLE SUBSET proceeds in
+       the existing blobs-first order, over-ceiling names are reported in
+       ``tables_dropped_over_ceiling``, and ONLY when nothing fits does the
+       run skip as ``db_over_ceiling:{db}:{largest}:{bytes}`` — before any
+       lock is taken.
+    5. scoped wait (wave-95) — poll ONLY the checkpoint-writing statuses
+       (``_RECLAIM_WAIT_BLOCKERS``; the four parked statuses write nothing
+       while parked) every ``_RECLAIM_POLL_INTERVAL_S`` for up to
+       ``RETENTION_RECLAIM_MAX_WAIT_MINUTES``, then PROCEED ANYWAY.
+
+    A job starting mid-vacuum WAITS on the lock rather than failing
+    (approved risk, plan §6) — and wave-95 states the wider exposure
+    honestly: under the default EVERY live job's NEXT SUPERSTEP stalls for
+    wait + vacuum (the langgraph saver's INSERTs block on the locked trio
+    table), so a stall outrunning EXECUTION_MAX_TIMEOUT or
+    CELERY_TASK_SOFT_TIME_LIMIT converts live jobs into failures. Measured
+    rewrite durations are minutes (plan §6 carries the E2E number); on
+    prod nights with live jobs the dial is -1 (defer) or 0
+    (operator-invoked).
 
     A reclaim failure is reported, never raised: the purge already committed,
     and retention must never fail because its cosmetic follow-up did.
     """
-    status: dict = {"ran": False, "skipped": None, "tables": {}, "error": None}
+    status: dict = {
+        "ran": False,
+        "skipped": None,
+        "tables": {},
+        "error": None,
+        "waited_seconds": 0,
+        "jobs_active_waited": [],
+        "tables_dropped_over_ceiling": [],
+    }
     report["reclaim"] = status
 
     if not getattr(settings, "RETENTION_RECLAIM_AUTO", True):
         status["skipped"] = "disabled"
         return status
 
-    blocking = list(
-        ScrapeJob.objects.filter(status__in=_BLOCKING_STATUSES)
-        .order_by("id")
-        .values_list("id", flat=True)[:5]
-    )
-    if blocking:
-        status["skipped"] = f"jobs_active:{blocking}"
-        logger.info("retention: reclaim skipped, jobs active: %s", blocking)
-        return status
+    max_wait_minutes = _reclaim_max_wait_minutes()
+    tables: list[str] = []
+    before = 0
+    if max_wait_minutes < 0:
+        # STRICT legacy coast — the rollback dial reproduces today's exact
+        # sequence: coast -> floor -> bloat -> vacuum. No ceiling gate, no
+        # headroom read, no wait.
+        blocking = list(
+            ScrapeJob.objects.filter(status__in=_BLOCKING_STATUSES)
+            .order_by("id")
+            .values_list("id", flat=True)[:5]
+        )
+        if blocking:
+            status["skipped"] = f"jobs_active:{blocking}"
+            logger.info("retention: reclaim skipped, jobs active: %s", blocking)
+            return status
 
-    before = _database_size_bytes()
-    if before < _reclaim_min_bytes():
-        status["skipped"] = f"size_below_threshold:{before}"
-        return status
+        before = _database_size_bytes()
+        if before < _reclaim_min_bytes():
+            status["skipped"] = f"size_below_threshold:{before}"
+            return status
 
-    with connection.cursor() as cur:
-        tables = _reclaim_candidates(cur)
-    if not tables:
-        status["skipped"] = "no_bloat"
-        return status
+        with connection.cursor() as cur:
+            tables = _reclaim_candidates(cur)
+        if not tables:
+            status["skipped"] = "no_bloat"
+            return status
+    else:
+        # NON-STRICT: the cheap read-only gates run BEFORE the potentially
+        # minutes-long wait (F6) — a blocked-and-small DB must not pay
+        # polled minutes just to report size_below_threshold.
+        before = _database_size_bytes()
+        if before < _reclaim_min_bytes():
+            status["skipped"] = f"size_below_threshold:{before}"
+            return status
+
+        with connection.cursor() as cur:
+            tables = _reclaim_candidates(cur)
+        if not tables:
+            status["skipped"] = "no_bloat"
+            return status
+
+        ceiling_gb = int(getattr(settings, "RETENTION_RECLAIM_DB_CEILING_GB", 64))
+        if ceiling_gb > 0 and tables:
+            # Per-candidate feasibility (R2-1): a partial fit is not a
+            # skip, it is a filtered vacuum — the feasible subset descends
+            # in the existing blobs-first order and the rest are named in
+            # the report. This is what makes the FIRST shrink reachable on
+            # a db that is itself large.
+            with connection.cursor() as cur:
+                headroom = _reclaim_headroom(cur, tables)
+            ceiling_bytes = ceiling_gb * 2**30
+            feasible = [
+                t
+                for t in tables
+                if headroom["db_bytes"] + headroom["tables"].get(t, 0) <= ceiling_bytes
+            ]
+            status["tables_dropped_over_ceiling"] = [
+                t for t in tables if t not in feasible
+            ]
+            if not feasible:
+                largest = max(tables, key=lambda t: headroom["tables"].get(t, 0))
+                status["skipped"] = (
+                    f"db_over_ceiling:{headroom['db_bytes']}:{largest}:"
+                    f"{headroom['tables'].get(largest, 0)}"
+                )
+                logger.info(
+                    "retention: reclaim skipped — db %d bytes + largest "
+                    "candidate %s (%d bytes) exceed the %d GiB ceiling; "
+                    "no lock taken",
+                    headroom["db_bytes"],
+                    largest,
+                    headroom["tables"].get(largest, 0),
+                    ceiling_gb,
+                )
+                return status
+            tables = feasible
+
+        waited, waited_past = _wait_for_quiet_coast(max_wait_minutes)
+        status["waited_seconds"] = waited
+        status["jobs_active_waited"] = waited_past
+        if waited_past:
+            logger.warning(
+                "retention: reclaim proceeding past active jobs %s after "
+                "%ds (proceed-anyway approved risk)",
+                waited_past,
+                waited,
+            )
 
     status["database_size_bytes_before"] = before
     try:
@@ -363,14 +634,14 @@ def _maybe_reclaim(report: dict) -> dict:
         status["database_size_bytes_after"] = _database_size_bytes()
         logger.warning(
             "retention: reclaim VACUUM FULL %s -> %d bytes (was %d)",
-            tables, status["database_size_bytes_after"], before,
+            tables,
+            status["database_size_bytes_after"],
+            before,
         )
     except Exception as exc:
         status["error"] = str(exc)[:300]
         logger.warning("retention: reclaim failed (purge unaffected): %s", exc)
     return status
-
-
 def _thread_id(job_id: int) -> str:
     return f"{_THREAD_PREFIX}{job_id}"
 
@@ -466,6 +737,53 @@ def _diet_page(now, after_id: int, limit: int) -> list[int]:
     return list(qs)
 
 
+def _diet_failed_days() -> int:
+    return int(getattr(settings, "RETENTION_DIET_FAILED_DAYS", DEFAULT_DAYS_FAILED))
+
+
+def _diet_failed_dead_end(now, purge_days_failed: int) -> Q:
+    """[wave-95] CUTOFF BAND selector for the failed-trail diet.
+
+    STATUS_FAILED only, and the terminal anchor must fall in the half-open
+    band ``[purge_failed_cutoff, diet_failed_cutoff)`` — older than
+    ``RETENTION_DIET_FAILED_DAYS`` but still inside the purge window
+    (``completed_at >= now - purge_days_failed AND completed_at < now -
+    RETENTION_DIET_FAILED_DAYS``). Rows that never got a terminal stamp
+    mirror the purge's branch-B selector on ``created_at`` in the same
+    band (per-branch, the same two-anchor idiom as ``_diet_dead_end``).
+    The band is exactly ``failed-selector MINUS purge-owned ids`` in every
+    ordering — one SQL predicate shared by the live leg and the dry run
+    (no id-list materialization, no caller-side filtering, no drift).
+    Cancelled is deliberately NOT in the set: ``_DIET_STATUSES`` already
+    owns cancelled at the 24 h grace — and cancelled has no forensic
+    premium (that leg diets it UNARCHIVED by shipped design), so two legs
+    owning cancelled would only make the window ambiguous.
+    """
+    diet_cutoff = now - timezone.timedelta(days=_diet_failed_days())
+    purge_cutoff = now - timezone.timedelta(days=purge_days_failed)
+    return Q(
+        status=ScrapeJob.STATUS_FAILED,
+        completed_at__gte=purge_cutoff,
+        completed_at__lt=diet_cutoff,
+    ) | Q(
+        status=ScrapeJob.STATUS_FAILED,
+        completed_at__isnull=True,
+        created_at__gte=purge_cutoff,
+        created_at__lt=diet_cutoff,
+    )
+
+
+def _diet_failed_page(
+    now, purge_days_failed: int, after_id: int, limit: int
+) -> list[int]:
+    """Next id-ordered page of failed-band jobs (cursor-paginated)."""
+    qs = (
+        ScrapeJob.objects.filter(_diet_failed_dead_end(now, purge_days_failed))
+        .filter(id__gt=after_id)
+        .order_by("id")
+        .values_list("id", flat=True)[:limit]
+    )
+    return list(qs)
 def _diet_checkpoints(now, batch_size: int) -> dict:
     """Delete the checkpoint trio of diet-eligible jobs (the diet itself).
 
@@ -503,6 +821,138 @@ def _diet_checkpoints(now, batch_size: int) -> dict:
             "checkpoint_rows_deleted": rows_deleted}
 
 
+def _diet_failed_checkpoints(now, batch_size: int, days_failed: int) -> dict:
+    """[wave-95] The failed-trail diet: FM-ARCHIVE then trim the checkpoint
+    trio of failed jobs in the cutoff band (see ``_diet_failed_dead_end``).
+
+    Guard order — each guard is a settings read, no SQL until the loop:
+    (1) master ``RETENTION_DIET_ENABLED`` switch; (2)
+    ``RETENTION_DIET_FAILED_DAYS <= 0``; (3) arithmetic-empty band — at
+    ``diet_days >= days_failed`` the band ``[purge_cutoff, diet_cutoff)``
+    is empty by arithmetic and the leg returns WITHOUT ISSUING A QUERY
+    (the purge owns those rows and already archived+deleted them);
+    (4) absent trio tables; (5) the band page loop.
+
+    Per eligible job with archiving on: ``_archive_thread``, then —
+    archived → delete the trio (insurance secured); over_cap → delete
+    unarchived (exactly the disposition the purge itself applies: disk
+    safety outranks archival completeness, so the diet is never harsher
+    than the purge); empty → nothing to delete, and the empty check fires
+    before any FM call; error → SKIP the delete AND ABORT the leg. The
+    abort is deliberate: a transient FM outage must not convert the diet
+    into the uninsured deletion the purge exists to prevent, and an FM
+    stall that accepts TCP then hangs burns the full 120 s httpx timeout
+    per job — continuing past it could outlive the 13320 s events task
+    budget and lose the whole nightly report. After the FIRST error the
+    loop breaks and every remaining band job stays unscanned (counted in
+    ``jobs_unprocessed_after_abort``). That makes this leg strictly safer
+    than the purge arm, whose per-batch wedge on FM downtime is a named
+    residual. With ``RETENTION_ARCHIVE_ENABLED=0``: delete unarchived,
+    purge-consistent (the operator disabled the insurance and the purge
+    deletes these same rows unarchived at the purge window).
+
+    Trio-only via ``_delete_checkpoint_threads`` — the ScrapeJob row,
+    error_message, and SessionLog/ToolCallLog/Step children are never
+    touched. Archive happens OUTSIDE any atomic block; each delete is one
+    short atomic. Runs between the 24 h diet and ``_maybe_reclaim``: its
+    deletes feed the same dead-tuple bar the reclaim reads.
+    """
+    archives = {
+        "jobs_archived": 0,
+        "jobs_skipped_over_cap": 0,
+        "jobs_failed": 0,
+        "bytes": 0,
+    }
+    result: dict = {
+        "ran": False,
+        "skipped": None,
+        "jobs_scanned": 0,
+        "jobs_dieted": 0,
+        "checkpoint_rows_deleted": 0,
+        "archives": archives,
+        "aborted_on_fm_error": False,
+        "jobs_unprocessed_after_abort": 0,
+    }
+    # (1) master switch — checked BEFORE the dial and BEFORE the
+    # arithmetic-empty comparison, so `disabled` wins at defaults too.
+    if not _diet_enabled():
+        result["skipped"] = "disabled"
+        return result
+    # (2) leg dial (0 disables the failed leg alone).
+    diet_days = _diet_failed_days()
+    if diet_days <= 0:
+        result["skipped"] = "disabled"
+        return result
+    # (3) arithmetic-empty band — a settings comparison, not a probe: the
+    # default 7/7 makes [purge_cutoff, diet_cutoff) empty for every row.
+    if diet_days >= days_failed:
+        result["ran"] = True
+        return result
+    # (4) the trio tables are runtime-created (langgraph saver).
+    if not checkpoint_tables_present():
+        result["skipped"] = "tables_absent"
+        return result
+
+    # (5) band page loop.
+    after_id = 0
+    abort_index: int | None = None
+    abort_page: list[int] = []
+    while True:
+        job_ids = _diet_failed_page(now, days_failed, after_id, batch_size)
+        if not job_ids:
+            break
+        after_id = job_ids[-1]
+        result["jobs_scanned"] += len(job_ids)
+        for idx, jid in enumerate(job_ids):
+            thread = _thread_id(jid)
+            keep_rows = False
+            skip_delete = False
+            if _archive_enabled():
+                res = _archive_thread(thread, _archive_cap_bytes())
+                if res["archived"]:
+                    archives["jobs_archived"] += 1
+                    archives["bytes"] += res["bytes"]
+                elif res["error"]:
+                    archives["jobs_failed"] += 1
+                    keep_rows = True
+                    logger.warning(
+                        "retention failed-diet: archive job %d failed — "
+                        "keeping rows, aborting the leg: %s",
+                        jid,
+                        res["error"],
+                    )
+                elif res["skipped"] == "over_cap":
+                    archives["jobs_skipped_over_cap"] += 1
+                    logger.info(
+                        "retention failed-diet: archive job %d over cap — "
+                        "trimming unarchived (purge-consistent)",
+                        jid,
+                    )
+                elif res["skipped"] == "empty":
+                    skip_delete = True
+            if keep_rows:
+                abort_index = idx
+                abort_page = job_ids
+                break
+            if skip_delete:
+                continue
+            with transaction.atomic():
+                counts = _delete_checkpoint_threads([thread])
+            result["checkpoint_rows_deleted"] += sum(counts.values())
+            result["jobs_dieted"] += 1
+        if abort_index is not None:
+            break
+    if abort_index is not None:
+        result["aborted_on_fm_error"] = True
+        # The page tail after the errored job, plus every band job the
+        # cursor never reached — none of them were scanned.
+        result["jobs_unprocessed_after_abort"] = (
+            len(abort_page) - (abort_index + 1)
+        ) + ScrapeJob.objects.filter(
+            _diet_failed_dead_end(now, days_failed), id__gt=after_id
+        ).count()
+    result["ran"] = True
+    return result
 def _delete_checkpoint_threads(thread_ids: list[str]) -> dict[str, int]:
     """Delete the checkpoint trio rows for the given threads (blobs first —
     the bulk carriers — then writes, then the parent rows)."""
@@ -602,6 +1052,29 @@ def _dry_run_report(
                 [[_thread_id(i) for i in diet_ids]],
             )
             report["diet_checkpoint_threads"] = cur.fetchone()[0]
+    # [wave-95] Preview the failed-trail band — the SAME band predicate as
+    # the live leg (one selector, two consumers; no subtraction of the
+    # purge-expired set). Ignores kill switches like the sibling diet
+    # preview above, but a dial <= 0 previews 0 (same guard shape as the
+    # mcp folds: a disabled knob never previews a count), and the
+    # arithmetic-empty case at defaults reports 0 without querying.
+    diet_failed_days = _diet_failed_days()
+    report["diet_failed_jobs"] = 0
+    report["diet_failed_checkpoint_threads"] = 0
+    if 0 < diet_failed_days < days_failed:
+        band_ids = list(
+            ScrapeJob.objects.filter(
+                _diet_failed_dead_end(now, days_failed)
+            ).values_list("id", flat=True)
+        )
+        report["diet_failed_jobs"] = len(band_ids)
+        if band_ids and checkpoint_tables_present():
+            with connection.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM checkpoints WHERE thread_id = ANY(%s)",
+                    [[_thread_id(i) for i in band_ids]],
+                )
+                report["diet_failed_checkpoint_threads"] = cur.fetchone()[0]
     # [MCP W3] Preview the McpToolCall window too — the operator's preview
     # is the report they read before arming the sweep (same job-independent
     # date window as the live purge; see _purge_mcp_tool_calls).
@@ -675,6 +1148,21 @@ def purge_retention(
         },
         "diet": {"ran": False, "skipped": None, "jobs_dieted": 0,
                  "checkpoint_rows_deleted": 0},
+        "diet_failed": {
+            "ran": False,
+            "skipped": None,
+            "jobs_scanned": 0,
+            "jobs_dieted": 0,
+            "checkpoint_rows_deleted": 0,
+            "archives": {
+                "jobs_archived": 0,
+                "jobs_skipped_over_cap": 0,
+                "jobs_failed": 0,
+                "bytes": 0,
+            },
+            "aborted_on_fm_error": False,
+            "jobs_unprocessed_after_abort": 0,
+        },
         "beat": _beat_entry_report(),
     }
 
@@ -743,6 +1231,10 @@ def purge_retention(
     # the diet's fresh deletes are the dead tuples the bloat bar needs to see
     # (autovacuum otherwise races the beat and the vacuum skips as no_bloat).
     report["diet"] = _diet_checkpoints(now, batch_size)
+    # [wave-95] The failed-trail diet rides the same tail: the purge loop
+    # owns everything older than days_failed, this leg trims the band
+    # between the two cutoffs, and both feed the reclaim's dead-tuple bar.
+    report["diet_failed"] = _diet_failed_checkpoints(now, batch_size, days_failed)
     # [railway-db-offload P1] The purge just created the dead tuples this
     # reclaims — same beat send, guarded (see _maybe_reclaim).
     _maybe_reclaim(report)
