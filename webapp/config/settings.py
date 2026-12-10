@@ -292,6 +292,19 @@ RETENTION_ARCHIVE_ENABLED = config(
     "RETENTION_ARCHIVE_ENABLED", default=True, cast=bool
 )
 RETENTION_ARCHIVE_CAP_MB = config("RETENTION_ARCHIVE_CAP_MB", default=200, cast=int)
+# [wave-95] Bound on the STAGED compressed archive file (the on-disk gzip
+# the streaming archiver writes before uploading). The raw cap above counts
+# uncompressed bytes mid-stream; this one counts the compressed stage after
+# gzip closes. 0 = reuse RETENTION_ARCHIVE_CAP_MB. Over the bound the job
+# skips archiving (same "over_cap" disposition as the raw cap: purged
+# unarchived, disk safety outranks archival completeness). NOTE: this bound
+# narrows archival coverage INDEPENDENTLY of RETENTION_ARCHIVE_CAP_MB —
+# raising the raw cap alone is silently defeated (staged > bound → over_cap
+# → unarchived deletion); raise BOTH envs together to widen coverage.
+# Rollback/widen dial: lower it (or set 0) to tie the bound to the raw cap.
+RETENTION_ARCHIVE_STAGE_MAX_MB = config(
+    "RETENTION_ARCHIVE_STAGE_MAX_MB", default=128, cast=int
+)
 # [railway-db-offload P1] Beat-side VACUUM FULL hook (purge_retention tail):
 # after a successful sweep, if no non-terminal job exists, the database is
 # over RETENTION_RECLAIM_MIN_GB and a table's dead-tuple share clears 20%,
@@ -301,6 +314,30 @@ RETENTION_ARCHIVE_CAP_MB = config("RETENTION_ARCHIVE_CAP_MB", default=200, cast=
 # than failing — approved risk, docs/plans/railway-db-offload-plan.md §6.
 RETENTION_RECLAIM_AUTO = config("RETENTION_RECLAIM_AUTO", default=True, cast=bool)
 RETENTION_RECLAIM_MIN_GB = config("RETENTION_RECLAIM_MIN_GB", default=8, cast=int)
+# [wave-95] Quiet-coast dial for the beat-side reclaim (tri-state).
+# -1 = strict legacy coast: any blocking job skips the run entirely
+# (byte-identical rollback to the pre-wave-95 behavior — no wait, no
+# headroom ceiling). 0 = never wait, proceed immediately. N > 0 = poll the
+# coast (checkpoint-WRITING statuses only: pending/running/waiting_approval;
+# the parked statuses write nothing while parked) for up to N minutes, then
+# PROCEED ANYWAY — the ACCESS EXCLUSIVE lock makes a starting writer wait,
+# not fail (same approved risk as above). Rollback dial: -1 (or gate #1
+# RETENTION_RECLAIM_AUTO=0).
+RETENTION_RECLAIM_MAX_WAIT_MINUTES = config(
+    "RETENTION_RECLAIM_MAX_WAIT_MINUTES", default=15, cast=int
+)
+# [wave-95] Pre-vacuum headroom ceiling, applied PER CANDIDATE: a trio table
+# is rewritten only when pg_database_size + ITS OWN pg_total_relation_size
+# fits under the ceiling; over-ceiling names are reported in
+# reclaim["tables_dropped_over_ceiling"] and the hard skip
+# db_over_ceiling:... fires only when NO candidate fits. 0/negative
+# disables in place. This is a DB-visible PROXY only — SQL cannot see the
+# Railway host volume's free space — so derive it from the volume size
+# (default 64 GiB = 80% of the current 80 GB volume; raise it only after a
+# volume expansion). Runbook: docs/plans/wave95-db-shrink-plan.md §6.
+RETENTION_RECLAIM_DB_CEILING_GB = config(
+    "RETENTION_RECLAIM_DB_CEILING_GB", default=64, cast=int
+)
 # [checkpoint-diet] Completed/cancelled jobs' langgraph checkpoint trio is
 # dead value (~98 MB/job of write-amplified superstep history, zero readers
 # once terminal): the nightly purge deletes it after RETENTION_DIET_GRACE_HOURS,
@@ -309,6 +346,17 @@ RETENTION_RECLAIM_MIN_GB = config("RETENTION_RECLAIM_MIN_GB", default=8, cast=in
 # RETENTION_DIET_ENABLED=0.
 RETENTION_DIET_ENABLED = config("RETENTION_DIET_ENABLED", default=True, cast=bool)
 RETENTION_DIET_GRACE_HOURS = config("RETENTION_DIET_GRACE_HOURS", default=24, cast=int)
+# [wave-95] Failed-trio diet window (DAYS): failed jobs whose terminal stamp
+# sits in the band [purge_failed_cutoff, diet_failed_cutoff) — older than
+# this dial but still inside RETENTION_DAYS_FAILED — have their checkpoint
+# trio FM-ARCHIVED then trimmed (ScrapeJob row + children stay). The purge
+# still owns everything older than RETENTION_DAYS_FAILED, so at the default
+# 7 (= RETENTION_DAYS_FAILED) the band is empty by arithmetic and the leg
+# does zero work, zero queries. Values BELOW the purge window shorten the
+# trio's forensic lifetime (D1 insurance preserved: archived first; an FM
+# outage keeps the rows and aborts the leg). 0 disables the failed leg;
+# master kill switch RETENTION_DIET_ENABLED=0 kills both diet legs.
+RETENTION_DIET_FAILED_DAYS = config("RETENTION_DIET_FAILED_DAYS", default=7, cast=int)
 
 # Fold B5: delivery HTTP must never share the scrape workers' 3-slot pool —
 # one hung partner endpoint ≈ 10 min of zero scrape capacity otherwise.
