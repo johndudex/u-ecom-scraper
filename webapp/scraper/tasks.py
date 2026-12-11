@@ -1467,6 +1467,141 @@ _TASK_FAILURE_SENDERS = {
     "scraper.tasks.resume_scrape_task",
 }
 
+# [wave-96 B1] Auto-rescue scope: ONLY the main scrape task's deaths. C1 —
+# resume_scrape_task deaths stay finalize-FAILED: approval-continuation
+# re-entry is owned by the dedicated stuck-approved watchdog, its rows carry
+# approval-specific state a plain re-dispatch would bypass, and rescraping a
+# mid-approval row risks a silent rebuild where an interrupt resume was owed.
+_WORKER_LOST_RESCUE_SENDER = "scraper.tasks.run_scrape_task"
+# [wave-96 C6] Machine-grepable tokens — message-only (no failure_class DB
+# column); they compose with site_history._OUTAGE_TOKENS ("workerlost" hits
+# the lowercased "WorkerLostError" in the detail). They are written ONLY
+# when the rescue is enabled and the death matched the shape (rescued OR
+# poison-cap-refused); WORKER_LOST_RESCUE=0 writes today's message without
+# any token.
+_WORKER_LOST_RESCUE_TOKEN = "[WORKER-LOST-OOM]"
+_WORKER_LOST_FAILURE_CLASS_TOKEN = "failure_class=worker_oom"
+# C2 floor = JOB_EXEC_LOCK_TTL_S (300, defined below) + 60: strictly above
+# the exec-lock TTL so the dead child's SETNX key has expired before the
+# re-entry attempts acquire (run_scrape_task refuses while held).
+_WORKER_LOST_RESCUE_FLOOR_S = 360
+
+
+def _worker_lost_rescue_enabled() -> bool:
+    """[wave-96 C6] Kill switch: ``WORKER_LOST_RESCUE=0`` restores the
+    wave-14 behavior byte-for-byte (no rescue, no tokens anywhere). Read at
+    call time so operators can flip it without a redeploy."""
+    return os.environ.get("WORKER_LOST_RESCUE", "1") != "0"
+
+
+def _worker_lost_rescue_max() -> int:
+    """[wave-96 B1] Poison-job cap: rescue at most N times per job (default
+    1). Shares ``redispatch_count`` with the provider resumer's
+    PROVIDER_REDRIVE_MAX — verified conservative-correct: any automatic
+    re-drive already consumed counts against this budget, and a job that
+    OOMs every run can loop at most once."""
+    try:
+        return int(os.environ.get("WORKER_LOST_RESCUE_MAX", "1"))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _worker_lost_rescue_countdown(job_id: int) -> int:
+    """[wave-96 C2] ``360 + (job_id % 10) * 30`` → 360-630s. The modulo
+    jitter is deterministic per job (testable, no randomness source) and
+    desynchronizes a same-tick N-way OOM re-peak: three victims rescued in
+    the same tick would otherwise all re-enter at t+360 and re-form the
+    exact 3-way peak that killed them."""
+    return _WORKER_LOST_RESCUE_FLOOR_S + (int(job_id) % 10) * 30
+
+
+def _rescue_or_refuse_worker_lost(job, detail: str) -> None:
+    """[wave-96 B1] Auto-rescue (or honestly refuse) one WorkerLost death of
+    the main scrape task.
+
+    Mirrors the provider-park resumer's claim pattern: one rowcount UPDATE
+    flips RUNNING→PENDING (redispatch_count+1, completed_at=None per the
+    W93.1-5 latch discipline, error_message stamped with the
+    [WORKER-LOST-OOM] / failure_class=worker_oom tokens — no DB column, the
+    tokens ARE the message) and only the winning caller re-publishes through
+    the keystone ``dispatch_scrape_job`` with the C2 countdown.
+
+    Exec lock: the dead child's owner token (``pid:uuid``, minted inside
+    run_scrape_task, never persisted) is unknowable in the worker parent, so
+    ``JobExecutionLock.release(job_id, owner=...)`` cannot be called
+    correctly here — the rescue leans on the C2 countdown floor instead
+    (360s > the 300s TTL): the key has self-expired before re-entry tries
+    acquire, so the refuse path cannot bounce the rescued row.
+    """
+    if (job.redispatch_count or 0) >= _worker_lost_rescue_max():
+        # Poison cap exhausted — the operator-facing honest terminal. The
+        # tokens are DELIBERATE here (unlike the kill-switch path): this is
+        # the "this job OOMed before" signal.
+        message = (
+            f"{_WORKER_LOST_RESCUE_TOKEN} "
+            f"{_WORKER_LOST_FAILURE_CLASS_TOKEN} Worker child process died "
+            f"mid-job ({detail}). Automatic rescue refused — rescue budget "
+            f"exhausted (redispatch_count={job.redispatch_count} of "
+            f"{_worker_lost_rescue_max()}): this job OOMed before; free "
+            f"worker memory or raise WORKER_LOST_RESCUE_MAX, then re-drive "
+            f"manually."
+        )
+        logger.error(
+            "Job %s: %s rescue budget exhausted — finalize FAILED",
+            job.id,
+            _WORKER_LOST_RESCUE_TOKEN,
+        )
+        _finalize_job_failed(job.id, message, close_steps=True)
+        return
+    rescued_msg = (
+        f"{_WORKER_LOST_RESCUE_TOKEN} "
+        f"{_WORKER_LOST_FAILURE_CLASS_TOKEN} Worker child process died "
+        f"mid-job ({detail}); auto-rescued once."
+    )
+    claimed = ScrapeJob.objects.filter(
+        pk=job.id, status=ScrapeJob.STATUS_RUNNING
+    ).update(
+        status=ScrapeJob.STATUS_PENDING,
+        redispatch_count=F("redispatch_count") + 1,
+        # [wave-93.1 W93.1-5] a non-terminal re-stamp promotes a fresh
+        # episode — the stale terminal stamp must not latch the row.
+        completed_at=None,
+        error_message=rescued_msg,
+    )
+    if not claimed:
+        # Cancel stamps CANCELLED / the watchdog stamps FAILED BEFORE revoke
+        # — whoever flipped the row in the death→rescue window owns it now;
+        # rescue only rows still RUNNING at claim time.
+        logger.warning(
+            "Job %s: %s rescue claim lost — row left to its new owner",
+            job.id,
+            _WORKER_LOST_RESCUE_TOKEN,
+        )
+        return
+    countdown = _worker_lost_rescue_countdown(job.id)
+    logger.warning(
+        "Job %s: %s %s — worker child died mid-job (%s); auto-rescue "
+        "re-dispatch in %ds (past the exec-lock TTL + jitter)",
+        job.id,
+        _WORKER_LOST_RESCUE_TOKEN,
+        _WORKER_LOST_FAILURE_CLASS_TOKEN,
+        detail,
+        countdown,
+    )
+    try:
+        dispatch_scrape_job(job.id, rescrape=_reuse_eligible(job), countdown=countdown)
+    except Exception as exc:
+        # dispatch_scrape_job already reverted its task-id stamp: the row is
+        # PENDING + "" — the recoverable "never dispatched" signature the
+        # wave-15 sweep keys on. Say so loudly; no further mutation here.
+        logger.error(
+            "Job %s: %s rescue publish failed (%s) — row left PENDING with "
+            "the recoverable never-dispatched signature",
+            job.id,
+            _WORKER_LOST_RESCUE_TOKEN,
+            exc,
+        )
+
 
 @task_failure.connect
 def _on_task_process_death(
@@ -1498,6 +1633,17 @@ def _on_task_process_death(
         detail = f"{type(exception).__name__}: {exception}"
         if exitcode is not None:
             detail += f" (exitcode={exitcode})"
+        if (
+            _worker_lost_rescue_enabled()
+            and isinstance(exception, _BilliardWorkerLostError)
+            and getattr(sender, "name", None) == _WORKER_LOST_RESCUE_SENDER
+        ):
+            # [wave-96 B1] Shape gate (C1) passed: a WorkerLost death of the
+            # MAIN scrape task with the kill switch off. The RUNNING-only
+            # guard above is what makes this race-safe with cancel/watchdog
+            # (both stamp terminal BEFORE revoke) — kept strictly as-is.
+            _rescue_or_refuse_worker_lost(job, detail)
+            return
         message = (
             f"Worker child process died mid-job ({detail}). This class means "
             f"the celery worker's child was SIGKILLed — almost always container "
@@ -1666,7 +1812,7 @@ def _same_site_hold_budget() -> int:
         return 180
 
 
-def dispatch_scrape_job(job_id: int, **kwargs) -> str:
+def dispatch_scrape_job(job_id: int, countdown: int = 0, **kwargs) -> str:
     """Publish ``run_scrape_task`` with a client-generated task id, stamped on
     the job row BEFORE the publish.
 
@@ -1690,6 +1836,15 @@ def dispatch_scrape_job(job_id: int, **kwargs) -> str:
     signature and simply waits. ``resume_maintenance_held_jobs`` drains
     those rows when the lock is lifted. Returning "" is safe for every
     caller: the return value has always been advisory.
+
+    [wave-96 B1/BL2] ``countdown`` is a PUBLISH OPTION, not a task kwarg: it
+    is bound as an explicit parameter here (so it never reaches ``kwargs``),
+    and forwarded into both ``apply_async`` branches as a celery publish
+    option when > 0. A naive ``countdown=`` kwarg would land inside
+    ``run_scrape_task``'s signature and TypeError at execution — stranding
+    the row PENDING with a stamped id, invisible to the wave-15 sweep.
+    Default 0 publishes exactly as before: every existing call site is
+    unchanged.
     """
     from .models import MaintenanceLock
 
@@ -1699,6 +1854,8 @@ def dispatch_scrape_job(job_id: int, **kwargs) -> str:
             job_id,
         )
         return ""
+    _countdown = int(countdown or 0)
+    _publish_opts: dict = {"countdown": _countdown} if _countdown > 0 else {}
     task_id = str(uuid4())
     # [wave-67 Q3] Micro-lane route decided at this mandated choke point:
     # url_list with a known, tiny seed list AND a fresh micro-worker
@@ -1726,11 +1883,13 @@ def dispatch_scrape_job(job_id: int, **kwargs) -> str:
     try:
         if _route:
             run_scrape_task.apply_async(
-                args=(job_id,), kwargs=kwargs, task_id=task_id, queue=_route
+                args=(job_id,), kwargs=kwargs, task_id=task_id, queue=_route,
+                **_publish_opts,
             )
         else:
             run_scrape_task.apply_async(
-                args=(job_id,), kwargs=kwargs, task_id=task_id
+                args=(job_id,), kwargs=kwargs, task_id=task_id,
+                **_publish_opts,
             )
     except Exception:
         ScrapeJob.objects.filter(pk=job_id, celery_task_id=task_id).update(
@@ -1907,12 +2066,35 @@ def _worker_alive_recent(job_id: int) -> bool:
         return False
 
 
+def _child_rss_kb() -> str:
+    """[wave-96 B2] Child RSS (kB) from /proc/self/status ``VmRSS`` — the
+    beat runs inside the child, so this is the scrape process's own working
+    set, and the [WORKER-ALIVE] lines become a free per-job RSS series (the
+    measurement that makes the A1b/A2 memory tuning empirical post-deploy).
+    Tolerant by design: /proc absent (non-Linux, hardened container) or an
+    unparsable line degrades to "?" and the beat still fires. Log-only — no
+    downstream parser exists; keep the ``child alive (pid`` substring."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return str(int(line.split()[1]))
+    except Exception:
+        pass
+    return "?"
+
+
 def _worker_alive_loop(job_id: int, stop: threading.Event) -> None:
     """Emit a ``[WORKER-ALIVE]`` beat every 60s while the job runs: first
     beat synchronous at t=0 (stamps the receipt moment, mirroring
     _start_heartbeat's convention), then one line per interval until stopped."""
     while True:
-        logger.info("Job %d: [WORKER-ALIVE] child alive (pid %d)", job_id, os.getpid())
+        logger.info(
+            "Job %d: [WORKER-ALIVE] child alive (pid %d, rss %s)",
+            job_id,
+            os.getpid(),
+            _child_rss_kb(),
+        )
         _write_worker_alive(job_id)
         if stop.wait(WORKER_ALIVE_INTERVAL_S):
             return
