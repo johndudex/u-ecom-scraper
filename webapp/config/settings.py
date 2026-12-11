@@ -144,8 +144,29 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 # child SIGKILL (jobs 79/80 died within 320 ms of each other at 14:00:01).
 # 1.2g per child × 2 = 2.4g leaves the parent + headroom under 3g, and the
 # (warm, lossless) recycle now fires before the kernel has to.
+#
+# [wave-96 A1b] PROD GEOMETRY — the 2 GB Railway container basis CORRECTS the
+# jobs-79/80 framing above, which assumed the local compose 3g mem_limit
+# (docs/railway-memory-optimization-review.md:39, :55, :100 — peaked 1.67/2 GB
+# once in a week; the Dec-09/10 OOM RCAs ARE that multi-child peak arriving
+# daily). The knob only protects prod if concurrency × ceiling + parent fits
+# UNDER the kernel limit — otherwise the OOM-killer intervenes first:
+#   --concurrency=3 (old Railway startCommand): 3 × 850 MB = 2550 MB + parent
+#     ≈ 2.7-2.8 GB > 2 GB — the knob structurally cannot fire first, so 850 MB
+#     alone does NOT fix prod geometry.
+#   --concurrency=2 (REQUIRED PAIRED change, one atomic geometry change):
+#     2 × 850 MB = 1700 MB + parent ≈ 1.85-1.95 GB < 2 GB — knob-first holds
+#     (~50-150 MB headroom).
+#   keeping concurrency 3 would need per-child ≤ (2048 − 200 parent − ~80
+#     headroom)/3 ≈ 580-590 MB, which binds on nearly every scrape task
+#     (observed child RSS reaches 1.2 GB+) → fork-bomb recycles at every
+#     task boundary. RECOMMENDED AGAINST as first choice; viable only if the
+#     live cgroup read verifies the limit is ≥3 GB.
+# Rollback: CELERY_WORKER_MAX_MEMORY_PER_CHILD=1228800 env + concurrency back
+# to 3. Cost when the ceiling fires: a fork at a task boundary; job state
+# lives in postgres checkpoints/workspace, nothing is lost.
 CELERY_WORKER_MAX_MEMORY_PER_CHILD = config(
-    "CELERY_WORKER_MAX_MEMORY_PER_CHILD", default=1228800, cast=int
+    "CELERY_WORKER_MAX_MEMORY_PER_CHILD", default=870400, cast=int
 )
 CELERY_WORKER_MAX_TASKS_PER_CHILD = config(
     "CELERY_WORKER_MAX_TASKS_PER_CHILD", default=10, cast=int
