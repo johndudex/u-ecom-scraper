@@ -73,6 +73,14 @@ DEFAULT_BOOT_TIMEOUT_S = 600.0
 DEFAULT_REQUEST_TIMEOUT_S = 10.0
 DEFAULT_TERM_GRACE_S = 10.0
 DEFAULT_URL = "http://127.0.0.1:8001/health"
+# [E2E-T1 red finding] The canary cannot target /health: its body is ~1.9KB
+# at idle, under the fingerprint rung's len(html) > 2000 content gate
+# (probe.py:1813/:1985-1987) — every canary fetch fails "fingerprint fetch
+# rejected (block=unknown)" and arm-on-first-success keeps layer 3 LOG-ONLY
+# forever (live-caught on the primary, 2026-12-11). /openapi.json is 200 +
+# ~11.8KB schema-deterministic and rides the SAME executor lane — live
+# re-verified through the exact payload: success:true, sustained_fetches:5.
+DEFAULT_CANARY_URL = "http://127.0.0.1:8001/openapi.json"
 
 # wave-96 A3 knobs (plan §1 row A3 / §3.5)
 DEFAULT_HEALTH_FAILS = 5
@@ -186,14 +194,17 @@ def _probe_queue(health: object) -> int:
 
 
 def canary_payload(
-    url: str = DEFAULT_URL, timeout_s: float = DEFAULT_CANARY_TIMEOUT_S
+    url: str = DEFAULT_CANARY_URL, timeout_s: float = DEFAULT_CANARY_TIMEOUT_S
 ) -> dict:
-    """[BL1] The probe-lane canary request body: the service's OWN loopback
-    /health fetched through its OWN ``fingerprint_chrome_none`` rung —
-    internal only, no external site, no quota burn, deterministic target.
-    (direct_http is DEAD on this payload, live-tested: the server clamps it
-    to 15s where the sustain-budget arithmetic hard-fails a HEALTHY lane —
-    never regress to it.)"""
+    """[BL1] The probe-lane canary request body: an INTERNAL page of the
+    service itself (``/openapi.json`` — 200 + ~11.8KB schema-deterministic)
+    fetched through its OWN ``fingerprint_chrome_none`` rung — internal
+    only, no external site, no quota burn, deterministic target, and it
+    PASSES the rung's len(html) > 2000 content gate that rejects the ~1.9KB
+    /health body (see DEFAULT_CANARY_URL). (direct_http is DEAD on this
+    payload, live-tested: the server clamps it to 15s where the
+    sustain-budget arithmetic hard-fails a HEALTHY lane — never regress to
+    it.)"""
     return {
         "url": url,
         "method": CANARY_METHOD,
@@ -351,6 +362,7 @@ def supervise(
     canary_timeout_s = float(
         os.getenv("SELFHEAL_CANARY_TIMEOUT_S", DEFAULT_CANARY_TIMEOUT_S)
     )
+    canary_url = os.getenv("SELFHEAL_CANARY_URL", DEFAULT_CANARY_URL)
     if canary is _AUTO:
         canary = _build_canary()
 
@@ -491,7 +503,7 @@ def supervise(
                     outcome = canary_attempt(
                         canary_endpoint,
                         canary_client_timeout_s,
-                        payload=canary_payload(url, int(canary_timeout_s)),
+                        payload=canary_payload(canary_url, int(canary_timeout_s)),
                     )
                     canary_verdict = canary.observe(outcome)
                     if not canary.armed:

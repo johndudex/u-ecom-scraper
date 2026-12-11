@@ -38,6 +38,15 @@ selfheal = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(selfheal)
 
 HEALTH_URL = "http://127.0.0.1:8001/health"
+# [E2E-T1 red finding, 2026-12-11] /health is NOT a viable canary target:
+# its body is ~1.9KB at idle, UNDER the fingerprint rung's
+# len(html) > 2000 content gate (probe.py:1813/:1985-1987) — every canary
+# fetch returns success:false "fingerprint fetch rejected (block=unknown)"
+# and the arm-on-first-success discipline keeps layer 3 LOG-ONLY forever
+# (live-caught on the primary: "canary never armed within the 600s boot
+# grace"). /openapi.json is 200 + ~11.8KB schema-deterministic — live
+# re-verified through the exact payload: success:true, sustained_fetches:5.
+CANARY_URL = "http://127.0.0.1:8001/openapi.json"
 PROBE_SINGLE = "http://127.0.0.1:8001/probe-single"
 
 
@@ -160,8 +169,11 @@ class TestCanaryPayloadAndClassification:
         # RED (BL1): pin the payload against a regression to the dead
         # direct_http method (live-tested DOA: sustain budget hard-fails a
         # HEALTHY lane, so the canary would never arm).
+        # RED-2 (E2E-T1): pin the target to /openapi.json — /health's ~1.9KB
+        # body fails the rung's >2000B content gate, so the canary could
+        # never arm on a healthy idle service (see CANARY_URL note).
         assert selfheal.canary_payload() == {
-            "url": HEALTH_URL,
+            "url": CANARY_URL,
             "method": "fingerprint_chrome_none",
             "timeout": 20,
             "country": "none",
