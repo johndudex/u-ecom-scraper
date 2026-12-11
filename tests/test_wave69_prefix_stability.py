@@ -236,10 +236,17 @@ def _history_three_ages():
     ]
 
 
+@override_settings(LLM_INPUT_CAP_CHARS=0)
 def test_stub_persisted_with_id_and_full_fields():
     """The hook must return {'messages': [clone]} for the stubbed turn and the
     clone must carry the ORIGINAL id + full field set (usage_metadata,
-    additional_kwargs, response_metadata, tool_calls with ids)."""
+    additional_kwargs, response_metadata, tool_calls with ids).
+
+    [wave-96 A2/C8 extension] same rationale as the 60-turn sim below: this
+    fixture's 810K window was built against the no-ceiling 1.2M deepseek
+    walk; under the 400K default the ceiling cuts the stubbed clone OUT of
+    the kept window entirely (KeyError on kept_by_id['m0']) — cap=0 pins
+    the pre-A2 walk these wave-69 properties were proven on."""
     msgs = _history_three_ages()
     msgs[1].usage_metadata = {"input_tokens": 10, "output_tokens": 5}
     msgs[1].additional_kwargs = {"model_provider": "openrouter"}
@@ -262,11 +269,17 @@ def test_stub_persisted_with_id_and_full_fields():
     assert "SYSTEM MARKER" in kept_by_id[clone.id].tool_calls[0]["args"]["content"]
 
 
+@override_settings(LLM_INPUT_CAP_CHARS=0)
 def test_stub_changes_bytes_exactly_once():
     """pass1: m0 rides full (latest-turn exemption was m1's? no — m1 is the
     newest tool-call turn, so m0 is stubbed ON pass1 here; the exactly-once
     property is what matters): bytes(m0) after the stub pass are frozen for
-    every later pass."""
+    every later pass.
+
+    [wave-96 A2/C8 extension] cap=0 pins the pre-A2 1.2M walk — same
+    rationale as test_stub_persisted_with_id_and_full_fields above (the
+    400K default would cut the fixture's big openers and break the
+    exactly-once observation this test exists to make)."""
     h = _hook(model_id=DS_ID, writer_lane=True)
     msgs = _history_three_ages()
 
@@ -294,6 +307,7 @@ def test_stub_changes_bytes_exactly_once():
 # ── append-only simulation (60 turns) ─────────────────────────────────────
 
 
+@override_settings(LLM_INPUT_CAP_CHARS=0)
 def test_append_only_60_turns_prefix_discipline():
     """60-turn writer window under the deepseek writer cap:
     - no id ever appears twice in one turn's model input;
@@ -301,6 +315,12 @@ def test_append_only_60_turns_prefix_discipline():
       (the exactly-once stub);
     - drops (when the cascade finally fires) only ever remove a contiguous
       HEAD of the previous turn's kept window — never a middle hole.
+
+    [wave-96 A2/C8] the override pins this sim to the pre-A2 walk: under
+    the new 400K default ceiling the big-turn windows (441-472K measured)
+    would cap FIRST and the ``<= 1_200_000`` assertions below would stay
+    green but VACUOUS — no longer exercising the 1.2M cascade this test
+    exists to pin. cap=0 restores the exact wave-69 walk.
     """
     h = _hook(model_id=DS_ID, writer_lane=True)
     state: list = [_seed(30_000)]

@@ -571,6 +571,31 @@ LLM_TRUNCATION_MAX_CHARS = config("LLM_TRUNCATION_MAX_CHARS", default=180000, ca
 # (effective model id contains "deepseek"); everyone else keeps 180K.
 # Rollback: set the env to 180000.
 LLM_TRUNCATION_MAX_CHARS_DEEPSEEK = config("LLM_TRUNCATION_MAX_CHARS_DEEPSEEK", default=1200000, cast=int)
+# [wave-96 A2] absolute pre-model input ceiling — an ANTI-REGROWTH guardrail
+# against the 1.2M legal max, NOT the OOM fix (the Dec-2026 ratchet killer
+# was tasks-since-spawn vs the recycle knob; the recycle geometry + rescue
+# lane are that cure). Applied AFTER the wave-69 lane resolution inside the
+# SAME walk (subagents._make_pre_model_hook): the ceiling only changes the
+# budget number the existing walk targets — seed never trimmed, cascade
+# hard-cap, forward-only floor, arg stubs untouched, so every wave-69
+# prefix-stability property is inherited. 400000 = 1.3× the worst
+# RCA-observed window (~310K) → binds on NOTHING observed today. An
+# 80-100K cap (the RCA directive) was REJECTED: it binds on every observed
+# window (150-310K pre-model peaks), forcing oldest-drop churn on every
+# turn of every lane — reversing the measured wave-69 economics (205→64
+# min, writer 4-14× cheaper, cache-hit 0.97+) — and it would NOT have
+# prevented the incident (a 310K window is ~0.3 MB text ≈ single-digit MB
+# heap; see plan §8.2). 0 = disabled (wave-69 byte-identical); >=1200000
+# ≡ off (can never bind on the 1.2M deepseek writer cap).
+LLM_INPUT_CAP_CHARS = config("LLM_INPUT_CAP_CHARS", default=400000, cast=int)
+# [wave-96 A2] writer-lane escape hatch: 0 = follow the global cap; > 0 =
+# the writer lane's ceiling instead. §3.3 escalation trigger: writer
+# cache-hit < 0.9 OR writer $/window +20% for 2 consecutive days → set
+# 1200000 (env flip, no redeploy; analysis lanes stay capped). Stated
+# plainly: the hatch removes ALL input-size protection on the heaviest
+# lane — a deliberate monitored trade; if it stays set for a week, re-tune
+# the ceiling in code instead.
+LLM_INPUT_CAP_CHARS_WRITER = config("LLM_INPUT_CAP_CHARS_WRITER", default=0, cast=int)
 LLM_TRUNCATION_PER_MSG_CAP = config("LLM_TRUNCATION_PER_MSG_CAP", default=8000, cast=int)
 # [wave-23 W23-3] Tool RESULT messages get a bigger in-context cap — an 8K
 # view of a 50K read_file page drove the 22-read paging spiral (prod 374:

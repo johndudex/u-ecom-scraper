@@ -1110,6 +1110,32 @@ def _trunc_max_chars_deepseek() -> int:
         return 1_200_000
 
 
+def _trunc_input_cap_chars() -> int:
+    """[wave-96 A2] absolute pre-model input ceiling (lazy read). Anti-
+    regrowth guardrail vs the 1.2M legal max: default 400K binds on nothing
+    observed (worst RCA window ~310K) — it only forbids regrowth toward the
+    legal maximum. 0 = disabled (wave-69 byte-identical); >=1200000 ≡ off.
+    NOT the OOM fix — see settings.py comment + plan §8.2."""
+    try:
+        from django.conf import settings
+
+        return int(getattr(settings, "LLM_INPUT_CAP_CHARS", 400_000))
+    except Exception:
+        return 400_000
+
+
+def _trunc_input_cap_chars_writer() -> int:
+    """[wave-96 A2] writer-lane ceiling override (lazy read). 0 = follow
+    the global cap; > 0 = the writer lane's ceiling instead (the §3.3 econ
+    escape hatch — env flip, no redeploy)."""
+    try:
+        from django.conf import settings
+
+        return int(getattr(settings, "LLM_INPUT_CAP_CHARS_WRITER", 0))
+    except Exception:
+        return 0
+
+
 def _make_pre_model_hook(
     embed_chars: int = 0, model_id: str = "", writer_lane: bool = False
 ):
@@ -1174,6 +1200,17 @@ def _make_pre_model_hook(
         # prefix-friendly cap; everyone else keeps legacy.
         if writer_lane and "deepseek" in str(model_id or "").lower():
             max_chars = _trunc_max_chars_deepseek()
+        # [wave-96 A2] absolute pre-model ceiling, applied AFTER the lane
+        # resolution in the SAME walk: writer override first (0 = follow
+        # the global), then the global (0 = disabled). The ceiling only
+        # lowers the budget number the existing walk targets — seed never
+        # trimmed, cascade hard-cap, forward-only floor, arg stubs all
+        # behave exactly as before (wave-69 prefix-stability properties
+        # inherited as-is). Mode 'off' already returned above: it still
+        # wins FIRST, before any ceiling is read.
+        _ceiling = _trunc_input_cap_chars_writer() or _trunc_input_cap_chars()
+        if _ceiling and _ceiling < max_chars:
+            max_chars = _ceiling
 
         messages = input_dict.get("messages", [])
         if not messages:
