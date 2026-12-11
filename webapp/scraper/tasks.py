@@ -1986,9 +1986,13 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
     # [wave-67 T1] claimed_at rides the ATOMIC claim UPDATE — this is the
     # true task receipt; started_at lags it by the claim→graph gap (8-51min
     # observed), which the queue watchdogs need to see as data.
+    # [wave-93.1 W93.1-5] completed_at=None: a re-dispatched row that still
+    # carries the PRIOR episode's stamp (the prod-2647 latch: pending +
+    # completed_at set renders inprogress forever) enters this episode clean.
     _claim_values = {
         "status": ScrapeJob.STATUS_RUNNING,
         "claimed_at": timezone.now(),
+        "completed_at": None,
     }
     if _task_id:  # eager / always_eager test runs have no real task id
         _claim_pred |= Q(status=ScrapeJob.STATUS_RUNNING, celery_task_id=_task_id)
@@ -2239,6 +2243,9 @@ def _run_graph_job(job: ScrapeJob, rescrape: bool = False, force_full: bool = Fa
             started_at=_started_at,
             graph_thread_id=thread_id,
             redrive_count=0,  # [wave-67 Q5] graph reached — pre-graph counter done
+            # [wave-93.1 W93.1-5] a stale prior-episode stamp must not ride
+            # into this one (the prod-2647 latch shape).
+            completed_at=None,
         )
     )
     if not stamped:
@@ -2445,6 +2452,10 @@ def _resume_scrape_locked(job_id: int, job: ScrapeJob, human_response: Any) -> N
                 .update(
                     status=ScrapeJob.STATUS_RUNNING,
                     claimed_at=timezone.now(),
+                    # [wave-93.1 W93.1-5] same latch discipline as the dispatch
+                    # claim: a stale prior-episode stamp never survives a
+                    # non-terminal re-stamp.
+                    completed_at=None,
                 )
             )
             if not resumed:
@@ -7223,7 +7234,13 @@ def resume_parked_jobs() -> None:
             if result.get("success"):
                 updated = ScrapeJob.objects.filter(
                     pk=job.pk, status=ScrapeJob.STATUS_PARKED
-                ).update(status=ScrapeJob.STATUS_PENDING, error_message="")
+                ).update(
+                    status=ScrapeJob.STATUS_PENDING,
+                    error_message="",
+                    # [wave-93.1 W93.1-5] promote ⇒ fresh episode: clear any
+                    # stale prior-episode completed_at (the prod-2647 latch).
+                    completed_at=None,
+                )
                 if updated:
                     promoted += 1
                     logger.warning(
@@ -7839,6 +7856,8 @@ def resume_provider_dead_jobs() -> dict:
         ).update(
             status=ScrapeJob.STATUS_PENDING,
             redispatch_count=(row["redispatch_count"] or 0) + 1,
+            # [wave-93.1 W93.1-5] promote ⇒ fresh episode (latch fix).
+            completed_at=None,
         )
         if not claimed:
             continue
@@ -7976,6 +7995,8 @@ def resume_browser_unavailable_jobs() -> dict:
             status=ScrapeJob.STATUS_PENDING,
             parked_seconds=(row["parked_seconds"] or 0) + int(episode),
             last_parked_at=None,
+            # [wave-93.1 W93.1-5] promote ⇒ fresh episode (latch fix).
+            completed_at=None,
         )
         if not claimed:
             continue
