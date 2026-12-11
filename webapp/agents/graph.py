@@ -6645,6 +6645,16 @@ def _reverify_transport(
     Advances through the SAME honesty rules as the tester cascade — including
     the wave-67 S3 url_list skip of ``http_navigation``.
 
+    [wave-93.1 W93.1-4a] Same-cycle blocked-rung guard: the pick that STANDS
+    when the probe budget is spent (goto=None → a committed writer window)
+    never maps to a rung whose LATEST this-cycle verdict is a measured BLOCK
+    — the guard advances the ladder (then the tier axis) at probe cost zero,
+    exhausting honestly when nothing unblocked remains. A later CLEAN
+    re-measure of the same rung clears the block (fresh evidence overrides;
+    the wave-67 "re-verify the advanced pick" rescue is intact). The measured
+    blocks travel on the analysis as ``reverify_blocked_rungs`` (RCA 2481
+    seq 431-434 / 2482 seq 463-464 / 2647 seq 657-658).
+
     Bounded by ``_TRANSPORT_REVERIFY_MAX_PROBES``; when the budget is spent
     with rungs still standing, the LAST pick stands unverified — the probe
     never routes a job out on its own. Returns
@@ -6652,6 +6662,27 @@ def _reverify_transport(
     the ladder/tier exhaustion handoff for the node's existing routing.
     """
     from .tools.probe_tools import probe_single_rung
+
+    # [wave-93.1 W93.1-4a] The rungs whose LATEST this-cycle verdict is a
+    # measured BLOCK (this call — the reverify runs once per _decide_strategy;
+    # a later clean re-measure of the same rung removes it — fresh evidence
+    # overrides, the wave-67 re-verify-the-advanced-pick contract stands).
+    # Same-cycle scope is the guard: cross-cycle, the block-advances below
+    # already record every blocked lane in strategies_tried, so a later
+    # cycle's ladder skips them without extra state (routing functions cannot
+    # mutate state anyway).
+    blocked_rungs: list[str] = []
+
+    def _restamp() -> None:
+        # RCA stamp: travels on the committed analysis (scraper_analysis.json
+        # / state) — the 2481/2482/2647 logs showed only the terminal CASCADE
+        # row, with no record of WHICH rungs this cycle had measured. A
+        # cleared set removes the key entirely (a fresh clean verdict leaves
+        # no phantom block behind the committed pick).
+        if blocked_rungs:
+            analysis["reverify_blocked_rungs"] = sorted(set(blocked_rungs))
+        else:
+            analysis.pop("reverify_blocked_rungs", None)
 
     for _ in range(max(1, int(_TRANSPORT_REVERIFY_MAX_PROBES))):
         rung = _reverify_probe_rung(analysis, method_that_worked)
@@ -6661,6 +6692,12 @@ def _reverify_transport(
         data = probe_single_rung(url, rung, job_id=job_id)
         if not _is_block_signature(data):
             if data.get("success"):
+                # a CLEAN re-measure of a rung this cycle earlier blocked is
+                # fresh evidence — the block no longer stands (the wave-67
+                # "re-verify the advanced pick" rescue stays intact).
+                if rung in blocked_rungs:
+                    blocked_rungs.remove(rung)
+                    _restamp()
                 _log_event_row(
                     job_id,
                     "scraper_analyzer",
@@ -6678,6 +6715,8 @@ def _reverify_transport(
             status = int(data.get("status_code") or 0)
         except (TypeError, ValueError):
             status = 0  # block-signature without a usable code — log it as 0
+        blocked_rungs.append(rung)
+        _restamp()
         _log_event_row(
             job_id,
             "scraper_analyzer",
@@ -6698,6 +6737,51 @@ def _reverify_transport(
         analysis, exhausted = _escalate_strategy(
             analysis, _all, skip_approvals=skip_approvals, input_mode=input_mode
         )
+        if exhausted:
+            if _two_dim_ladder_enabled():
+                tiered = _escalate_tier_axis(analysis)
+                if tiered is not None:
+                    analysis = tiered
+                    new_tried.append({
+                        "strategy": analysis.get("strategy"),
+                        "reason": (
+                            "transport re-verification: proxy-tier escalation "
+                            f"to {analysis.get('proxy_tier')} after ladder "
+                            "exhaustion"
+                        ),
+                        "tier": analysis.get("proxy_tier"),
+                    })
+                    continue
+            return analysis, new_tried, exhausted
+    # [wave-93.1 W93.1-4a] Budget-spent COMMIT guard: the probe budget is
+    # spent, but the pick that is about to stand (goto=None → a committed
+    # writer window) must not be a lane whose mapped rung THIS cycle measured
+    # BLOCKED (the seq 463→464 shape: playwright_residential BLOCKED, then
+    # "strategy-switch http_navigation→playwright"). Advance the ladder once
+    # more at probe cost zero — strategy axis, then the tier axis — until the
+    # standing pick's rung is unmeasured, or the ladder exhausts honestly
+    # (routes to cleanup/human_approval instead of a doomed writer window).
+    _guard_hops = 0
+    while _guard_hops < 8:  # bounded: strategy ladder × tier ladder
+        _guard_hops += 1
+        standing = _reverify_probe_rung(analysis, method_that_worked)
+        if not standing or standing not in blocked_rungs:
+            break
+        _pick = str(analysis.get("strategy") or "")
+        analysis, exhausted = _escalate_strategy(
+            analysis,
+            set(all_tried) | {_pick},
+            skip_approvals=skip_approvals,
+            input_mode=input_mode,
+        )
+        new_tried.append({
+            "strategy": analysis.get("strategy"),
+            "reason": (
+                f"transport re-verification: skipped a lane whose rung "
+                f"({standing}) was measured BLOCKED this cycle"
+            ),
+            "tier": analysis.get("proxy_tier"),
+        })
         if exhausted:
             if _two_dim_ladder_enabled():
                 tiered = _escalate_tier_axis(analysis)

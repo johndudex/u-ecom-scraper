@@ -666,9 +666,14 @@ def _remediation_scraper_diagnosis(report: dict) -> str | None:
     classifier overrode that expert diagnosis with the zero-item /
     coverage-failure heuristics, strategy-switched, and the writer
     regenerated near-identical drafts against the same context until a gate
-    killed the job. A diagnosis counts as concrete only when it carries a
-    ``field``, a ``fix``, or non-empty ``issues``; a bare
-    ``{"target": "scraper"}`` changes nothing (guards the heuristic's
+    killed the job. A diagnosis counts as concrete when it carries a
+    ``field``, a ``fix``, non-empty ``issues``, or — [wave-93.1 W93.1-4b] —
+    the PLURAL channels the production tester actually writes: a non-empty
+    ``fields`` list or a non-empty ``reason`` (job 2482 round 3: 12/12 rows
+    extracted, an explicit "fix the draft's discovery truncation, do NOT
+    switch strategy" verdict — and the navigate_error coverage heuristic
+    strategy-switched anyway, one discovery-retry from PASS). A bare
+    ``{"target": "scraper"}`` still changes nothing (guards the heuristic's
     "strategy never got a fair window" concern).
     """
     if not isinstance(report, dict):
@@ -692,6 +697,15 @@ def _remediation_scraper_diagnosis(report: dict) -> str | None:
         )
         if msg.strip():
             return msg.strip()
+    # [wave-93.1 W93.1-4b] the plural/verdict channels (yeti-class testers).
+    fields = rem.get("fields")
+    if isinstance(fields, (list, tuple)) and fields:
+        joined = ", ".join(str(f) for f in fields).strip()
+        if joined:
+            return joined
+    reason = str(rem.get("reason") or "").strip()
+    if reason:
+        return reason
     return None
 
 

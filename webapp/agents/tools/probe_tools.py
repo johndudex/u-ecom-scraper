@@ -556,6 +556,23 @@ def run_probe_with_captcha_check(
 
     country = _detect_country(url)
 
+    # [wave-93.1 W93.1-3] Flip-aware probe walk, evaluated ONCE here (cheap:
+    # the helper is exception-safe and returns None fast on the kill switch /
+    # no rows / a DB-guarded test env — every hostile outcome degrades to
+    # ``False`` so a non-flip-eligible walk is byte-identical to today).
+    # Consumed at the walk-end gate below: when this domain has a measured
+    # crawl-block record (>= MIN_BLOCK_JOBS failed jobs, zero completions),
+    # a walk that stopped at a fingerprint/plain sustained win must still
+    # spend the uc rung — a fingerprint identity is exactly the lie the
+    # writer layer weaponizes on yeti-class domains (job 2425: probed
+    # SUCCEEDED, extracted 0/156).
+    try:
+        from ..site_history import site_history_flip_signal
+
+        flip_eligible = site_history_flip_signal({"url": url}) is not None
+    except Exception:
+        flip_eligible = False
+
     cached = _get_cached_method(domain)
     skip_to = 0
     if cached and not cached.get("captcha_detected", False):
@@ -585,6 +602,9 @@ def run_probe_with_captcha_check(
     # [wave-33 C1a] set when browser-service answered 429 — the ladder parks
     # (no rung escalation) and the tail returns a throttled verdict.
     throttle_wait: float | None = None
+    # [wave-93.1 W93.1-3] set when a uc rung was actually POSTed this walk
+    # (ladder rung or the flip follow-up) — the follow-up never re-spends it.
+    uc_spent = False
 
     def _log_probe_step(message: str) -> None:
         """Write probe progress as a SessionLog entry so the watchdog
@@ -625,6 +645,7 @@ def run_probe_with_captcha_check(
         """Try a single escalation step. Returns data on success, None on fail."""
         nonlocal methods_tried, captcha_info, akamai_count, not_found_status
         nonlocal throttle_wait, captcha_count, rung_outcomes, last_status_code
+        nonlocal uc_spent
 
         # [wave-93] step-shaped payload wall: the uc rung (a full browser
         # launch per sustain fetch) sends SCRAPER_PROBE_UC_STEP_TIMEOUT_S
@@ -636,6 +657,7 @@ def run_probe_with_captcha_check(
             "uc_chrome_"
         )
         if _is_uc_step:
+            uc_spent = True
             _step_timeout = _uc_step_timeout_s()
         else:
             _step_timeout = min(PROBE_TIMEOUT, 90)
@@ -956,6 +978,55 @@ def run_probe_with_captcha_check(
             _walk(skip_to + 1, len(ESCALATION_STEPS))
     else:
         _walk(0, len(ESCALATION_STEPS))
+
+    # ── [wave-93.1 W93.1-3] Flip-aware probe walk ──────────────────────
+    # On a flip-eligible domain the walk's stop shapes (the phase-2 filter
+    # skipping every browser rung after an HTTP-family first win; the
+    # cache-skip pass trying ONLY the cached rung; the cache-skip restart
+    # ending at a prefix win) all finish WITHOUT ever POSTing uc_residential
+    # — the derivation then carries a measured fingerprint identity, which is
+    # exactly the measured lie the writer layer weaponizes on PX-class sites
+    # (job 2425: fingerprint probed SUCCEEDED → extraction 0/156). Spend the
+    # uc rung ONE more time so its success/failure is measured:
+    #   uc FAILS  → the walk completes with the fingerprint method as
+    #               method_that_worked (the attempt rides methods_tried /
+    #               rung_outcomes — the rung census);
+    #   uc WINS   → method_that_worked becomes the uc identity and the probe
+    #               cache stores the FINAL winner, so the next walk skips
+    #               straight to the uc identity.
+    # Bounded: ONE extra rung, the shared max_steps budget, no spend after a
+    # terminal 404/410 or a 429 park, and the SCRAPER_UC_TRANSPORT kill
+    # switch keeps the rollback ladder-identical. A non-flip-eligible domain
+    # (flip_eligible False) never reaches this gate — byte-identical walk.
+    if (
+        flip_eligible
+        and not uc_spent
+        and method_1 is not None
+        and not_found_status == 0
+        and throttle_wait is None
+        and uc_transport_enabled()
+        and (max_steps is None or attempts < max_steps)
+    ):
+        logger.info(
+            "probe_page[accessibility]: flip-eligible domain — spending the uc rung for %s",
+            url[:80],
+        )
+        _log_probe_step(
+            "Flip-eligible domain (measured site-history blocks, zero "
+            "completions) — spending uc_residential so the uc identity is "
+            "measured, not just the fingerprint rung the walk stopped on"
+        )
+        attempts += 1
+        uc_data = _try_single_step("uc_residential", "residential")
+        if uc_data is not None:
+            # uc SUSTAINED — promote it to the walk's winner (the primary
+            # return below carries it) and cache the FINAL identity.
+            method_1 = uc_data
+            _save_probe_cache(domain, uc_data)
+            _log_probe_step(
+                "uc_residential SUSTAINED — uc identity becomes "
+                "method_that_worked (flip walk)"
+            )
 
     # ── All done ──────────────────────────────────────────────────────
     if method_1:
