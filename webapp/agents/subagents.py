@@ -1201,14 +1201,19 @@ def _make_pre_model_hook(
         if writer_lane and "deepseek" in str(model_id or "").lower():
             max_chars = _trunc_max_chars_deepseek()
         # [wave-96 A2] absolute pre-model ceiling, applied AFTER the lane
-        # resolution in the SAME walk: writer override first (0 = follow
-        # the global), then the global (0 = disabled). The ceiling only
-        # lowers the budget number the existing walk targets — seed never
-        # trimmed, cascade hard-cap, forward-only floor, arg stubs all
-        # behave exactly as before (wave-69 prefix-stability properties
-        # inherited as-is). Mode 'off' already returned above: it still
-        # wins FIRST, before any ceiling is read.
-        _ceiling = _trunc_input_cap_chars_writer() or _trunc_input_cap_chars()
+        # resolution in the SAME walk: the WRITER override
+        # (LLM_INPUT_CAP_CHARS_WRITER, 0 = follow the global) caps the
+        # WRITER LANE ONLY — every other lane rides the global (0 =
+        # disabled). Lane-scoped per §3.3 prose: a low WRITER value must
+        # never silently re-cap non-writer lanes below their own budgets.
+        # The ceiling only lowers the budget number the existing walk
+        # targets — seed never trimmed, cascade hard-cap, forward-only
+        # floor, arg stubs all behave exactly as before (wave-69
+        # prefix-stability properties inherited as-is). Mode 'off' already
+        # returned above: it still wins FIRST, before any ceiling is read.
+        _global_cap = _trunc_input_cap_chars()
+        _writer_cap = _trunc_input_cap_chars_writer()
+        _ceiling = _writer_cap if (writer_lane and _writer_cap) else _global_cap
         if _ceiling and _ceiling < max_chars:
             max_chars = _ceiling
 

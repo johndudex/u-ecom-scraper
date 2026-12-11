@@ -268,14 +268,12 @@ def test_writer_override_replaces_global_for_writer_lane():
     the ``or``). Window ~129K content-bulk: exceeds BOTH caps, so the
     writer must be cut to its 99999 override, not the deeper 60000 global.
 
-    NOTE on the non-writer lane: the plan §3.3-mandated snippet
-    (``writer or global``) is deliberately NOT lane-scoped — a >0 WRITER
-    value replaces the global for EVERY lane. The §3.3 prose ("exempts the
-    writer lane") and the snippet coincide in every realistic config: the
-    escalation trigger sets WRITER=1200000, which cannot bind a non-writer
-    lane (its legacy budget is 180K — a ceiling above the budget is a
-    no-op), and the default 0 follows the global everywhere. This test
-    pins the SNIPPET's semantics (both lanes ride 99999 when set)."""
+    NOTE on the non-writer lane: [w96-a2 lane-scope fix] §3.3 prose wins —
+    WRITER>0 caps the WRITER LANE ONLY; other lanes keep the global. (The
+    plan's original ``writer or global`` snippet coincided with the prose
+    in every realistic config — the escalation trigger sets 1.2M, which
+    cannot bind a 180K non-writer budget — but a LOW WRITER value would
+    have silently capped non-writer lanes below their own budgets.)"""
     msgs = _content_input(n_msgs=16, msg_chars=20_000, seed_chars=200)
     with override_settings(
         LLM_INPUT_CAP_CHARS=60_000, LLM_INPUT_CAP_CHARS_WRITER=99_999
@@ -287,13 +285,14 @@ def test_writer_override_replaces_global_for_writer_lane():
         f"writer override did not replace the global: shipped {w_total} "
         "(must ride 99999, not the 60000 global)"
     )
-    # verbatim-snippet semantics: the WRITER value replaces the global for
-    # every lane (not lane-scoped) — the non-writer rides 99999 too, well
-    # above its own 60K global.
+    # [w96-a2 lane-scope fix] §3.3 PROSE semantics: WRITER>0 overrides the
+    # WRITER LANE only; every other lane keeps the GLOBAL. The non-writer
+    # rides its own 60K global, NOT the writer's 99999 (the pre-fix
+    # verbatim snippet applied the writer value to every lane).
     nw_total = _total(nw_out)
-    assert 60_000 < nw_total <= 99_999 + 2_000, (
-        f"non-writer lane should ride the WRITER value per the verbatim "
-        f"snippet: shipped {nw_total}"
+    assert nw_total <= 60_000 + 2_000, (
+        f"writer hatch leaked into the non-writer lane: shipped {nw_total} "
+        "(must ride the 60000 global, not the 99999 writer override)"
     )
     # and with the hatch closed, the non-writer rides the global down
     with override_settings(LLM_INPUT_CAP_CHARS=60_000):
@@ -301,6 +300,25 @@ def test_writer_override_replaces_global_for_writer_lane():
     assert _total(nw_closed) <= 60_000 + 2_000, (
         f"closed hatch must leave the global binding on non-writer lanes: "
         f"shipped {_total(nw_closed)}"
+    )
+
+
+def test_writer_hatch_is_lane_scoped():
+    """[RED][w96-a2 lane-scope fix] §3.3 prose: WRITER>0 overrides the
+    WRITER LANE ONLY. A non-writer hook instance with WRITER=99999 and
+    global=60000 must ride the 60000 GLOBAL — the pre-fix verbatim
+    snippet (``writer or global``) applied the writer value to EVERY
+    lane, so a low WRITER value would silently cap non-writer lanes
+    below their own budgets (naming lie + footgun)."""
+    msgs = _content_input(n_msgs=16, msg_chars=20_000, seed_chars=200)
+    with override_settings(
+        LLM_INPUT_CAP_CHARS=60_000, LLM_INPUT_CAP_CHARS_WRITER=99_999
+    ):
+        nw_out = _hook(model_id=DS_ID, writer_lane=False)({"messages": list(msgs)})
+    nw_total = _total(nw_out)
+    assert nw_total <= 60_000 + 2_000, (
+        f"writer hatch leaked into the non-writer lane: shipped {nw_total} "
+        "(must ride the 60000 global, not the 99999 writer override)"
     )
 
 
