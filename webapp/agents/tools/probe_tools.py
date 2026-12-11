@@ -460,6 +460,57 @@ def _ladder_restart_enabled() -> bool:
     )
 
 
+# ── [wave-96 B3] infra fail-fast in the ladder ────────────────────────────
+# The Dec-2026 wedge: browser_service wedged and every /probe-single POST
+# answered 504 (executor deadline) or transport-refused — but the ladder kept
+# walking all 16 rungs × 2 passes ≈ 50 min per job into a dead service. At
+# INFRA_ABORT_N consecutive infra-class rung failures the walk aborts early
+# (4 × ~120-190s client deadlines ≈ 8-13 min vs the ~50 min full burn) with
+# the honest outage verdict (wave-96 B4). ``SCRAPER_PROBE_INFRA_ABORT_N=0``
+# disables the abort (legacy full walk). Read at call time so the kill switch
+# flips without a redeploy.
+INFRA_ABORT_ENV = "SCRAPER_PROBE_INFRA_ABORT_N"
+INFRA_ABORT_DEFAULT = 4
+
+
+class _InfraAbort(Exception):
+    """Internal: raised at INFRA_ABORT_N consecutive infra-class rung
+    failures; the ladder wrapper (_walk) catches it and jumps to the all-fail
+    tail with the outage-shaped census (wave-96 B4). Never escapes
+    run_probe_with_captcha_check."""
+
+
+def _infra_abort_n() -> int:
+    """Consecutive-infra-abort threshold: env ``SCRAPER_PROBE_INFRA_ABORT_N``
+    (default 4; 0 = disabled = legacy walk). Tolerant read at call time:
+    unset/empty/malformed → default, negative → 0 (same off-shape)."""
+    raw = (os.environ.get(INFRA_ABORT_ENV) or "").strip()
+    if not raw:
+        return INFRA_ABORT_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        return INFRA_ABORT_DEFAULT
+    return value if value >= 0 else 0
+
+
+def _is_infra_exception(exc: BaseException) -> bool:
+    """[wave-96 B3] The 504-shaped class: the SERVICE failed, not the site.
+
+    Infra-class = ``httpx.HTTPStatusError`` with response status >= 500 (the
+    /probe-single executor-deadline 504) or a transport-level failure
+    (ConnectError / ReadTimeout / PoolTimeout / generic timeout). A 4xx from
+    a real edge (e.g. a relayed 403) and everything else is site-class —
+    site-class outcomes reset the consecutive-infra streak instead."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        response = getattr(exc, "response", None)
+        try:
+            return int(response.status_code) >= 500
+        except (AttributeError, TypeError, ValueError):
+            return False
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # [wave-73 fix-5] The admission-probe handoff (Row 92b)
 # ═══════════════════════════════════════════════════════════════════════════
@@ -602,6 +653,14 @@ def run_probe_with_captcha_check(
     # [wave-33 C1a] set when browser-service answered 429 — the ladder parks
     # (no rung escalation) and the tail returns a throttled verdict.
     throttle_wait: float | None = None
+    # [wave-96 B3] consecutive infra-class rung failures (504-deadline /
+    # transport-refused / timeout — the browser-service-unavailable class).
+    # Any non-infra rung outcome (site-class census, captcha, akamai bypass
+    # verdict, success) resets it.
+    infra_streak = 0
+    # [wave-96 B3] set when the walk aborted on the streak — the tail renders
+    # the outage verdict regardless of stale site-contact census lines.
+    infra_abort = False
     # [wave-93.1 W93.1-3] set when a uc rung was actually POSTed this walk
     # (ladder rung or the flip follow-up) — the follow-up never re-spends it.
     uc_spent = False
@@ -645,7 +704,7 @@ def run_probe_with_captcha_check(
         """Try a single escalation step. Returns data on success, None on fail."""
         nonlocal methods_tried, captcha_info, akamai_count, not_found_status
         nonlocal throttle_wait, captcha_count, rung_outcomes, last_status_code
-        nonlocal uc_spent
+        nonlocal uc_spent, infra_streak
 
         # [wave-93] step-shaped payload wall: the uc rung (a full browser
         # launch per sustain fetch) sends SCRAPER_PROBE_UC_STEP_TIMEOUT_S
@@ -777,12 +836,18 @@ def run_probe_with_captcha_check(
                                 f"{_bypass_method} http="
                                 f"{int(ak_data.get('status_code') or 0)}"
                             )
+                            # [wave-96 B3] the bypass POST got a JSON verdict
+                            # (site-class — the service answered): reset.
+                            infra_streak = 0
                             return None
                         captcha_result = _verify_captcha_free(ak_data)
                         if captcha_result.get("captcha_detected"):
                             captcha_info = captcha_result
                             captcha_count += 1
                             rung_outcomes.append(f"{_bypass_method} captcha")
+                            # [wave-96 B3] a measured captcha page — the
+                            # service delivered content: reset.
+                            infra_streak = 0
                             # [wave-15 3.1] This block (through the
                             # return) used to sit OUTSIDE the if — every
                             # successful bypass was discarded as a
@@ -806,6 +871,8 @@ def run_probe_with_captcha_check(
                         _log_probe_step(
                             f"{step_name} Akamai bypass SUCCEEDED — real content"
                         )
+                        # [wave-96 B3] a bypass WIN — service alive: reset.
+                        infra_streak = 0
                         return _handle_success(ak_data, _bypass_method)
                     except Exception as ak_exc:
                         _ak_wait = throttle_retry_after(ak_exc)
@@ -830,6 +897,25 @@ def run_probe_with_captcha_check(
                             f"{step_name} Akamai bypass failed: {str(ak_exc)[:100]}"
                         )
                         rung_outcomes.append(f"{_bypass_method} error")
+                        # [wave-96 B3] C7: the bypass POST is a rung too —
+                        # its exceptions bump (or reset) the SAME consecutive
+                        # infra counter as the main rung POST's. The 429
+                        # park above stays first and never bumps.
+                        if _is_infra_exception(ak_exc):
+                            infra_streak += 1
+                            _abort_n = _infra_abort_n()
+                            if _abort_n and infra_streak >= _abort_n:
+                                raise _InfraAbort(
+                                    f"{infra_streak} consecutive infra-class "
+                                    f"rung failures (last: {_bypass_method})"
+                                ) from ak_exc
+                        else:
+                            infra_streak = 0
+                else:
+                    # [wave-96 B3] a plain site-class refusal (edge answered,
+                    # no bypass detour pending) — the service is alive; the
+                    # streak restarts.
+                    infra_streak = 0
                 logger.info(
                     "probe_page[accessibility]: %s failed for %s",
                     step_name,
@@ -846,6 +932,10 @@ def run_probe_with_captcha_check(
                 captcha_info = captcha_result
                 captcha_count += 1
                 rung_outcomes.append(f"{step_name} captcha")
+                # [wave-96 B3] the rung delivered a page (captcha or not) —
+                # the service is alive; the streak restarts. Same for the
+                # real-content success below.
+                infra_streak = 0
                 logger.info(
                     "probe_page[accessibility]: %s returned captcha page (%s) for %s",
                     step_name,
@@ -863,8 +953,14 @@ def run_probe_with_captcha_check(
                 url[:80],
             )
             _log_probe_step(f"{step_name} SUCCEEDED — real content")
+            infra_streak = 0
             return _handle_success(data, step_name)
 
+        except _InfraAbort:
+            # [wave-96 B3] the bypass except raised the abort — it must reach
+            # the ladder wrapper (_walk), not be re-classified as this rung's
+            # exception (the bypass try nests inside this main try).
+            raise
         except Exception as exc:
             _wait = throttle_retry_after(exc)
             if _wait is not None:
@@ -888,6 +984,22 @@ def run_probe_with_captcha_check(
             _log_probe_step(f"{step_name} ERROR: {str(exc)[:100]}")
             methods_tried.append(step_name)
             rung_outcomes.append(f"{step_name} error")
+            # [wave-96 B3] classify the rung exception: a 504-deadline /
+            # transport-class failure is the SERVICE being unavailable, not
+            # the site refusing — count consecutive infra rungs and abort the
+            # walk at SCRAPER_PROBE_INFRA_ABORT_N (0 = disabled). Any other
+            # exception class resets the streak. The 429 park above stays
+            # first and parks without bumping.
+            if _is_infra_exception(exc):
+                infra_streak += 1
+                _abort_n = _infra_abort_n()
+                if _abort_n and infra_streak >= _abort_n:
+                    raise _InfraAbort(
+                        f"{infra_streak} consecutive infra-class rung "
+                        f"failures (last: {step_name})"
+                    ) from exc
+            else:
+                infra_streak = 0
             return None
 
     # ── Main escalation loop ──────────────────────────────────────────
@@ -899,7 +1011,7 @@ def run_probe_with_captcha_check(
     def _walk(start: int, stop: int) -> None:
         """Walk ESCALATION_STEPS[start:stop] with today's rung semantics
         (phase-2 type filter, shared max_steps budget, 404/429 stops)."""
-        nonlocal phase1, phase2_type, attempts
+        nonlocal phase1, phase2_type, attempts, infra_abort
         for i in range(start, stop):
             step_name, proxy_tier = ESCALATION_STEPS[i]
 
@@ -927,7 +1039,26 @@ def run_probe_with_captcha_check(
                 return
             attempts += 1
 
-            result = _try_single_step(step_name, proxy_tier)
+            try:
+                result = _try_single_step(step_name, proxy_tier)
+            except _InfraAbort as abort_exc:
+                # [wave-96 B3] infra fail-fast: the walk stops HERE —
+                # methods_tried/rung_outcomes stop at the abort point and the
+                # tail renders the outage verdict (the probe_failed shape,
+                # INFRA literal) that graph.py's existing probe_failed branch
+                # consumes with zero graph edits. 4 rungs x ~120-190s client
+                # deadlines ≈ 8-13 min vs the ~50 min full dead walk.
+                infra_abort = True
+                logger.warning(
+                    "probe_page[accessibility]: infra abort (%s) for %s",
+                    abort_exc,
+                    url[:80],
+                )
+                _log_probe_step(
+                    f"INFRA ABORT — {abort_exc} (browser service "
+                    "unavailable class); stopping the ladder"
+                )
+                return
             if result is not None:
                 if phase1:
                     phase1 = False
@@ -959,6 +1090,7 @@ def run_probe_with_captcha_check(
             method_1 is None
             and not_found_status == 0
             and throttle_wait is None
+            and not infra_abort
             and _ladder_restart_enabled()
         ):
             _cached_rung = ESCALATION_STEPS[skip_to][0]
@@ -972,7 +1104,12 @@ def run_probe_with_captcha_check(
                 f"walking rungs 0..{skip_to - 1}"
             )
             _walk(0, skip_to)
-        if method_1 is None and not_found_status == 0 and throttle_wait is None:
+        if (
+            method_1 is None
+            and not_found_status == 0
+            and throttle_wait is None
+            and not infra_abort
+        ):
             # Cached rung failed (restart ran or was disabled) — resume past
             # it exactly as today's contiguous walk would have.
             _walk(skip_to + 1, len(ESCALATION_STEPS))
@@ -1004,6 +1141,7 @@ def run_probe_with_captcha_check(
         and method_1 is not None
         and not_found_status == 0
         and throttle_wait is None
+        and not infra_abort
         and uc_transport_enabled()
         and (max_steps is None or attempts < max_steps)
     ):
@@ -1017,7 +1155,13 @@ def run_probe_with_captcha_check(
             "measured, not just the fingerprint rung the walk stopped on"
         )
         attempts += 1
-        uc_data = _try_single_step("uc_residential", "residential")
+        try:
+            uc_data = _try_single_step("uc_residential", "residential")
+        except _InfraAbort:
+            # [wave-96 B3] a winner already exists (the flip gate requires
+            # method_1) — the follow-up's infra failure must not displace the
+            # measured win; its census line is already recorded.
+            uc_data = None
         if uc_data is not None:
             # uc SUSTAINED — promote it to the walk's winner (the primary
             # return below carries it) and cache the FINAL identity.
@@ -1171,12 +1315,47 @@ def run_probe_with_captcha_check(
     # 2026-10-05 audit had NO captcha rung. The verdict now reads the census:
     # zero captcha rungs AND zero akamai rungs is a distinct probe_failed
     # outcome (an honest, retryable failure), not a captcha claim.
-    if not captcha_info and akamai_count == 0:
-        _census = ", ".join(rung_outcomes) or "no rungs completed"
+    #
+    # [wave-96 B4] …and the message reads the census too, with TWO honest
+    # shapes (plan §3.5d):
+    #   INFRA  — every rung error-class (the abort case, or a natural tail
+    #            where infra rungs >= SCRAPER_PROBE_INFRA_ABORT_N): the
+    #            service was unavailable, and the literal carries an EXISTING
+    #            site_history._OUTAGE_TOKENS member ("browser service
+    #            unavailable") so row_is_block demotes outage rows to
+    #            NOT-evidence — no vocabulary edit.
+    #   SITE   — the rungs reached the site and were refused: same token
+    #            structure, and the "captcha" word is dropped entirely when
+    #            no captcha rung was measured (the wave-55 H1 misbrand).
+    # Both keep the two load-bearing tokens: the "[PROBE-FAILED" prefix
+    # (views.py retryable flag) and "all probe methods failed" (site_history
+    # Class-B detection). This is message-only but NOT verdict-neutral (C3):
+    # FUTURE rows carrying the INFRA literal flip from Class-B block-evidence
+    # to demoted NOT-evidence.
+    _census = ", ".join(rung_outcomes) or "no rungs completed"
+    _abort_n = _infra_abort_n()
+    _error_rungs = sum(1 for _o in rung_outcomes if _o.endswith(" error"))
+    _infra_outage = bool(infra_abort) or (
+        bool(rung_outcomes)
+        and _error_rungs == len(rung_outcomes)
+        and _error_rungs >= _abort_n
+    )
+    if not captcha_info and (akamai_count == 0 or infra_abort):
         _log_probe_step(
             f"PROBE FAILED — all {len(methods_tried)} rungs returned no content "
             f"and no captcha page ({_census})"
         )
+        if _infra_outage:
+            _error = (
+                f"[PROBE-FAILED 0/{len(methods_tried)} browser_unavailable] "
+                f"all probe methods failed — browser service unavailable "
+                f"({_census})"
+            )
+        else:
+            _error = (
+                f"[PROBE-FAILED 0/{len(methods_tried)}] all probe methods "
+                f"failed ({_census})"
+            )
         return {
             "success": False,
             "probe_failed": True,
@@ -1201,13 +1380,29 @@ def run_probe_with_captcha_check(
             "jsonld": [],
             "meta": {},
             "selector_results": {},
-            "akamai_detected": False,
-            "akamai_method_count": 0,
-            "error": (
-                f"[PROBE-FAILED 0/{len(methods_tried)} captcha] all probe "
-                f"methods failed ({_census})"
-            ),
+            "akamai_detected": akamai_count > 0,
+            "akamai_method_count": akamai_count,
+            "error": _error,
         }
+
+    if akamai_count == len(methods_tried):
+        # [wave-96 B4] the all-akamai arm is a measured claim and stays.
+        _error = f"All {len(methods_tried)} probe methods blocked by Akamai Bot Manager"
+    elif captcha_count:
+        # [wave-96 B4] measured captcha rungs keep the honest-count literal.
+        _error = (
+            f"[{captcha_count}/{len(methods_tried)} captcha] "
+            "probe methods returned captcha pages or failed"
+        )
+    else:
+        # [wave-96 B4] the old fallback arm minted "[0/N captcha] probe
+        # methods returned captcha pages or failed" with ZERO measured
+        # captcha rungs — the same census-derived treatment as the tail
+        # above: no unmeasured captcha claim, census in the message.
+        _error = (
+            f"[PROBE-FAILED 0/{len(methods_tried)}] all probe methods "
+            f"failed ({_census})"
+        )
 
     return {
         "success": False,
@@ -1238,14 +1433,7 @@ def run_probe_with_captcha_check(
         "selector_results": {},
         "akamai_detected": akamai_count > 0,
         "akamai_method_count": akamai_count,
-        "error": (
-            f"All {len(methods_tried)} probe methods blocked by Akamai Bot Manager"
-            if akamai_count == len(methods_tried)
-            else (
-                f"[{captcha_count}/{len(methods_tried)} captcha] "
-                "probe methods returned captcha pages or failed"
-            )
-        ),
+        "error": _error,
     }
 
 

@@ -129,7 +129,13 @@ class TestHonestAllFailTail:
             f"https://{_domain()}/p/x", job_id=0
         )
 
-        assert "[PROBE-FAILED 0/16 captcha]" in result["error"], result["error"]
+        # [wave-96 B4] DELIBERATE PIN MOVE: this asserted the old
+        # "[PROBE-FAILED 0/16 captcha]" literal — the misbrand is gone (the
+        # captcha word is dropped when no captcha rung was measured); the
+        # all-403 census now renders the SITE shape "[PROBE-FAILED 0/16]"
+        # (closing bracket distinguishes it from the INFRA shape's
+        # "[PROBE-FAILED 0/16 browser_unavailable]").
+        assert "[PROBE-FAILED 0/16]" in result["error"], result["error"]
         assert "direct_http http=403" in result["error"]
         assert "cloak_residential http=403" in result["error"]
         assert result.get("rung_outcomes"), "per-rung census must be machine-readable too"
