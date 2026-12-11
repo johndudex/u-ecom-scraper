@@ -235,7 +235,18 @@ class TestWiring:
             "jobs 79/80's double-child OOM class returns"
         )
         # And it must still be big enough to be a real ceiling, not a no-op.
-        assert ceiling_kib >= 1 * gi_b
+        # [wave-96 A1b — deliberate floor move 1 GiB → 768 MiB] the default
+        # dropped to 850 MiB for the 2 GB prod container geometry (REQUIRED
+        # concurrency 3→2 pairing; settings.py [wave-96 A1b] block). 768 MiB
+        # keeps the churn guard's intent — the plan-rejected ≤630 MiB
+        # fallbacks stay excluded (they would recycle on nearly every task:
+        # observed child RSS reaches 1.2 GB) — while admitting the new
+        # default, which only fires on children that actually grew past it.
+        assert ceiling_kib >= 768 * 1024, (
+            f"per-child ceiling {ceiling_kib} KiB is fork-churn territory "
+            "(it would recycle on nearly every scrape task) — see the "
+            "[wave-96 A1b] geometry block in settings.py"
+        )
 
 
 # ─── run_scraper dispatch heartbeat ──────────────────────────────────────────
