@@ -7014,7 +7014,7 @@ def _park_provider_dead(state: ScrapeState) -> Command:
         or "provider unavailable"
     )
     try:
-        from scraper.models import ScrapeJob
+        from scraper.models import _TERMINAL_JOB_STATUSES, ScrapeJob
         from scraper.tasks import PROVIDER_REDRIVE_MAX
 
         job = ScrapeJob.objects.filter(pk=job_id).first()
@@ -7038,7 +7038,12 @@ def _park_provider_dead(state: ScrapeState) -> Command:
                 "finalized failed", job_id, job.redispatch_count,
             )
             return Command(goto=END, update={"messages": []})
-        ScrapeJob.objects.filter(pk=job_id).update(
+        # [wave-93.1 R-N1 follow-up] NEVER re-park a TERMINAL row (the feeder
+        # into the W93.1-5 latch). The fresh last_parked_at stamp stays — a
+        # park is an episode start (job-545 finding below).
+        ScrapeJob.objects.filter(pk=job_id).exclude(
+            status__in=_TERMINAL_JOB_STATUSES
+        ).update(
             status=ScrapeJob.STATUS_PROVIDER_DEAD,
             error_message=detail[:2000],
             # Fresh stamp EVERY park: a park is an episode start, and the

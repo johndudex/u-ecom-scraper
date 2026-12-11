@@ -605,15 +605,23 @@ def park_job_for_browser_service(job_id: int, reason: str) -> bool:
     try:
         from django.db.models import Value
         from django.db.models.functions import Coalesce
-        from scraper.models import ScrapeJob
+        from scraper.models import _TERMINAL_JOB_STATUSES, ScrapeJob
 
         # [wave-37 W37-3b] Stamp the park-episode start; the beat resumer adds
         # the finished episode to parked_seconds when it flips the row. A row
         # parked while ALREADY parked keeps its original episode start.
-        updated = ScrapeJob.objects.filter(pk=job_id).update(
-            status=ScrapeJob.STATUS_BROWSER_UNAVAILABLE,
-            error_message=str(reason)[:2000],
-            last_parked_at=Coalesce("last_parked_at", Value(float(time.time()))),
+        # [wave-93.1 R-N1 follow-up] NEVER re-park a TERMINAL row: a pk-only
+        # update flipped finalized rows into a park status (the feeder into
+        # the W93.1-5 latch — park, promote pending, stale completed_at
+        # forever). Terminal rows keep their honest final state.
+        updated = (
+            ScrapeJob.objects.filter(pk=job_id)
+            .exclude(status__in=_TERMINAL_JOB_STATUSES)
+            .update(
+                status=ScrapeJob.STATUS_BROWSER_UNAVAILABLE,
+                error_message=str(reason)[:2000],
+                last_parked_at=Coalesce("last_parked_at", Value(float(time.time()))),
+            )
         )
         if updated:
             logger.warning(

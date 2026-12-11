@@ -369,3 +369,63 @@ class TestAdmissionPromoteHeal:
         assert job.completed_at is None, (
             "the admission promote must clear a stale completed_at"
         )
+
+
+class TestParkWritersExcludeTerminalRows:
+    """[wave-93.1 follow-up, Agent C handoff] The two pk-only park writers
+    (`park_job_for_browser_service` and `_park_provider_dead`'s update) can
+    flip an ALREADY-TERMINAL row into a park status — the feeder into the
+    W93.1-5 latch (a finalized row re-parked, then promoted pending with a
+    stale completed_at). The park update must exclude terminal statuses."""
+
+    @pytest.mark.django_db
+    def test_browser_park_never_lands_on_a_terminal_row(self):
+        from django.utils import timezone
+
+        from scraper.models import ScrapeJob
+        from agents.tools.browser_http import park_job_for_browser_service
+
+        job = ScrapeJob.objects.create(
+            url="https://example.com/p",
+            status=ScrapeJob.STATUS_FAILED,
+            error_message="finalized honestly",
+            completed_at=timezone.now(),
+            page_type="product",
+            input_mode="url_list",
+        )
+        try:
+            changed = park_job_for_browser_service(
+                job.id, "browser_service unavailable"
+            )
+            job.refresh_from_db()
+            assert changed is False, (
+                "RED [R-N1 follow-up]: a TERMINAL row was re-parked — the "
+                "pk-only update must exclude terminal statuses"
+            )
+            assert job.status == ScrapeJob.STATUS_FAILED
+            assert job.completed_at is not None
+        finally:
+            ScrapeJob.objects.filter(pk=job.pk).delete()
+
+    def test_provider_dead_park_update_excludes_terminal_rows(self):
+        import pathlib
+        import re as _re
+
+        src = (
+            pathlib.Path(__file__).resolve().parent.parent
+            / "webapp"
+            / "agents"
+            / "graph.py"
+        ).read_text(encoding="utf-8")
+        m = _re.search(
+            r"ScrapeJob\.objects\.filter\(pk=job_id\)\s*"
+            r"\.exclude\(\s*status__in=_TERMINAL_JOB_STATUSES\s*\)\s*"
+            r"\.update\(\s*status=ScrapeJob\.STATUS_PROVIDER_DEAD",
+            src,
+        )
+        assert m, (
+            "GREEN shape lost: _park_provider_dead's park update must exclude"
+            " terminal statuses (filter(pk).exclude(_TERMINAL_JOB_STATUSES)"
+            ".update(status=PROVIDER_DEAD)) — a finalized row was re-parked "
+            "provider-dead, feeding the W93.1-5 latch"
+        )
