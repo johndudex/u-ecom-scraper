@@ -2112,6 +2112,13 @@ def _log_silent_gap(job: ScrapeJob) -> None:
     )
 
 
+def _browser_preflight_at_claim_enabled() -> bool:
+    """[wave-96 B5] Kill switch: ``BROWSER_PREFLIGHT_AT_CLAIM=0`` restores
+    the pre-B5 claim path byte-for-byte (no /health GET, no claim-time
+    park). Read at call time so operators can flip it without a redeploy."""
+    return os.environ.get("BROWSER_PREFLIGHT_AT_CLAIM", "1") != "0"
+
+
 @shared_task(
     bind=True,
     max_retries=1,
@@ -2194,6 +2201,60 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
     # The claim UPDATE wrote behind the instance — refresh so the sibling
     # check and _run_graph_job see the claimed row, not a stale PENDING one.
     job.refresh_from_db(fields=["status", "celery_task_id"])
+
+    # ── [wave-96 B5] Claim-time browser-service pre-flight ────────────────
+    # Park-not-burn on a hard-dead gateway (the Nov-24 24h-refused wedge
+    # queued jobs that fed a dead service for 8.5h). Sits AFTER the winning
+    # claim — a parked row must never occupy a claim slot twice — and BEFORE
+    # the same-site serializer hold. ONE browser_service_healthy() GET
+    # (HEALTH_TIMEOUT_S=6 inside the helper; ~10-50ms healthy, ≤6s worst
+    # case against 20-40min jobs: noise).
+    #   healthy / degraded+browsable → proceed, byte-identical from here.
+    #   refused / timeout / 503 / degraded-not-browsable (a definitive
+    #   False) → park the row on STATUS_BROWSER_UNAVAILABLE — the beat
+    #   resumer reverses parks when /health recovers, bounded by
+    #   PARKED_TIME_BUDGET_S=7200 — and release the exec lock. The release
+    #   is LOAD-BEARING [R2-C2]: park_job_for_browser_service does NOT touch
+    #   the lock, and a missed release means the resumer's re-dispatch
+    #   refuses at acquire and the row strands forever — invisible to the
+    #   wave-15 sweep AND cleanup_stuck_jobs.
+    if _browser_preflight_at_claim_enabled():
+        from agents.tools.browser_http import (  # function-level like cancel_scrape
+            browser_service_healthy,
+            park_job_for_browser_service,
+        )
+
+        try:
+            _gw_healthy = browser_service_healthy()
+        except Exception as exc:
+            # Fail-open. The helper's own contract swallows Exception today
+            # (verified-R1: every path returns a bool), so this arm is
+            # defense-in-depth against a future contract change — a
+            # pre-flight bug must never take down healthy-job starts. Park
+            # decisions happen ONLY on a definitive False verdict.
+            logger.warning(
+                "Job %d: [BROWSER-PREFLIGHT] /health probe errored (%s) — "
+                "proceeding (fail-open)",
+                job_id,
+                exc,
+            )
+            _gw_healthy = True
+        if not _gw_healthy:
+            park_job_for_browser_service(
+                job_id,
+                "[BROWSER-PREFLIGHT] browser_service /health unhealthy at "
+                "claim time (refused/timeout/503/degraded-not-browsable) — "
+                "parked for the beat resumer",
+            )
+            # [R2-C2] Same owner token the claim minted above.
+            _exec_lock.release(job_id, owner=_exec_token)
+            logger.warning(
+                "Job %d: [BROWSER-PREFLIGHT] browser_service dead at claim — "
+                "parked (browser_unavailable), exec lock released; the beat "
+                "resumer re-drives it when /health recovers",
+                job_id,
+            )
+            return
 
     # Same-site serialization, slug-scoped [wave-74 T3, jobs 1827/1828]:
     # workspace/{slug}/ is shared by every job of the same host (_generate_slug
