@@ -5083,8 +5083,11 @@ def build_code_writer_message(state: dict) -> list:
             "seleniumbase_uc",
         ):
             template_file = "undetected_chromedriver_scraper.py"
+    # [wave-93.1 W93.1-2] Initialized unconditionally so the nav/list_page
+    # path (which does not run this block's consumers in every branch) can
+    # route the note onto the nav template hint below.
+    _cloak_note = ""
     if template_file:
-        _cloak_note = ""
         if _uc_flavored:
             # [wave-91 BLOCKER-1 fix] The uc-flavored draft IS the UC template:
             # handing it the http_navigation cloak playbook (whose "do NOT
@@ -5268,46 +5271,72 @@ def build_code_writer_message(state: dict) -> list:
                 or ""
             )
             if _fp_method.startswith(FINGERPRINT_METHOD_PREFIXES):
-                _fp_profile = str(_recipe.get("fingerprint_profile") or "")
-                _fp_note = f", profile={_fp_profile}" if _fp_profile else ""
-                _recipe_lines.append(
-                    f"- PDP transport (measured): `{_fp_method}` — "
-                    f"TLS-impersonated HTTP via curl_cffi{_fp_note}, NOT a browser"
+                # [wave-93.1 W93.1-1] Recipe precedence: when the UC recipe is
+                # in effect, the probe's measured fingerprint rung must NOT be
+                # briefed as the PDP transport. The probe honestly passes a
+                # small fingerprint burst, but the measured crawl history (the
+                # flip) says that transport dies at item ~12 of a real crawl
+                # (yeti: 3/3 prod jobs list_page, 0 rows after fp rungs passed
+                # the probe). The fp arm's curl_cffi ladder command sabotaged
+                # the uc pick — replace it with the uc identity and let the uc
+                # contract note carry the fetch path. Non-uc fingerprints keep
+                # the sentences below byte-identical (the 524/revolve contract).
+                _uc_stealth = str(_recipe.get("stealth") or "") == "uc"
+                _uc_source = scraper_analysis.get("strategy_source") in (
+                    "site_history",
+                    "site_history_positive",
                 )
-                # [wave-66 C2-A1] The unconditional ladder command is
-                # conditional on the draft actually using the shared ladder:
-                # shopify-platform drafts' phase-1 fetch_with_retry has no
-                # fingerprint rung (items inherit via create_fetch_json), so
-                # steering that writer at the ladder wholesale fights the
-                # template. Platform read is defensive — a missing analysis
-                # must not kill the brief.
-                try:
-                    _fp_is_shopify = "shopify" in _site_platform(site_analysis).lower()
-                except Exception:
-                    _fp_is_shopify = False
-                if _fp_is_shopify:
+                _uc_recipe_active = _uc_stealth or _uc_source
+                if _uc_recipe_active:
                     _recipe_lines.append(
-                        "- Plain-HTTP rungs are BLOCKED on this site (the "
-                        "probe only got real content after escalating to the "
-                        "fingerprint tier). If a page fetch needs the "
-                        "browser-TLS rung, use `src/http_fetch.py` "
-                        "(`create_fetch_page` / `create_fetch_json`) — do "
-                        "NOT use Playwright: a plain browser never measured "
-                        "200-with-content here."
+                        "- PDP transport: uc_residential (SeleniumBase UC + "
+                        "local auth relay)"
                     )
                 else:
+                    _fp_profile = str(_recipe.get("fingerprint_profile") or "")
+                    _fp_note = f", profile={_fp_profile}" if _fp_profile else ""
                     _recipe_lines.append(
-                        "- Plain-HTTP rungs are BLOCKED on this site (the "
-                        "probe only got real content after escalating to the "
-                        "fingerprint tier). Build every page fetch on "
-                        "`src/http_fetch.py` (`create_fetch_page` / "
-                        "`create_fetch_json`) — the ladder's final tier IS the "
-                        "curl_cffi browser-TLS re-issue, riding the probe-"
-                        "measured proxy exit staged as "
-                        "`SCRAPER_FINGERPRINT_TIER_EXIT`. Do NOT ship bare "
-                        "`requests`/httpx page fetches and do NOT use Playwright: "
-                        "a plain browser never measured 200-with-content here."
+                        f"- PDP transport (measured): `{_fp_method}` — "
+                        f"TLS-impersonated HTTP via curl_cffi{_fp_note}, NOT a browser"
                     )
+                    # [wave-66 C2-A1] The unconditional ladder command is
+                    # conditional on the draft actually using the shared ladder:
+                    # shopify-platform drafts' phase-1 fetch_with_retry has no
+                    # fingerprint rung (items inherit via create_fetch_json), so
+                    # steering that writer at the ladder wholesale fights the
+                    # template. Platform read is defensive — a missing analysis
+                    # must not kill the brief. [wave-93.1 W93.1-1] both variants
+                    # live in the NON-uc arm only — the uc path's fetch rule is
+                    # the uc contract note (relay, no http_fetch ladder).
+                    try:
+                        _fp_is_shopify = (
+                            "shopify" in _site_platform(site_analysis).lower()
+                        )
+                    except Exception:
+                        _fp_is_shopify = False
+                    if _fp_is_shopify:
+                        _recipe_lines.append(
+                            "- Plain-HTTP rungs are BLOCKED on this site (the "
+                            "probe only got real content after escalating to the "
+                            "fingerprint tier). If a page fetch needs the "
+                            "browser-TLS rung, use `src/http_fetch.py` "
+                            "(`create_fetch_page` / `create_fetch_json`) — do "
+                            "NOT use Playwright: a plain browser never measured "
+                            "200-with-content here."
+                        )
+                    else:
+                        _recipe_lines.append(
+                            "- Plain-HTTP rungs are BLOCKED on this site (the "
+                            "probe only got real content after escalating to the "
+                            "fingerprint tier). Build every page fetch on "
+                            "`src/http_fetch.py` (`create_fetch_page` / "
+                            "`create_fetch_json`) — the ladder's final tier IS the "
+                            "curl_cffi browser-TLS re-issue, riding the probe-"
+                            "measured proxy exit staged as "
+                            "`SCRAPER_FINGERPRINT_TIER_EXIT`. Do NOT ship bare "
+                            "`requests`/httpx page fetches and do NOT use Playwright: "
+                            "a plain browser never measured 200-with-content here."
+                        )
         recipe_section = ""
         if _recipe_lines:
             recipe_section = (
@@ -6082,6 +6111,17 @@ def build_code_writer_message(state: dict) -> list:
         # SeleniumBase UC template — it bypasses the cloak safety net that lets
         # the browser strategy defeat Akamai on anti-bot sites.
         template_hint = _template_family and nav_template_hint or ""
+        # [wave-93.1 W93.1-2] This re-assignment dropped the uc contract note
+        # computed above — it was only consumed by the url_list-flavored
+        # template_hint. Every navigation/list_page writer therefore ran
+        # without the relay / per-page-session / no-http-ladder contract (all
+        # three yeti prod jobs were list_page). Route the note onto the nav
+        # hint; its own last lines already carry the nav-appropriate pairing
+        # guidance (plain-HTTP phase-1 + UC phase-2), so the text is
+        # unchanged. uc-flavored only — the cloak notes below already have
+        # their own nav-path wording.
+        if _uc_flavored and _cloak_note:
+            template_hint += _cloak_note
 
         # Form-search iteration hint: if navigation submitted a form with a
         # <select> filter (e.g. locumtenens Specialty), tell code_writer to
@@ -6125,7 +6165,12 @@ def build_code_writer_message(state: dict) -> list:
         _nav_anti_bot = (
             isinstance(_ab, dict) and bool(_ab.get("detected"))
         ) or _method.startswith("uc_chrome")
-        if _nav_anti_bot:
+        # [wave-93.1 W93.1-2] uc-flavored picks never get the cloak playbook
+        # here — same precedence as the url_list block above (wave-91
+        # BLOCKER-1: "do NOT import playwright" is the exact opposite of the
+        # UC template's contract, and the uc contract note now rides the nav
+        # hint).
+        if _nav_anti_bot and not _uc_flavored:
             if mechanism == "http_navigation":
                 template_hint += (
                     "\n**STEALTH:** Anti-bot/Akamai detected. Pass "
