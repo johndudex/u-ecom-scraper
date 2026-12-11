@@ -85,6 +85,11 @@ class TestProcessDeathHandler:
         # so neutralize it here; the handler's finalization logic is what's
         # under test, not Django's connection hygiene.
         monkeypatch.setattr("django.db.close_old_connections", lambda: None)
+        # [wave-96 B1] this test pins the LEGACY finalize-FAILED path of the
+        # death handler (the pre-rescue contract, kept byte-identical under
+        # WORKER_LOST_RESCUE=0). The default-ON auto-rescue path has its own
+        # pins in tests/test_wave96_worker_rescue.py.
+        monkeypatch.setenv("WORKER_LOST_RESCUE", "0")
         from scraper.models import ScrapeJob
 
         job = self._make_running_job()
