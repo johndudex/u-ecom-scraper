@@ -381,7 +381,14 @@
             <strong class="text-ink">Reading other users' data.</strong>
             The read-only job and extractor tools accept an optional
             <code>all_users</code> switch that widens the read from your
-            token's own rows to every user's. Ordinary tokens are refused
+            token's own rows to every user's. The job lifecycle writes
+            accept it too: with the switch set, a token whose owner is an
+            administrator may restart another user's finished job or cancel
+            another user's running job — the restarted job belongs to the
+            administrator's account (it shows up in their job list, not
+            the original owner's), the original job is never modified, and
+            a cancelled job notifies its owner through the usual callback.
+            Ordinary tokens are refused
             with a <code>forbidden</code> error — only a token whose
             owner is an administrator can use it. The pairing is checked
             live on every call, so a change to the owner's role takes

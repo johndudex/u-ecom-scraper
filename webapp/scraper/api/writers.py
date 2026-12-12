@@ -22,7 +22,7 @@ from . import errors
 from .readers import _job_status_payload
 from .ssrf import validate_callback_url
 from .state import partner_state
-from .views import _api_get_job, _wants_all_users, api_view
+from .views import _api_get_job, _wants_admin_write, _wants_all_users, api_view
 
 logger = logging.getLogger("scraper.api")
 
@@ -452,7 +452,19 @@ _CANCELLABLE = {
 
 @api_view(["POST"])
 def cancel_job(request, job_id: int):
-    job = _api_get_job(request, job_id)
+    """Cancel a cancellable job (pending/running/waiting_approval).
+
+    [wave-93.3 D4 — lifecycle WRITE widening] ``?all_users=1`` from an
+    ADMIN-owned key may cancel ANOTHER user's cancellable job; the grammar
+    (truthy/falsy/unknown → widen/absent/422, non-admin truthy → 403)
+    is exactly the read grammar (``_wants_admin_write`` — one gate, raised
+    BEFORE the lookup). Consequences an admin cross-user cancel must be
+    sent with: the OWNER's partner callback fires ``failure.code=
+    "cancelled"`` exactly as an owner cancel does (the job.failed event
+    below is job-scoped, not caller-scoped), and the owner's own job list
+    simply shows the job cancelled from then on.
+    """
+    job = _api_get_job(request, job_id, all_users=_wants_admin_write(request))
     if job.status not in _CANCELLABLE:
         if job.status == models.ScrapeJob.STATUS_CANCELLED:
             # [wave-41 T10] Idempotent re-cancel returns the full projection
@@ -541,8 +553,25 @@ def restart_job(request, job_id: int):
     gate, the wave-78 Layer-0 triage stamp + wave-79 Layer-1 gate, and the
     dispatch therefore fire IDENTICALLY to a web-UI restart (the classifier
     keys on the request shape, never on the intake channel).
+
+    [wave-93.3 D4 — lifecycle WRITE widening] ``?all_users=1`` from an
+    ADMIN-owned key may restart ANOTHER user's TERMINAL job (grammar =
+    the read grammar via ``_wants_admin_write``, one gate, raised BEFORE
+    the lookup). OWNERSHIP CONSEQUENCE — read before relying on this:
+    the web core re-parents the child to ``request.user``
+    (scraper/views.py job_restart ``user=request.user``), so the restart
+    of ANOTHER user's job creates the child owned by the ADMIN's user
+    (``dispatch_scrape_job`` does no ownership re-check). The PARENT row
+    is never modified. The child therefore appears in the ADMIN's job
+    list + admin's SSE and NOT in the original owner's list/SSE — the
+    owner keeps only the untouched parent row (and loses list visibility
+    AND SSE for the rerun). Same behavior as the web UI restarting a
+    superuser-fetched foreign job; documented in sync_api.yaml's allUsers
+    parameter.
     """
-    job = _api_get_job(request, job_id)  # foreign key → 404 envelope
+    job = _api_get_job(
+        request, job_id, all_users=_wants_admin_write(request)
+    )  # foreign key → 404 envelope (admin grammar may widen, D4)
     if job.status not in _RESTARTABLE_STATUSES:
         # The SAME 409 shape the web path returns for a non-terminal job.
         return JsonResponse(

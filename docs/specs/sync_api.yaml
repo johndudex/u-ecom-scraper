@@ -989,7 +989,12 @@ paths:
 
         **Cross-tenant**: a job id owned by another key returns 404 — unless
         the request carries a truthy `all_users` and the key holds admin-read
-        (then any job id resolves; see the allUsers parameter).
+        (then any job id resolves; see the allUsers parameter). The same
+        grammar opens the lifecycle WRITE pair (wave-93.3): with a truthy
+        `all_users`, an admin-owned key may restart another user's terminal
+        job or cancel another user's running job — on a cross-user restart
+        the child job is owned by the admin's user, and every other
+        mutating endpoint stays tenant-locked (see the allUsers parameter).
       parameters:
         - $ref: "#/components/parameters/allUsers"
       responses:
@@ -1634,6 +1639,7 @@ paths:
   /api/v1/jobs/{job_id}/cancel:
     parameters:
       - $ref: "#/components/parameters/jobId"
+      - $ref: "#/components/parameters/allUsers"
     post:
       tags: [jobs]
       operationId: cancelJob
@@ -1683,6 +1689,7 @@ paths:
   /api/v1/jobs/{job_id}/restart:
     parameters:
       - $ref: "#/components/parameters/jobId"
+      - $ref: "#/components/parameters/allUsers"
     post:
       tags: [jobs]
       operationId: restartJob
@@ -2899,16 +2906,29 @@ components:
       name: all_users
       in: query
       description: |
-        Cross-user read widening (wave-86). Set to a truthy value — `1`,
-        `true`, `yes`, or `on` (case-insensitive) — to widen the read beyond
+        Cross-user widening (wave-86 reads). Set to a truthy value — `1`,
+        `true`, `yes`, or `on` (case-insensitive) — to widen beyond
         this key's own rows to every user's. Requires an admin-read key:
         any other key sending a truthy value gets 403 `forbidden`
         (`all_users requires an admin-read key.`), and admin status is
         checked live per call. Falsy values (`0`, `false`, `no`, or empty)
         are treated as absent — the call behaves exactly as if the
         parameter had not been sent. Any other value is 422
-        `invalid_request`. The parameter is read-only surface only:
-        mutating endpoints ignore it entirely.
+        `invalid_request`.
+
+        Lifecycle write pair (wave-93.3): on restart and cancel an
+        admin-owned key with a truthy value may act on another user's job —
+        restart a terminal job, cancel a running one. A non-admin truthy
+        value is now refused with 403 (previously ignored), and unknown
+        values are refused with 422 (previously ignored) — on these two
+        endpoints only. On a cross-user restart the CHILD JOB IS OWNED BY
+        THE ADMIN'S USER (matching the web dashboard's restart): the child
+        appears in the admin's job list and event stream, the parent row is
+        never modified, and the original owner no longer sees the rerun in
+        their list or stream. A cross-user cancel fires the job's callback
+        with `failure.code: "cancelled"` exactly as an owner cancel would.
+        Every other mutating endpoint (callback patch, extractor writes)
+        still ignores this parameter entirely.
       schema:
         type: string
     # MCP admin plane (x-admin-plane) path params — same shape as jobId.

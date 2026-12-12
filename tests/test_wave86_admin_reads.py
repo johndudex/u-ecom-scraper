@@ -8,7 +8,10 @@ owner role, and wave-87b removed the legacy column outright — migration
 0061.) Without the param every surface is byte-identical to today (the
 no-oracle 404 stands); with the param and a non-admin key the answer is an
 explicit 403 (param present+truthy is the one sanctioned departure from
-no-oracle). Mutating routes NEVER widen.
+no-oracle). Mutating routes NEVER widen. ([wave-93.3] sole exception: the
+lifecycle WRITE pair — restart/cancel — now accepts the same grammar for
+admin-owned keys; see TestMutatingRoutesLifecyclePairWidens and
+tests/test_wave933_admin_writes.py.)
 
 Param grammar (closed sets, case-insensitive):
   truthy  {"1","true","yes","on"}   → widen (admin-owned keys only)
@@ -28,7 +31,8 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime, timezone as dt_tz
+from datetime import datetime
+from datetime import timezone as dt_tz
 
 import pytest
 
@@ -62,7 +66,6 @@ LIST_KEYS = {"jobs", "page", "page_size", "total_items", "total_pages"}
 
 def _partner(db, username="_t_w86", admin=False):
     from django.contrib.auth.models import User
-
     from scraper import models
 
     # [wave-87b] admin = the OWNER is a superuser (the legacy flag is gone).
@@ -329,33 +332,51 @@ class TestAdminCrossUser:
         assert json.loads(r.content)["slug"] == "w86-example"
 
 
-# ─────────────────── 7: param ignored on mutating routes ───────────────────
+# ────────── 7: mutating routes — the wave-93.3 lifecycle pair widens ───────
 
 
-class TestMutatingRoutesIgnoreParam:
-    def test_all_users_ignored_on_mutating_routes(self, db):
-        """admin-owned key + all_users=1 on cancel/restart/patch_callback/
-        patch_extractor/archive against a FOREIGN target → still 404
-        not_found (the param is ignored — mutating routes never widen)."""
+class TestMutatingRoutesLifecyclePairWidens:
+    def test_all_users_on_mutating_routes(self, db):
+        """[wave-93.3 D4] admin-owned key + all_users=1 against a FOREIGN
+        target: the lifecycle WRITE pair now widens — restart of a foreign
+        TERMINAL job → 202 (child owned by the admin's user, parent row
+        untouched), cancel of a foreign _CANCELLABLE job → 200. Every
+        other mutating route stays tenant-locked: patch_callback /
+        patch_extractor / archive → still 404 not_found (param ignored)."""
+        from unittest.mock import patch
+
+        from scraper import models
+
         me, raw = _partner(db, admin=True)
         other = _partner(db, "_t_w86_other")
         foreign = _job(other[0])
+        # the cancel row needs a foreign job in a _CANCELLABLE status
+        # (the shared _job factory defaults STATUS_COMPLETED, which 409s)
+        foreign_running = _job(
+            other[0],
+            url="https://w86-running.example/products",
+            status=models.ScrapeJob.STATUS_RUNNING,
+            completed_at=None,
+        )
         _site()
 
         r = _call(
             "cancel_job",
-            _rf().post(f"/api/v1/jobs/{foreign.id}/cancel?all_users=1", HTTP_X_API_KEY=raw),
-            foreign.id,
+            _rf().post(f"/api/v1/jobs/{foreign_running.id}/cancel?all_users=1", HTTP_X_API_KEY=raw),
+            foreign_running.id,
         )
-        assert r.status_code == 404 and json.loads(r.content)["code"] == "not_found"
+        assert r.status_code == 200, r.content
+        assert json.loads(r.content)["job_id"] == foreign_running.id
 
-        r = _call(
-            "restart_job",
-            _rf().post(f"/api/v1/jobs/{foreign.id}/restart?all_users=1",
-                       data="{}", content_type="application/json", HTTP_X_API_KEY=raw),
-            foreign.id,
-        )
-        assert r.status_code == 404 and json.loads(r.content)["code"] == "not_found"
+        with patch("scraper.tasks.dispatch_scrape_job"):
+            r = _call(
+                "restart_job",
+                _rf().post(f"/api/v1/jobs/{foreign.id}/restart?all_users=1",
+                           data="{}", content_type="application/json", HTTP_X_API_KEY=raw),
+                foreign.id,
+            )
+        assert r.status_code == 202, r.content
+        assert json.loads(r.content)["parent_job"] == foreign.id
 
         r = _call(
             "patch_job_callback",

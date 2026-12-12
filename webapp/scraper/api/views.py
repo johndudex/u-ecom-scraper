@@ -64,8 +64,12 @@ def _api_get_job(request, job_id, all_users=False):
     [wave-86] Exception to the no-oracle 404: when the caller already
     passed the ``all_users`` gate (param present + truthy + admin-read
     key — see ``_wants_all_users``, which raises 403/422 itself), the
-    user filter is dropped and any tenant's job is fetchable. Mutating
-    callers never pass ``all_users``.
+    user filter is dropped and any tenant's job is fetchable.
+
+    [wave-93.3] One lifecycle WRITE pair is sanctioned through the same
+    gate — ``api.writers.restart_job`` + ``api.writers.cancel_job`` (via
+    ``_wants_admin_write``, the greppable WRITE-intent alias). Every
+    other mutating caller still passes ``all_users=False`` (tenant-locked).
     """
     from ..models import ScrapeJob
     from . import errors as _e
@@ -94,8 +98,9 @@ def _wants_all_users(request):
     truthy request carries a key whose OWNER is a superuser. Absent/falsy
     → False (byte-identical today). Unknown value → 422 invalid_request;
     truthy without the owner-role leg → 403 forbidden (same message/
-    grammar as wave-86). READ surfaces only — mutating routes never call
-    this.
+    grammar as wave-86). READ surfaces and the lifecycle WRITE pair
+    (restart/cancel, wave-93.3 — see ``_wants_admin_write``); other
+    mutating routes stay tenant-locked and never call this.
     """
     raw = (request.GET.get("all_users") or "").strip().lower()
     if not raw or raw in _ALL_USERS_FALSY:
@@ -105,3 +110,17 @@ def _wants_all_users(request):
     if not getattr(request.api_user, "is_superuser", False):
         raise errors.forbidden("all_users requires an admin-read key.")
     return True
+
+
+def _wants_admin_write(request):
+    """The lifecycle WRITE pair's ``all_users`` gate (wave-93.3).
+
+    Thin alias of :func:`_wants_all_users` — ONE grammar, ONE message
+    set; the separate name exists so a grep shows exactly which MUTATING
+    routes widen (restart/cancel) and every other write site stays
+    tenant-locked. Raises the same 403/422 as the read gate, and raises
+    BEFORE the target lookup (argument evaluation) — the no-oracle 404
+    keeps for absent/falsy params, and 403 preempts 404 for a non-admin
+    truthy sender even on a nonexistent id.
+    """
+    return _wants_all_users(request)
