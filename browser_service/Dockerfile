@@ -61,7 +61,7 @@ RUN printf 'import cloak_stealth_patch\n' > /usr/local/lib/python3.12/site-packa
 
 RUN mkdir -p /app/scrapers /app/logs /app/workspace /app/data/akamai-cookies
 
-EXPOSE 8001 8111 9222 9223
+EXPOSE 8001 8004 8111 9222 9223
 
 # tini is PID 1: reaps orphaned grandchildren (killed launchers' Chrome trees —
 # uvicorn as PID 1 never reaped them) and forwards signals. The preamble's

@@ -2152,6 +2152,106 @@ async def _start_cdp_proxy(public_port: int, internal_port: int, label: str):
     return server
 
 
+# ── [wave-93.3 D2] fast /health lane (:8004) ──────────────────────────────
+# The main /health handler shares the uvicorn event loop with every /scrape,
+# /probe and /navigate dispatch — a wedged loop (alive, never scheduling; the
+# prod 11-24/25 shape) made /health unreachable exactly when the truth
+# mattered. fast_health.py (stdlib-only, own OS thread) answers :8004 from
+# the SAME cached snapshots via _fast_health_state_provider, while the
+# _loop_heartbeat task stamps the event loop's freshness clock every second:
+# a wedged loop stops stamping and the lane degrades/dead ON ITS OWN. The
+# lane owns a SEPARATE degraded-since cell inside fast_health (_FAST_DEGRADED_SINCE)
+# — the main _HEALTH_DEGRADED_SINCE cell below is never touched from the lane.
+# Kill switch BROWSER_SERVICE_FAST_HEALTH=0. Selfheal stays on :8001.
+_LOOP_HEARTBEAT: float = time.monotonic()
+_LOOP_BEAT_N: int = 0
+_FAST_HEALTH_LANE_INTERVAL_S = 1.0
+
+
+async def _loop_heartbeat() -> None:
+    """Stamp the loop heartbeat every 1.0s — the fast lane's freshness clock."""
+    global _LOOP_HEARTBEAT, _LOOP_BEAT_N
+    while True:
+        await asyncio.sleep(_FAST_HEALTH_LANE_INTERVAL_S)
+        _LOOP_HEARTBEAT = time.monotonic()
+        _LOOP_BEAT_N += 1
+
+
+def _fast_health_heartbeat() -> dict:
+    """Age-since-last-stamp + beat count (read by the fast lane per request)."""
+    return {
+        "age_s": max(0.0, time.monotonic() - _LOOP_HEARTBEAT),
+        "beat_count": _LOOP_BEAT_N,
+    }
+
+
+def _fast_health_state_provider() -> dict:
+    """Cached-input pull for the fast lane — the SAME sources the /health
+    handler reads (dispatches nothing; gauges under a 1.0s deadline, guarded
+    per the D2 groundwork)."""
+    h = browser_pool.health()
+    liveness = dict(_CDP_LIVENESS_CACHE)
+    config = get_proxy_config()
+    return {
+        "pool_health": h,
+        "liveness": liveness,
+        "scraper_not_required": browser_pool.scraper_not_required(),
+        "mcp_process_alive": bool(mcp_process and mcp_process.poll() is None),
+        "mcp_http_state": dict(_MCP_HTTP_CACHE).get("state", "unknown"),
+        "nav_recent": _nav_outcome_summary(),
+        "poison": launch_poison_snapshot(),
+        "launch_recent": launch_window_stats(),
+        "proxy_datacenter": (
+            "available" if config.build_proxy_url("datacenter") else "not configured"
+        ),
+        "proxy_residential": (
+            "available" if config.build_proxy_url("residential") else "not configured"
+        ),
+        "cloak": dict(_CLOAK_INFO_CACHE),
+        "gauges": _health_gauges(time.monotonic() + 1.0),
+        "persist_after_s": _DEGRADED_PERSIST_AFTER_S,
+        "uptime_seconds": time.time() - PROCESS_START,
+    }
+
+
+def _start_fast_health_lane():
+    """Start the lane thread; None on kill switch. Lazy import (stdlib-only
+    module, no import cycle). Any failure logs loud and leaves :8001 the only
+    /health — the lane is additive, never load-bearing for the main handler."""
+    try:
+        from . import fast_health
+
+        handle = fast_health.start_fast_health(
+            state_provider=_fast_health_state_provider,
+            heartbeat_reader=_fast_health_heartbeat,
+        )
+        if handle is None:
+            logger.info("fast health lane disabled (BROWSER_SERVICE_FAST_HEALTH=0)")
+        else:
+            logger.warning(
+                "fast health lane listening: fast_lane=%d",
+                handle[1].server_address[1],
+            )
+        return handle
+    except Exception:
+        logger.error(
+            "fast health lane failed to start — :8001 remains the only /health",
+            exc_info=True,
+        )
+        return None
+
+
+def _stop_fast_health_lane(handle) -> None:
+    if handle is None:
+        return
+    try:
+        from . import fast_health
+
+        fast_health.stop_fast_health(handle)
+    except Exception:
+        logger.error("fast health lane shutdown failed", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # [wave-33 E1] the boot line — the cheapest deploy-vs-crash discriminator.
@@ -2197,11 +2297,17 @@ async def lifespan(app: FastAPI):
 
     cleanup_task = asyncio.create_task(_periodic_cleanup())
     liveness_task = asyncio.create_task(_periodic_cdp_liveness())
+    # [wave-93.3 D2] fast health lane — ONE grouped region so the D1 probe
+    # reaper task lands beside it without merge conflicts.
+    heartbeat_task = asyncio.create_task(_loop_heartbeat())
+    fast_lane_handle = _start_fast_health_lane()
     try:
         yield
     finally:
         cleanup_task.cancel()
         liveness_task.cancel()
+        heartbeat_task.cancel()
+        _stop_fast_health_lane(fast_lane_handle)
 
     if mcp_process and mcp_process.poll() is None:
         logger.info("Stopping Playwright MCP (PID %d)...", mcp_process.pid)
