@@ -13,6 +13,7 @@ from ..constants import (
     FINGERPRINT_METHOD_PREFIXES,
     MAX_REMAPS,
     MAX_TEST_RETRIES,
+    SEED_STAGE_ABSENT_STAMP,
     SOFT_404_MARKERS,
     STEALTH_METHOD_PREFIXES,
     ban_abort_token,
@@ -314,6 +315,30 @@ _TRANSPORT_DEATH_RE = re.compile(
     r"|devtoolsactiveport file doesn'?t exist"
     r"|chrome not reachable"
     r"|(?:cannot connect to the (?:chromedriver|driver))",
+    re.IGNORECASE,
+)
+# [wave-93.4 P1 §1c] HARNESS vocabulary — the staged seed file is missing for
+# the mode. Two channels, both classing "harness":
+#   1. SEED_STAGE_ABSENT_STAMP (imported from ..constants) — the honesty stamp
+#      run_scraper emits when a url_list run starts with NO seed at all (the
+#      heal's write-failure path is indistinguishable to the caller, so the
+#      check keys on the PREFIX; consumed in derive_complaint_classes step 2).
+#   2. _SEED_MISSING_RE — the FileNotFoundError vocabulary (the prod-2579 c3
+#      shape). ANCHORED on the canonical staged seed name only: a draft
+#      misreading a DIFFERENT path stays "code".
+_SEED_MISSING_RE = re.compile(
+    r"input_urls\.json[^,\n]{0,120}(?:no such file|not found|does not exist"
+    r"|filenotfounderror)"
+    r"|(?:filenotfounderror|no such file|can't open)[^,\n]{0,120}input_urls\.json",
+    re.IGNORECASE,
+)
+# [wave-93.4 P1 §1c] The tester's own zero-discovery CLAIM. Only decisive
+# under DIVERGENCE (items extracted this window while discovery claimed 0) —
+# a proven-yield window contradicts the claim, so the claim is a link-
+# extraction BUG (code), never a wall.
+_ZERO_DISCOVERY_CLAIM_RE = re.compile(
+    r"\b(?:discovery|phase\s*1)[^,\n]{0,60}\b(?:returned|found|yielded|produced)?\s*0\b"
+    r"|\b0\s+(?:urls?|links?|item urls?)\b",
     re.IGNORECASE,
 )
 
@@ -2592,6 +2617,278 @@ def known_yield_gap_issue(state: ScrapeState, report: dict) -> dict | None:
             f"offers (stop_reason={stop}, source={source})"
         ),
     }
+
+
+# ── [wave-93.4 P1 §1] Complaint-class ontology ─────────────────────────────
+# Deterministic per-issue classification of a test report into
+# wall / infra / harness / code / mapping, from evidence the pipeline
+# already gathered (infra markers, launch/transport regexes, blocked
+# vocabulary, discovery stop_reason, extracted-item count, banked-URL
+# checkpoint count). Zero new probes, zero LLM calls, zero new STATE keys —
+# the class rides the report dict (report keys are free; wave-40 contract).
+# Consumers: the router wall lane (§2a), the writer brief (§3), and the
+# finalize diagnosis (§2e). Kill switch: SCRAPER_COMPLAINT_ROUTING (default
+# on, call-time read — house style: WRITER_REPAIR_POLICY, SCRAPER_PROBE_ASYNC).
+
+COMPLAINT_ROUTING_ENV = "SCRAPER_COMPLAINT_ROUTING"
+
+
+def complaint_routing_enabled() -> bool:
+    """Call-time kill-switch read: anything except ``off`` (case-insensitive,
+    stripped) is ON; unset = ON. Flip without redeploy."""
+    import os as _os
+
+    return _os.environ.get(COMPLAINT_ROUTING_ENV, "").strip().lower() != "off"
+
+
+def _issue_text(i: dict) -> str:
+    """The three-vocabulary read (message + description + details) — the
+    same channels _summarize_test_report and graph's deterministic inserts
+    write."""
+    return f"{i.get('message', '')} {i.get('description', '')} {i.get('details', '')}"
+
+
+def _marker_hit(txt: str) -> bool:
+    """Infra/transport vocabulary: browser_http._INFRA_MARKERS (wave-37 +
+    wave-93.4 B2 extension) plus this module's _TRANSPORT_DEATH_RE driver/
+    relay family. P2 owns the strings; this module owns the routing."""
+    from ..tools.browser_http import _INFRA_MARKERS
+
+    return any(m in txt for m in _INFRA_MARKERS) or bool(
+        _TRANSPORT_DEATH_RE.search(txt)
+    )
+
+
+def _rem_field_of(i, report) -> bool:
+    """True when the issue carries a FIELD identity the report's remediation
+    names. [master R3 GAP 1] Defensive fixed form — NEVER fires on an empty
+    field: the round-2 tail's ``"" in [""]`` shape was always-True on
+    fieldless (reason-only) issues, which would silently disarm the wall lane
+    AND the conversion gate."""
+    f = str(i.get("field") or "").strip()
+    if f:
+        rem = report.get("remediation") if isinstance(report, dict) else None
+        if isinstance(rem, dict):
+            fields = [str(x).strip() for x in (rem.get("fields") or [])]
+            rf = str(rem.get("field") or "").strip()
+            if rf:
+                fields.append(rf)
+            return f in fields
+    return False
+
+
+def _concrete_scraper_fix(report, *, wall_proven: bool = False) -> bool:
+    """The NARROW fixability bar (§1d) — deliberately NOT the permissive
+    wave-20 ``_remediation_scraper_diagnosis`` (whose reason-only arm would
+    make every default-target report "fixable" and dead-keep the wall lane).
+
+    [master §1c item 1] ``wall_proven`` guard comes FIRST: a proven-wall
+    report carrying remediation.fields must not re-arm the writer through
+    the concrete bar (2665 c3: description/category fields on a 403-all-
+    tiers zero-item run). Kept pure — the wall_proven inputs are computed in
+    the derivation and passed in."""
+    if wall_proven:
+        return False
+    rem = report.get("remediation") if isinstance(report, dict) else None
+    if not (isinstance(rem, dict) and rem.get("target") == "scraper"):
+        return False
+    if str(rem.get("field") or "").strip():
+        return True
+    if str(rem.get("fix") or "").strip():
+        return True
+    return bool(rem.get("fields"))
+
+
+def _primary_class(per_issue: dict, issues: list) -> str:
+    """The verdict's headline class: the first HIGH-severity issue's class,
+    else the first classified issue's class, else the conservative default."""
+    for idx, i in enumerate(issues):
+        if (
+            idx in per_issue
+            and str(i.get("severity") or "").lower() == "high"
+        ):
+            return per_issue[idx]
+    for idx in sorted(per_issue):
+        return per_issue[idx]
+    return "code"
+
+
+def derive_complaint_classes(report, *, checkpoint_urls: int = -1) -> dict:
+    """[wave-93.4 P1 §1c] PURE deterministic complaint-class derivation.
+
+    Dict-in, dict-out, zero I/O, zero LLM, zero sleeps. Per-issue
+    first-hit-wins: (1) infra vocabulary, (2) SEED_STAGE_ABSENT_STAMP,
+    (2b) FileNotFoundError seed vocabulary, (3) divergence-zero-discovery
+    claim → code, (4) evidence-anchored wall, (4b) field-gap complaint on a
+    proven wall, (5) remediation-named field → mapping, (6) default code.
+
+    Wall bar [C2-B1/RS-D7]: the wall CLASS is evidence-anchored, never
+    word-level — ``wall_proven`` needs items==0 AND (checkpoint banked >0 OR
+    all-tiers evidence OR a wall stop_reason). A zero-item code bug that
+    merely DESCRIBES with blocked vocabulary keeps class=code (one legacy
+    writer cycle = today's behavior; job-1641 FP family preserved).
+
+    Returns the version-1 summary dict; ``issue_classes`` (aligned to the
+    RAW issue list, None for non-dict entries) lets the stamp apply per-issue
+    classes without re-deriving."""
+    if not isinstance(report, dict):
+        report = {}
+    raw_issues = report.get("issues") or []
+    issues = [i for i in (raw_issues or []) if isinstance(i, dict)]
+    crash = str(report.get("crash_error") or "")
+    if not crash and isinstance(report.get("script_checks"), dict):
+        crash = str(
+            report["script_checks"].get("crash_error")
+            or report["script_checks"].get("error_message")
+            or ""
+        )
+    cov = (
+        report.get("discovery_coverage")
+        if isinstance(report.get("discovery_coverage"), dict)
+        else {}
+    )
+    stop = str(cov.get("stop_reason") or "")
+    items = _extracted_item_count(report)
+    try:
+        found = int(cov.get("found") or 0)
+    except (TypeError, ValueError):
+        found = 0
+
+    corpus = crash + " " + " ".join(_issue_text(i) for i in issues)
+    from ..tools.browser_http import report_is_infra_blocked
+
+    run_infra = bool(report_is_infra_blocked(report)) or bool(
+        _LAUNCH_FAILURE_RE.search(crash)
+    )
+    # [master §1c] all-tiers evidence — computed HERE, above wall_proven:
+    # the stop_reason channel (stamped at the graph's all-tiers flip), the
+    # corpus phrase, or the tier-ladder prose co-occurrence (a "missing UA
+    # header" code bug never says "tiers" — keeps the C2-B1/D7 guard).
+    all_tiers_evidence = (
+        stop == "all_tiers_blocked"
+        or bool(re.search(r"\bon all (?:proxy |browser )?tiers\b", corpus, re.I))
+        or bool(
+            re.search(
+                r"\b(?:403|407|425|blocked|forbidden|denied)\b[^,\n]{0,40}\btiers\b"
+                r"|\btiers\b[^,\n]{0,40}\b(?:403|407|425|blocked|forbidden|denied)\b",
+                corpus,
+                re.I,
+            )
+        )
+    )
+    # D4 divergence (2665 cycle 1): THIS window fetched + parsed HTTP-200
+    # rows while discovery claimed 0 — the site was reachable, so "discovery
+    # returned 0" is a link-extraction BUG, never a wall.
+    divergence = items > 0 and found == 0 and not run_infra
+    # D4 wall-confident (2665 cycle 4): checkpoint banked >0 proves the LOGIC
+    # while the CURRENT window is blocked.
+    checkpoint_proven = checkpoint_urls > 0
+    wall_proven = items == 0 and (
+        checkpoint_proven or all_tiers_evidence or stop in _ACCESS_WALL_STOP_REASONS
+    )
+
+    per_issue: dict = {}
+    for idx, i in enumerate(raw_issues):
+        if not isinstance(i, dict):
+            continue
+        txt = _issue_text(i)
+        if _marker_hit(txt) or _LAUNCH_FAILURE_RE.search(txt):
+            per_issue[idx] = "infra"        # 1. transport text outranks all
+        elif SEED_STAGE_ABSENT_STAMP in txt:
+            per_issue[idx] = "harness"      # 2. the heal's absent stamp (P2 A.4)
+        elif _SEED_MISSING_RE.search(txt):
+            per_issue[idx] = "harness"      # 2b. FileNotFoundError vocabulary (2579 c3)
+        elif divergence and _ZERO_DISCOVERY_CLAIM_RE.search(txt):
+            per_issue[idx] = "code"         # 3. D4a — fixable link-extraction bug
+        elif (
+            items == 0
+            and not divergence
+            and _BLOCKED_RE.search(txt)
+            and wall_proven
+        ):
+            per_issue[idx] = "wall"         # 4. evidence-anchored wall
+        elif wall_proven and _rem_field_of(i, report):
+            per_issue[idx] = "wall"         # 4b. field gap downstream of the wall
+        elif _rem_field_of(i, report):
+            per_issue[idx] = "mapping"      # 5. remediation-named field
+        else:
+            per_issue[idx] = "code"         # 6. default = fixable (legacy behavior)
+
+    concrete_diag = _concrete_scraper_fix(report, wall_proven=wall_proven)
+    has_fixable = (
+        any(c in ("code", "mapping") for c in per_issue.values())
+        or concrete_diag
+        or items > 0
+    )
+    return {
+        "version": 1,
+        "primary_class": _primary_class(per_issue, raw_issues),
+        "classes_present": sorted(set(per_issue.values())),
+        "has_fixable_issues": has_fixable,
+        "concrete_scraper_diagnosis": concrete_diag,
+        "divergence": "discovery_zero_vs_seed_yield" if divergence else "",
+        "checkpoint_urls": int(checkpoint_urls),
+        "extracted_items": items,
+        "all_tiers_evidence": all_tiers_evidence,
+        "issue_classes": [per_issue.get(idx) for idx in range(len(raw_issues or []))],
+    }
+
+
+def stamp_complaint_classes(
+    report, *, workspace_dir, checkpoint_urls
+) -> dict:
+    """[wave-93.4 P1 §2d] Derive → stamp → write back ONE key.
+
+    The ONLY I/O in the family: derives the summary, sets
+    ``report["complaint_classes"]`` + per-issue ``issue["complaint_class"]``
+    (in-memory), and writes ONLY the ``complaint_classes`` key back into
+    ``workspace/{slug}/test_report.json`` — the archived copy tasks.py reads
+    is a raw FILE copy (_preserve_test_report), so without the write-back the
+    terminal diagnosis would never see the class. Every other on-disk key
+    stays byte-identical. Missing file → skip the write (nothing to enrich).
+    Kill switch off → no derivation, no key, no write at all."""
+    if not complaint_routing_enabled():
+        return report
+    summary = derive_complaint_classes(report, checkpoint_urls=checkpoint_urls)
+    report["complaint_classes"] = summary
+    issue_classes = summary.get("issue_classes") or []
+    raw_issues = report.get("issues")
+    if isinstance(raw_issues, list):
+        for idx, i in enumerate(raw_issues):
+            if (
+                isinstance(i, dict)
+                and idx < len(issue_classes)
+                and issue_classes[idx]
+            ):
+                i["complaint_class"] = issue_classes[idx]
+    try:
+        import json as _json
+        import os as _os
+
+        path = _os.path.join(workspace_dir or "", "test_report.json")
+        if _os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                on_disk = _json.load(fh)
+            if isinstance(on_disk, dict):
+                on_disk["complaint_classes"] = summary
+                with open(path, "w", encoding="utf-8") as fh:
+                    _json.dump(on_disk, fh)
+    except Exception as exc:
+        logger.debug(
+            "stamp_complaint_classes: workspace write-back skipped: %s", exc
+        )
+    return report
+
+
+def _complaint_verdict(report) -> dict | None:
+    """Router-side read: None when the report is unstamped, the kill switch
+    is off, or the stamp is a foreign version. [master OFF-state contract]
+    gates on the HELPER, not stamp presence — a stamped report with the
+    switch off renders legacy routing."""
+    if not isinstance(report, dict) or not complaint_routing_enabled():
+        return None
+    cc = report.get("complaint_classes")
+    return cc if isinstance(cc, dict) and cc.get("version") == 1 else None
 
 
 def _exhausted_cleanup_redirect(
