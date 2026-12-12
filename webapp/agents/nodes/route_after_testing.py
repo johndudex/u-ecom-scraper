@@ -4114,6 +4114,77 @@ def route_after_testing(state: ScrapeState) -> str:
     # banned_abort dict feeds the [F7] pass-with-flag stamp below.
     _ba_preread = _inject_ban_abort_token(report, state)
     _action, _reason = classify_test_failure(report, _strategy, state)
+    # [wave-93.4 P1 §2a] Complaint-class WALL LANE: a report whose every
+    # issue is wall/infra/harness (nothing the writer can fix), zero items
+    # this run, no ban-abort, never re-tests the writer ladder. Bounded
+    # same-draft re-tests first (walls DO clear — the retest counter is the
+    # existing test_retest_count, same 2-cap and same changed-draft reset as
+    # the 429 arm, budget untouched, NO sleep), then the access-wall
+    # terminal trio. Override set is ONLY the writer-consuming verdicts
+    # ("scraper"/"refine") — classify's own retest/absent/park/pass arms
+    # keep their verdicts, and a "strategy" verdict is NEVER intercepted
+    # (the deployed wave-93 site-history uc flip rides classify strategy →
+    # scraper_analyzer; intercepting it would starve yeti-class COMPLETED
+    # conversions). The disk-evidence precondition protects the
+    # exhausted-gate intake rescue: a mixed cycle that banked real output
+    # rows then hit a wall report keeps today's rescue (ADV-1 B2 / RS D2).
+    _lane = _complaint_verdict(report)          # None when unstamped / off
+    if (
+        _lane is not None
+        and assessment != "PASS"                       # PASS routing untouched
+        and not _ba_preread                            # ban-abort beats everything
+        and not _carries_ban_abort(report, _reason)    # named helper: reads script_checks too
+        and BAN_ABORT_SENTINEL not in str(report.get("crash_error") or "")  # belt
+        and not _lane.get("has_fixable_issues")
+        and bool(_lane.get("classes_present"))
+        and set(_lane.get("classes_present") or []) <= {"wall", "infra", "harness"}
+        and _extracted_item_count(report) == 0
+        and _action in ("scraper", "refine")
+        and not _scraper_has_real_items(state, min_count=1)
+    ):
+        _wl_retests = int(state.get("test_retest_count", 0) or 0)
+        if _wl_retests < 2:
+            logger.warning(
+                "route_after_testing: %s complaint (classes=%s, checkpoint=%s) "
+                "is not writer-fixable — re-testing the SAME draft (retest "
+                "%d/2, budget untouched)",
+                _lane.get("primary_class"), _lane.get("classes_present"),
+                _lane.get("checkpoint_urls"), _wl_retests + 1,
+            )
+            _log_cascade(
+                state, "wall-retest",
+                f"unfixable {_lane['primary_class']} complaint → same-draft "
+                f"re-test {_wl_retests + 1}/2",
+            )
+            return "code_tester"                # NO sleep (latency: walls clear or they don't)
+        if (
+            set(_lane.get("classes_present") or []) == {"infra"}
+            or bool(state.get("access_wall_all_throttled"))
+        ):
+            _wl_dest = "park_browser_unavailable"   # our-side outage → beat-resume
+        elif state.get("skip_approvals", False):
+            _wl_dest = "cleanup"
+        else:
+            _wl_dest = "human_approval"
+        logger.error(
+            "route_after_testing: unfixable %s complaint, retests exhausted → %s",
+            _lane.get("primary_class"), _wl_dest,
+        )
+        _log_cascade(
+            state, "wall-terminal",
+            f"unfixable {_lane['primary_class']} complaint, retests exhausted "
+            f"→ {_wl_dest}",
+        )
+        # wave-26 belt (RS D2), canonical shape: forced-retest wrap first, the
+        # terminal-cleanup invariant OUTERMOST. The redirect is LIVE but
+        # structurally unreachable today while the disk-evidence precondition
+        # (not _scraper_has_real_items) stands on the same state — kept as
+        # defense against future precondition drift. No veto kwargs: at the
+        # existing call sites cov_reason carries the coverage failure, not a
+        # class name — passing one would hard-disable the redirect's vetoes.
+        _wl_dest = _terminal_after_retest_check(state, _wl_dest)
+        _wl_dest = _exhausted_cleanup_redirect(state, _wl_dest)
+        return _wl_dest
     # Anti-bot guard: for anti-bot sites, playwright+cloak is the ONLY viable
     # strategy (http/api are blocked too), so switching away is futile — a 0-item
     # Playwright failure there is a code/cloak bug to FIX, not a strategy to switch.
@@ -4423,11 +4494,54 @@ def route_after_testing(state: ScrapeState) -> str:
             _log_cascade(state, "retest", _reason)
             return "code_tester"
         logger.warning(
-            "route_after_testing: %s — retest budget exhausted (%d), treating "
-            "as a code-fix failure",
+            "route_after_testing: %s — retest budget exhausted (%d)",
             _reason, _retests,
         )
-        _action = "scraper"
+        # [wave-93.4 P1 §2b] Retest-budget-exhausted conversion gate. The
+        # legacy conversion turned an UNPROVEN/infra wall into a writer
+        # cycle (the leak at the old :4093-4098); with a stamped unfixable
+        # complaint the conversion stops here. D3 guards mirror the wall
+        # lane: non-PASS only, non-vacuous classes only (an empty-issues
+        # crash-only report keeps the legacy conversion).
+        _cv_conv = _complaint_verdict(report)
+        if (
+            _cv_conv is not None
+            and assessment != "PASS"                                  # D3b
+            and bool(_cv_conv.get("classes_present"))                 # D3a
+            and not _cv_conv.get("has_fixable_issues")
+            and set(_cv_conv.get("classes_present") or []) <= {"wall", "infra", "harness"}
+        ):
+            if (
+                set(_cv_conv.get("classes_present") or []) == {"infra"}
+                or bool(state.get("access_wall_all_throttled"))
+            ):
+                _cv_dest = "park_browser_unavailable"
+            elif state.get("skip_approvals", False):
+                _cv_dest = "cleanup"
+            else:
+                _cv_dest = "human_approval"
+            _log_cascade(
+                state, "retest-exhausted-unfixable",
+                f"{_reason} → {_cv_dest} (no writer cycle)",
+            )
+            # Same wraps as the exhausted gate's own terminal (the veto
+            # values are all in scope and computed for exactly this family
+            # of terminal decisions — the redirect's contract "an exhausted
+            # arm may not end the job while a working scraper sits on disk"
+            # applies verbatim to this arm).
+            _cv_dest = _terminal_after_retest_check(state, _cv_dest)
+            _cv_dest = _exhausted_cleanup_redirect(
+                state,
+                _cv_dest,
+                cov_reason=_cov_reason, missing_core=missing_core,
+                contract_bad=_contract_bad,
+                count_regression=_count_regression,
+                volume_reason=_volume_reason,
+                det_blockers=_det_blockers,
+                known_yield_gap=_known_yield_gap,
+            )
+            return _cv_dest
+        _action = "scraper"   # legacy byte-identical for fixable/stamped-absent reports
 
     if (
         _action == "strategy"
