@@ -39,7 +39,7 @@ def _test_report_passes(path: str) -> bool:
     return str(report.get("overall_assessment") or "").strip().upper() == "PASS"
 
 
-def _has_passing_generation(slug: str, root: str) -> bool:
+def _has_passing_generation(slug: str, root: str, site=None) -> bool:
     """[wave-93.2 D4] Evidence that some prior attempt produced a PASSING
     generation. Finalize publishes the analysis archive (test_report.json
     included) for EVERY job regardless of outcome, so bare artifact
@@ -50,9 +50,12 @@ def _has_passing_generation(slug: str, root: str) -> bool:
       whose own testing passed — a watchdog re-drive may continue it;
     - scrapers/{slug}/analysis/test_report.json with PASS: the published
       archive of a passing attempt;
-    - Site.has_scraper: set only when the FM production key exists, and the
-      production key is written only from a SUCCESS finalize
-      (graph._promote_scraper) — the DB proxy for "a valid scraper exists".
+    - Site.has_scraper on the CALLER'S already-fetched row: set only when
+      the FM production key exists, and the production key is written only
+      from a SUCCESS finalize (graph._promote_scraper) — the proxy for "a
+      valid scraper exists". Deliberately NO new query here: check_tracker
+      hands the row it already loaded (keeps the wave-55 slug-reader census
+      frozen).
     """
     workspace_dir = os.path.join(root, "workspace", slug)
     if _test_report_passes(os.path.join(workspace_dir, "test_report.json")):
@@ -61,14 +64,8 @@ def _has_passing_generation(slug: str, root: str) -> bool:
         os.path.join(root, "scrapers", slug, "analysis", "test_report.json")
     ):
         return True
-    try:
-        from scraper.models import Site
-
-        site = Site.objects.filter(slug=slug).first()
-        if site is not None and bool(getattr(site, "has_scraper", False)):
-            return True
-    except Exception:
-        pass
+    if site is not None and bool(getattr(site, "has_scraper", False)):
+        return True
     return False
 
 
@@ -238,7 +235,7 @@ def config_unchanged_since_prior(url: str, input_mode: str = "",
     return set(target_fields or []) == set(prior.target_fields or [])
 
 
-def _compute_rescrape_skip_flags(state, url: str):
+def _compute_rescrape_skip_flags(state, url: str, site=None):
     """Compute selective skip flags for a rescrape based on config diff vs the
     prior completed job for this URL. Returns
     (skip_site, skip_product, skip_code, nav_changed).
@@ -290,7 +287,7 @@ def _compute_rescrape_skip_flags(state, url: str):
         # against a completed twin cascaded out on the stale FAIL 0.90
         # verdict without any generation).
         if skip_code and not _has_passing_generation(
-            str(state.get("site_slug") or ""), _get_project_root()
+            str(state.get("site_slug") or ""), _get_project_root(), site=site
         ):
             logger.info(
                 "_compute_rescrape_skip_flags: stale-generation guard — no "
@@ -398,7 +395,7 @@ def check_tracker(state: ScrapeState) -> Command:
                 "archive wiped, every phase regenerates", slug,
             )
         else:
-            skip_site, skip_product, skip_code, nav_changed = _compute_rescrape_skip_flags(state, url)
+            skip_site, skip_product, skip_code, nav_changed = _compute_rescrape_skip_flags(state, url, site=site)
             logger.info(
                 "check_tracker: selective rescrape for '%s' → skip_site=%s skip_product=%s skip_code=%s nav_changed=%s",
                 slug, skip_site, skip_product, skip_code, nav_changed,
@@ -623,7 +620,7 @@ def _handle_in_progress(site, slug: str, root: str, input_mode: str = "",
     # cascaded out on the stale 0.90 FAIL verdict without any generation).
     # skip_code_generation (and the coupled content-analysis skip) must
     # require evidence of a PASSING generation; anything else regenerates.
-    if skip_code and not _has_passing_generation(slug, root):
+    if skip_code and not _has_passing_generation(slug, root, site=site):
         logger.info(
             "check_tracker: stale-generation guard for %s — draft/analysis "
             "artifacts belong to a FAILED attempt (no passing test report, "
