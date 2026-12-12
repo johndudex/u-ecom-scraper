@@ -88,6 +88,14 @@ NAVIGATE_MAX_QUEUE = int(os.environ.get("NAVIGATE_MAX_QUEUE", "4"))
 MAX_NAVIGATE_HTML = 2_000_000
 MAX_NAVIGATE_ACTIONS = 20
 NAVIGATE_SEMAPHORE = asyncio.Semaphore(NAVIGATE_MAX_CONCURRENT)
+# [wave-93.3 D2 groundwork] Lock shared by _record_nav_outcome (append side,
+# /navigate request threads) and _nav_outcome_summary's prune+count region
+# (fast health lane thread — pop-during-iteration is the hazard). Placed in
+# the top-of-module block deliberately: source-exec test harnesses grab
+# def-to-def spans and would swallow (and NameError on) any statement that
+# references a name their namespace doesn't supply — nothing is grabbed
+# before the first def.
+_NAV_OUTCOMES_LOCK = threading.Lock()
 
 # ── W4: dedicated executors ──────────────────────────────────────────────
 # The default executor shared ONE pool between /navigate (multi-minute
@@ -466,13 +474,16 @@ NAV_WINDOW_MIN_SAMPLES = 3
 # forever) leak.
 _NAV_OUTCOMES: deque = deque(maxlen=4096)
 _NAV_RESOURCE_FAILURES: deque = deque(maxlen=4096)
+# (_NAV_OUTCOMES_LOCK lives in the top-of-module block above — grab-span
+# safety; see the comment there.)
 
 
 def _record_nav_outcome(outcome: str) -> None:
     now = time.monotonic()
-    _NAV_OUTCOMES.append((now, outcome))
-    if outcome == "resource":
-        _NAV_RESOURCE_FAILURES.append(now)
+    with _NAV_OUTCOMES_LOCK:
+        _NAV_OUTCOMES.append((now, outcome))
+        if outcome == "resource":
+            _NAV_RESOURCE_FAILURES.append(now)
 
 
 def _classify_nav_failure(exc_str: str) -> str:
@@ -503,14 +514,30 @@ def _nav_outcome_summary() -> dict:
     sample size; the minimum sample count is required only to declare "ok".
     """
     now = time.monotonic()
-    while _NAV_OUTCOMES and now - _NAV_OUTCOMES[0][0] > NAV_WINDOW_S:
-        _NAV_OUTCOMES.popleft()
-    while _NAV_RESOURCE_FAILURES and now - _NAV_RESOURCE_FAILURES[0] > NAV_WINDOW_S:
-        _NAV_RESOURCE_FAILURES.popleft()
-    counts = {"ok": 0, "fail": 0, "crash": 0, "resource": 0, "throttled": 0}
-    for _, outcome in _NAV_OUTCOMES:
-        if outcome in counts:
-            counts[outcome] += 1
+    # [wave-93.3 D2 groundwork] globals().get keeps the w6/w7 exec-namespace
+    # harness (which supplies the deques but no lock) byte-identical — in the
+    # real module the lock always exists and both regions take it.
+    _lock = globals().get("_NAV_OUTCOMES_LOCK")
+    resource_n = 0
+
+    def _prune_and_count() -> dict:
+        nonlocal resource_n
+        while _NAV_OUTCOMES and now - _NAV_OUTCOMES[0][0] > NAV_WINDOW_S:
+            _NAV_OUTCOMES.popleft()
+        while _NAV_RESOURCE_FAILURES and now - _NAV_RESOURCE_FAILURES[0] > NAV_WINDOW_S:
+            _NAV_RESOURCE_FAILURES.popleft()
+        counts = {"ok": 0, "fail": 0, "crash": 0, "resource": 0, "throttled": 0}
+        for _, outcome in _NAV_OUTCOMES:
+            if outcome in counts:
+                counts[outcome] += 1
+        resource_n = len(_NAV_RESOURCE_FAILURES)
+        return counts
+
+    if _lock is not None:
+        with _lock:
+            counts = _prune_and_count()
+    else:
+        counts = _prune_and_count()
     total = sum(counts.values())
     if total == 0:
         return {**counts, "total": 0, "state": "no_data", "fail_rate": None}
@@ -521,9 +548,9 @@ def _nav_outcome_summary() -> dict:
         # Only 429s in-window: backpressure working as designed — says nothing
         # about browser health, falls through to the persistent-AND.
         state = "no_data"
-    elif (fail_rate is not None and fail_rate >= 0.5 and judged >= 2) or len(
-        _NAV_RESOURCE_FAILURES
-    ) > 3:
+    elif (fail_rate is not None and fail_rate >= 0.5 and judged >= 2) or (
+        resource_n > 3
+    ):
         state = "degraded"
     elif total >= NAV_WINDOW_MIN_SAMPLES:
         state = "ok"
@@ -718,7 +745,14 @@ def _health_gauges(deadline: float) -> dict:
         "fd_count": None,
         "chrome_processes": None,
         "navigate_active_pids": len(NAVIGATE_ACTIVE_PIDS),
-        "scrape_busy": sum(1 for dl in SCRAPE_IN_FLIGHT.values() if dl > time.monotonic()),
+        # [wave-93.3 D2 groundwork] copy-first snapshots: the generator /
+        # dict-comp iterations below interleave with executor-thread writes
+        # once the fast health lane calls this off the event loop — a
+        # resize mid-iteration is a RuntimeError that would 503 a healthy
+        # service. C-level list()/dict() copies are atomic under the GIL.
+        "scrape_busy": sum(
+            1 for dl in list(SCRAPE_IN_FLIGHT.values()) if dl > time.monotonic()
+        ),
         "stale_run_dirs": None,
         "misc_queue": MISC_EXECUTOR._work_queue.qsize(),
         "restart_queue": RESTART_EXECUTOR._work_queue.qsize(),
@@ -726,7 +760,7 @@ def _health_gauges(deadline: float) -> dict:
         "maint_queue": MAINT_EXECUTOR._work_queue.qsize(),
         "maint_beats_age_s": {
             label: (round(time.monotonic() - ts, 1) if ts else None)
-            for label, ts in _MAINT_BEATS.items()
+            for label, ts in dict(_MAINT_BEATS).items()
         },
         "probe_queue": PROBE_EXECUTOR._work_queue.qsize(),
         # B1-8: memory attributed per resident Chrome tree (kB).
