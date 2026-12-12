@@ -352,6 +352,37 @@ def _is_cdp_connect_failure(stderr: str) -> bool:
     )
 
 
+# [wave-93.4 B3] UC/seleniumbase driver death: the driver is PRIVATE to the
+# subprocess (not the shared CDP Chrome), so F2's connect_over_cdp/9223
+# anchors never match. The wire-protocol/loopback anchors below are as
+# unambiguous as F2's — a site-side ConnectionError names a public host.
+# These are the driver/loopback arms of route_after_testing's
+# _TRANSPORT_DEATH_RE MINUS the relay arms (relay staging declines are
+# pre-launch returns, not subprocess deaths — already loud via wave-93.2 D1).
+# A bare InvalidSessionIdException is also NOT matched (a
+# driver-quit-then-use is a draft bug, not a transport death).
+_DRIVER_DEATH_RE = re.compile(
+    r"maxretryerror[^\n]{0,160}/session/"
+    r"|(?:127\.0\.0\.1|localhost|\[::1\])[^\n]{0,160}(?:connection\s?refused|econnrefused|connectionrefusederror|max retries exceeded)"
+    r"|(?:connection\s?refused|connectionrefusederror|econnrefused)[^\n]{0,160}(?:127\.0\.0\.1|localhost)"
+    r"|(?:chromedriver|geckodriver|msedgedriver)[^\n]{0,120}(?:refused|died|not reachable|has exited|unexpectedly exited)"
+    r"|webdriverexception[^\n]{0,160}(?:not reachable|cannot connect|devtoolsactiveport|refused|disconnected|tab crashed)"
+    r"|devtoolsactiveport file doesn'?t exist"
+    r"|chrome not reachable"
+    r"|(?:cannot connect to the (?:chromedriver|driver))",
+    re.IGNORECASE,
+)
+
+
+def _is_driver_connect_failure(stderr: str) -> bool:
+    """[wave-93.4 B3] a PRIVATE-driver connect/death failure (UC/seleniumbase
+    subprocess lane). Same medicine as F2/F3: retry despite the traceback —
+    a fresh driver is exactly the remedy."""
+    if not stderr:
+        return False
+    return bool(_DRIVER_DEATH_RE.search(stderr))
+
+
 def _has_traceback(stderr: str) -> bool:
     """True if stderr contains a Python Traceback (code bug — don't retry)."""
     return bool(_PYTHON_TRACEBACK_RE.search(stderr or ""))
@@ -813,6 +844,7 @@ def _run_scraper_script_impl(
                 (_is_chrome_death(stderr) and not _has_traceback(stderr))
                 or _is_cdp_connect_failure(stderr)  # F2: retry despite traceback
                 or _is_target_closed(stderr)  # F3 [job-140]: retry despite traceback
+                or _is_driver_connect_failure(stderr)  # W93.4: retry despite traceback
             )
 
             if chrome_crash:
