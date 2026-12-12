@@ -3,6 +3,7 @@
 Uses the ``Site`` Django model as the single source of truth.
 """
 
+import json
 import logging
 import os
 
@@ -21,6 +22,54 @@ def _get_project_root() -> str:
     except Exception:
         pass
     return os.getcwd()
+
+
+def _test_report_passes(path: str) -> bool:
+    """[wave-93.2 D4] True when the report file exists AND its verdict is
+    PASS (the route_after_testing verdict field). A FAIL report — prod 2647
+    carried overall_assessment FAIL at confidence 0.90 — is evidence AGAINST
+    reuse, never for it."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            report = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(report, dict):
+        return False
+    return str(report.get("overall_assessment") or "").strip().upper() == "PASS"
+
+
+def _has_passing_generation(slug: str, root: str) -> bool:
+    """[wave-93.2 D4] Evidence that some prior attempt produced a PASSING
+    generation. Finalize publishes the analysis archive (test_report.json
+    included) for EVERY job regardless of outcome, so bare artifact
+    existence proves nothing — a failed attempt's artifacts must trigger
+    full regeneration, never reuse. Evidence, strongest first:
+
+    - workspace test_report.json with overall_assessment == "PASS": a run
+      whose own testing passed — a watchdog re-drive may continue it;
+    - scrapers/{slug}/analysis/test_report.json with PASS: the published
+      archive of a passing attempt;
+    - Site.has_scraper: set only when the FM production key exists, and the
+      production key is written only from a SUCCESS finalize
+      (graph._promote_scraper) — the DB proxy for "a valid scraper exists".
+    """
+    workspace_dir = os.path.join(root, "workspace", slug)
+    if _test_report_passes(os.path.join(workspace_dir, "test_report.json")):
+        return True
+    if _test_report_passes(
+        os.path.join(root, "scrapers", slug, "analysis", "test_report.json")
+    ):
+        return True
+    try:
+        from scraper.models import Site
+
+        site = Site.objects.filter(slug=slug).first()
+        if site is not None and bool(getattr(site, "has_scraper", False)):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _find_site(url: str):
@@ -234,6 +283,23 @@ def _compute_rescrape_skip_flags(state, url: str):
         skip_site = True
         skip_product = not nav_changed
         skip_code = skip_product and not fields_changed
+        # [wave-93.2 D4] The config diff proves the REQUEST is unchanged — it
+        # proves nothing about the artifact set on disk, which finalize
+        # publishes from the last attempt whatever its status. A failed
+        # attempt's artifacts must regenerate, not reuse (prod 2647: a rerun
+        # against a completed twin cascaded out on the stale FAIL 0.90
+        # verdict without any generation).
+        if skip_code and not _has_passing_generation(
+            str(state.get("site_slug") or ""), _get_project_root()
+        ):
+            logger.info(
+                "_compute_rescrape_skip_flags: stale-generation guard — no "
+                "passing test report and no promoted scraper for %s; "
+                "regenerating (skip_product/skip_code refused)",
+                state.get("site_slug"),
+            )
+            skip_code = False
+            skip_product = False
 
         logger.info(
             "_compute_rescrape_skip_flags: fields_changed=%s nav_changed=%s → skip(%s/%s/%s)",
@@ -549,6 +615,23 @@ def _handle_in_progress(site, slug: str, root: str, input_mode: str = "",
     skip_site = os.path.isfile(os.path.join(workspace_dir, "site_analysis.json"))
     skip_product = os.path.isfile(os.path.join(workspace_dir, "product_analysis.json"))
     skip_code = os.path.isfile(os.path.join(workspace_dir, "scraper_draft.py"))
+
+    # [wave-93.2 D4] Stale-generation guard: bare artifact existence proves
+    # nothing — finalize publishes analysis artifacts for EVERY attempt, so
+    # a stuck in_progress site can carry a draft + a FAIL report from a
+    # failed run (prod 2647: the rerun skipped the writer entirely and
+    # cascaded out on the stale 0.90 FAIL verdict without any generation).
+    # skip_code_generation (and the coupled content-analysis skip) must
+    # require evidence of a PASSING generation; anything else regenerates.
+    if skip_code and not _has_passing_generation(slug, root):
+        logger.info(
+            "check_tracker: stale-generation guard for %s — draft/analysis "
+            "artifacts belong to a FAILED attempt (no passing test report, "
+            "no promoted scraper); regenerating (skip_product/skip_code "
+            "refused)", slug,
+        )
+        skip_code = False
+        skip_product = False
 
     if skip_site and skip_product and skip_code:
         logger.info(

@@ -58,7 +58,13 @@ def _make_site_and_prior_job(tmp_path):
 
 def _plant_stale_artifacts(tmp_path):
     """Workspace debris + analysis archive from a KILLED prior run + one real
-    output (outputs must survive the wipe)."""
+    output (outputs must survive the wipe).
+
+    [wave-93.2 D4] The archive also carries a PASS test_report: the
+    stale-generation guard now requires passing evidence before a selective
+    rescrape may reuse anything, and THESE tests pin the wipe/reuse
+    mechanics — the guard itself is owned by
+    tests/test_wave932_d4_stale_artifact_resume.py."""
     slug = "full-rerun-example"
     ws = tmp_path / "workspace" / slug
     ws.mkdir(parents=True, exist_ok=True)
@@ -67,6 +73,9 @@ def _plant_stale_artifacts(tmp_path):
     arch.mkdir(parents=True, exist_ok=True)
     (arch / "site_analysis.json").write_text('{"stale": true}', encoding="utf-8")
     (arch / "product_analysis.json").write_text('{"stale": true}', encoding="utf-8")
+    (arch / "test_report.json").write_text(
+        json.dumps({"overall_assessment": "PASS"}), encoding="utf-8"
+    )
     (tmp_path / "scrapers" / slug / "output_2026-08-29_000000.json").write_text(
         json.dumps({"products": []}), encoding="utf-8"
     )

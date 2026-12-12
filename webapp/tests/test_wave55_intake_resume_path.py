@@ -175,7 +175,10 @@ class TestCheckTrackerRescrapeArm:
     @pytest.mark.django_db
     def test_rescrape_true_takes_the_selective_arm(self, monkeypatch):
         _mute_resume_log(monkeypatch)
-        site = self._site()
+        # [wave-93.2 D4] a selective rescrape may reuse only a PASSING
+        # generation — has_scraper (SUCCESS-only promotion) licenses it here;
+        # this pin is about the arm routing, the guard has its own file.
+        site = self._site(has_scraper=True)
         self._prior()  # the completed twin the config diff judges against
 
         result = check_tracker(self._state(rescrape=True))

@@ -302,6 +302,14 @@ class TestCheckTrackerRerun:
         site = _make_site(SITE_URL, SITE_SLUG, status="complete")
         _completed_job(SITE_URL, completed_at=datetime(2026, 11, 30, tzinfo=dt_tz.utc))
 
+        # [wave-93.2 D4] reuse now requires passing-generation evidence;
+        # this pin is about the drifted-URL ROUTING, so license the reuse.
+        _arch = tmp_path / "scrapers" / SITE_SLUG / "analysis"
+        _arch.mkdir(parents=True, exist_ok=True)
+        (_arch / "test_report.json").write_text(
+            '{"overall_assessment": "PASS"}', encoding="utf-8"
+        )
+
         with override_settings(PROJECT_ROOT=str(tmp_path)):
             cmd = check_tracker(_drifted_state())
 
