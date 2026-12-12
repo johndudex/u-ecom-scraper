@@ -291,6 +291,18 @@ def _relay_port_alive(port: int) -> bool:
             pass
 
 
+class UcRelayUnavailable(RuntimeError):
+    """[wave-93.2 D1] The UC transport has no usable local auth relay.
+
+    Raised instead of silently connecting proxyless: a UC draft scraping
+    direct is a guaranteed junk run (the transport exists because the probe
+    proved only the residential UC identity opens the site), and a silent
+    proxyless run reads as a site failure while it is a configuration
+    failure. ``--no-proxy`` is the explicit opt-out for deliberate direct
+    runs — it bypasses this error.
+    """
+
+
 def _self_relay_port() -> int:
     """Draft-side fallback relay start (plan D2).
 
@@ -352,9 +364,22 @@ def _make_sb_kwargs(extra: dict | None = None, no_proxy: bool = False) -> dict[s
             ]
             logger.info(f"Proxy configured: local auth relay 127.0.0.1:{port}")
         else:
-            logger.warning(
-                "No uc relay available (no staged port, self-relay failed) — "
-                "connecting without a proxy"
+            # [wave-93.2 D1] LOUD, not silent: a proxyless UC run returns
+            # junk rows with a clean exit (the prod yeti shape), so the
+            # missing-transport case must die here, unambiguously.
+            logger.error(
+                "UC RELAY UNAVAILABLE: no staged SCRAPER_UC_RELAY_PORT and "
+                "the self-relay did not start (residential creds "
+                "unconfigured / kill switch / upstream dead) — refusing a "
+                "proxyless UC run (it would scrape as the datacenter "
+                "identity and return junk); pass --no-proxy to connect "
+                "deliberately direct"
+            )
+            raise UcRelayUnavailable(
+                "uc relay unavailable: no staged SCRAPER_UC_RELAY_PORT and "
+                "self-relay start failed (residential creds unconfigured / "
+                "kill switch / upstream dead) — refusing a proxyless UC run "
+                "(use --no-proxy for a deliberate direct run)"
             )
 
     if extra:
@@ -512,6 +537,10 @@ def scrape_product_per_session(url: str, src_url: str, index: int, no_proxy: boo
 
             return product.to_dict()
 
+    except UcRelayUnavailable:
+        # [wave-93.2 D1] Transport misconfigured — loud, never dressed up as
+        # a session-error row (that shape read as "0 rows, exit 0" in prod).
+        raise
     except Exception as e:
         logger.error(f"  [{index}] Session failed for {url}: {e}")
         return {
@@ -727,6 +756,10 @@ def main():
                     # though nothing extracted: benign-neutral RESET.
                     ban_breaker.observe_neutral_reset()
 
+        except UcRelayUnavailable:
+            # [wave-93.2 D1] relay loss mid-crawl is a configuration death —
+            # re-raise (non-zero exit) instead of a silent partial run.
+            raise
         except Exception as e:
             logger.error(f"  [{i + 1}/{len(product_urls)}] Error: {url}: {e}")
             failed += 1

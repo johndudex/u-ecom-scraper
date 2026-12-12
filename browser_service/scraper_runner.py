@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -490,25 +491,113 @@ def _post_run(result: Any, scraper_path: str, elapsed: float) -> dict[str, Any]:
     }
 
 
-def _stage_uc_relay_port() -> int | None:
-    """[wave-91 D2/D3/D11] Port of the in-process uc relay, for stamping
-    SCRAPER_UC_RELAY_PORT into a uc draft's env.
+# [wave-93.2 D1] Neutral CONNECT target for the staged-relay preflight: one
+# tiny tunnel handshake through the relay proves the upstream is reachable
+# and the injected auth is accepted. Never a scrape target.
+_RELAY_PREFLIGHT_TARGET = ("www.example.com", 80)
+_RELAY_PREFLIGHT_TIMEOUT = 5.0
 
-    Kill-switch + creds aware via browser_service/config.py's residential
-    loader (D3: the SAME loader family as the probe tier guard, so a
-    guard-pass implies relay-creds; PROXY_CONFIG_PATH honored). Starting the
-    relay here means every uc draft inherits a live port. Returns None when
-    the transport is off or unconfigured — the template then falls back to
-    its src.proxy self-relay, then no-proxy. Proxy values are never logged.
+
+def _relay_upstream_preflight(port: int) -> bool:
+    """[wave-93.2 D1] CONNECT through the staged relay to a neutral target.
+
+    A TCP-alive relay with a DEAD upstream (expired residential session,
+    unusable creds) is exactly the prod yeti shape: the draft's Chrome
+    CONNECTs, the relay cannot reach the upstream and closes the socket
+    mid-handshake, and Chrome reports ERR_SSL_PROTOCOL_ERROR on the TLS
+    target — a junk run that LOOKS like a site problem. One CONNECT here
+    converts that into a loud staging decline before the draft ever
+    launches. Proxy values are never logged.
+    """
+    host, target_port = _RELAY_PREFLIGHT_TARGET
+    req = (
+        f"CONNECT {host}:{target_port} HTTP/1.1\r\n"
+        f"Host: {host}:{target_port}\r\n\r\n"
+    ).encode("latin1")
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", port), timeout=_RELAY_PREFLIGHT_TIMEOUT
+        ) as sock:
+            sock.settimeout(_RELAY_PREFLIGHT_TIMEOUT)
+            sock.sendall(req)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 4096:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                buf += chunk
+    except OSError as exc:
+        logger.error(
+            "uc relay preflight FAILED (port %d): %s: %s — declining to "
+            "stage a relay whose upstream is unreachable",
+            port, type(exc).__name__, str(exc)[:120],
+        )
+        return False
+    first_line = buf.split(b"\r\n", 1)[0].decode("latin1", "replace").strip()
+    toks = first_line.split()
+    code = toks[1] if len(toks) >= 2 else ""
+    if code != "200":
+        logger.error(
+            "uc relay preflight FAILED (port %d): upstream answered %r — "
+            "declining to stage (residential creds/upstream unusable)",
+            port, first_line[:60],
+        )
+        return False
+    return True
+
+
+def _stage_uc_relay_port() -> int | None:
+    """[wave-91 D2/D3/D11; wave-93.2 D1] Port of the in-process uc relay,
+    for stamping SCRAPER_UC_RELAY_PORT into a uc draft's env.
+
+    Creds come from browser_service/config.py's residential loader — the
+    SAME loader family the probe's uc rung injects (probe.py sets it at
+    module import), so a guard-pass implies relay-creds; PROXY_CONFIG_PATH
+    honored. Starting the relay here means every uc draft inherits a live
+    port. [wave-93.2 D1] Every decline is LOUD (the reason is logged —
+    never a silent None), and a staged port must pass an upstream
+    preflight: a TCP-alive relay whose residential upstream is dead
+    produced prod's ERR_SSL_PROTOCOL_ERROR scraper-lane death. Returns None
+    when the transport is off / unconfigured / unhealthy — the template
+    then fails loudly rather than silently scraping proxyless. Proxy values
+    are never logged.
     """
     try:
         import src.uc_relay as uc_relay
 
         from .config import residential_upstream_loader
-    except Exception:
+    except Exception as exc:
+        logger.error(
+            "uc relay staging unavailable: import failed %s: %s",
+            type(exc).__name__, str(exc)[:120],
+        )
         return None
+    # SAME creds source as probe.py's uc rung (it injects this loader family
+    # at module import) — wave-93.2 recon verified the two paths identical.
     uc_relay.set_credential_loader(residential_upstream_loader)
-    return uc_relay.get_relay_port()
+    if not uc_relay.uc_transport_enabled():
+        logger.warning(
+            "uc relay staging declined: %s=0 (kill switch) — the uc draft "
+            "will fail loudly unless it runs with --no-proxy",
+            uc_relay.UC_TRANSPORT_ENV,
+        )
+        return None
+    port = uc_relay.get_relay_port()
+    if not port:
+        logger.warning(
+            "uc relay staging declined: no usable relay (residential creds "
+            "unconfigured in browser_service config/env, or relay bind "
+            "failure) — the uc draft will fail loudly unless --no-proxy"
+        )
+        return None
+    if not _relay_upstream_preflight(port):
+        return None
+    logger.info(
+        "uc relay staged on 127.0.0.1:%d (preflight OK; creds source = "
+        "browser_service.config residential tier, same as the probe rung)",
+        port,
+    )
+    return port
 
 
 def run_scraper_script(
