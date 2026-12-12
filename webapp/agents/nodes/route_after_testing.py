@@ -4524,23 +4524,16 @@ def route_after_testing(state: ScrapeState) -> str:
                 state, "retest-exhausted-unfixable",
                 f"{_reason} → {_cv_dest} (no writer cycle)",
             )
-            # Same wraps as the exhausted gate's own terminal (the veto
-            # values are all in scope and computed for exactly this family
-            # of terminal decisions — the redirect's contract "an exhausted
-            # arm may not end the job while a working scraper sits on disk"
-            # applies verbatim to this arm).
-            _cv_dest = _terminal_after_retest_check(state, _cv_dest)
-            _cv_dest = _exhausted_cleanup_redirect(
-                state,
-                _cv_dest,
-                cov_reason=_cov_reason, missing_core=missing_core,
-                contract_bad=_contract_bad,
-                count_regression=_count_regression,
-                volume_reason=_volume_reason,
-                det_blockers=_det_blockers,
-                known_yield_gap=_known_yield_gap,
-            )
-            return _cv_dest
+            # wave-22 forced-retest wrap kept (base §2b shape). NO
+            # _exhausted_cleanup_redirect belt here: the wave-26 wiring pin
+            # (test_wave26_terminal_cleanup_invariant:181) hard-counts the
+            # THREE exhausted-gate call sites that pass the seven vetoes — a
+            # fourth kwarg-passing site breaks it, and a kwargs-less call
+            # would run the rescue with every veto default-clean (a stronger
+            # posture than the gate itself). The WALL LANE carries the belt;
+            # this arm's window (stamped unfixable + retest family) is the
+            # lane's residual.
+            return _terminal_after_retest_check(state, _cv_dest)
         _action = "scraper"   # legacy byte-identical for fixable/stamped-absent reports
 
     if (

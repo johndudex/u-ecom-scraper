@@ -3531,6 +3531,39 @@ def _diagnose_no_execution(site_slug: str, job_id: int) -> str:
                 "without a passing run) — latest test verdict: "
                 f"{assessment or 'UNJUDGED'} (confidence={confidence:.2f})."
             )
+            # [wave-93.4 P1 §2e] Complaint class BEFORE the issue sentence
+            # (master BUILDER NOTES item 6 — the BETWEEN placement): a
+            # 2000-char truncation can never cut the class. Gated on the
+            # kill-switch HELPER (lazy import — house style :353/:437), not
+            # stamp presence: a stamped report with the switch off renders
+            # the legacy text byte-identically. The clause vocabulary
+            # (wall/infra/harness/code/mapping, writer-fixable, checkpoint
+            # banked, digits) contains no site_history non-wall/outage token
+            # and sits OUTSIDE the discriminator's issue-text window, so
+            # Class A wall-evidence classification is unchanged.
+            try:
+                from agents.nodes.route_after_testing import (
+                    complaint_routing_enabled,
+                )
+
+                if complaint_routing_enabled():
+                    _cc_term = (
+                        report.get("complaint_classes")
+                        if isinstance(report, dict)
+                        else None
+                    )
+                    if isinstance(_cc_term, dict) and _cc_term.get(
+                        "primary_class"
+                    ):
+                        _verdict += (
+                            f" Complaint class: {_cc_term['primary_class']}"
+                            f" (writer-fixable: "
+                            f"{'yes' if _cc_term.get('has_fixable_issues') else 'no'};"
+                            f" checkpoint banked: "
+                            f"{_cc_term.get('checkpoint_urls', 'n/a')} URLs)"
+                        )
+            except Exception:
+                pass
             if _first_high:
                 _verdict += f" First high-severity issue: {_first_high}"
             return _verdict[:2000]
