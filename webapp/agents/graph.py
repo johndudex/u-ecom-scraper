@@ -12687,6 +12687,35 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
                     )
             except Exception as _kexc:
                 logger.debug("_invoke_code_tester: kyg check skipped: %s", _kexc)
+            # [wave-93.4 P1 §2d] Complaint-class stamp — deterministic
+            # derivation of evidence already in hand (infra markers, blocked
+            # vocabulary, stop_reasons, item counts, checkpoint banked URLs).
+            # Zero probes, zero LLM calls. SCRAPER_COMPLAINT_ROUTING=off
+            # skips the write entirely (no report key, no workspace
+            # write-back → archived bytes identical).
+            # Checkpoint evidence is CURRENT-JOB (H3 does not protect across
+            # runs — run_execution deletes the checkpoint file); within-job
+            # banked>0 proves the discovery logic against the CURRENT draft
+            # only, up to the wall lane's 2-retest bound.
+            try:
+                from .nodes.route_after_testing import (
+                    complaint_routing_enabled,
+                    stamp_complaint_classes,
+                )
+
+                if complaint_routing_enabled():
+                    _cc_ws = os.path.join(_get_project_root(), "workspace", slug)
+                    report = stamp_complaint_classes(
+                        report,
+                        workspace_dir=_cc_ws,
+                        checkpoint_urls=_checkpoint_url_count(
+                            _read_discovery_checkpoint(_cc_ws)
+                        ),
+                    )
+            except Exception as _cc_exc:
+                logger.debug(
+                    "_invoke_code_tester: complaint stamp skipped: %s", _cc_exc
+                )
             update["test_report"] = report
             logger.info(
                 "_invoke_code_tester: loaded test_report from workspace/%s/", slug
