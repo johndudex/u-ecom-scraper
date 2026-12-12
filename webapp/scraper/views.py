@@ -2635,11 +2635,28 @@ def _browser_tester_skips_total() -> int:
         return 0
 
 
+def _fast_health_url() -> str:
+    """[wave-93.3 D2] Fast-lane /health URL for the dashboard check.
+
+    Shared resolver lives in browser_http (one implementation, no drift):
+    an explicit BROWSER_SERVICE_HEALTH_URL wins; otherwise BROWSER_SERVICE_URL
+    with its port swapped to the fast lane (8004). Import failure degrades to
+    today's legacy URL — the dashboard check must never break because of a
+    resolver problem.
+    """
+    try:
+        from agents.tools.browser_http import _health_url
+
+        return _health_url()
+    except Exception:
+        service_url = getattr(settings, "BROWSER_SERVICE_URL", "http://browser_service:8001")
+        return f"{service_url}/health"
+
+
 def _check_browser_service():
     t0 = time.monotonic()
     try:
-        service_url = getattr(settings, "BROWSER_SERVICE_URL", "http://browser_service:8001")
-        resp = httpx.get(f"{service_url}/health", timeout=5)
+        resp = httpx.get(_fast_health_url(), timeout=5)
         ms = int((time.monotonic() - t0) * 1000)
         if resp.status_code in (200, 503):
             data = resp.json()
@@ -2670,6 +2687,10 @@ def _check_browser_service():
                     "memory": data.get("gauges", {}).get("memory")
                     if isinstance(data.get("gauges"), dict)
                     else None,
+                    # [wave-93.3 D2] fast lane only — the loop-heartbeat
+                    # verdict ("ok" | "degraded" | "dead" | "handler_error")
+                    # so the dashboard can tell a dead loop from sick pools.
+                    "loop_status": data.get("loop_status"),
                 },
                 "cdp": {
                     "mcp_port": data.get("mcp_cdp_port"),

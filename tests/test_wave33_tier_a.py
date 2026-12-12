@@ -381,8 +381,19 @@ def _bhttp_ns(monkeypatch, status_code, body, strict=""):
         "HEALTH_STRICT": strict.strip().lower() in ("1", "true", "yes", "on"),
         "time": time,
         "logger": __import__("logging").getLogger("t33"),
+        # [wave-93.3 D2] free names the fast-lane resolver introduces:
+        # settings shim (empty override → derivation path), os for the
+        # unconfigured-env arm, the urllib package (bodies use
+        # urllib.parse.X), the fast port constant, and the two resolver
+        # bodies exec'd below.
+        "_dj_settings": types.SimpleNamespace(BROWSER_SERVICE_HEALTH_URL=""),
+        "os": os,
+        "urllib": __import__("urllib.parse"),
+        "FAST_HEALTH_PORT": 8004,
     }
     src = _read(BHTTP_PATH)
+    exec(compile(_grab(src, "_swap_url_port"), "<g>", "exec"), ns)
+    exec(compile(_grab(src, "_health_url"), "<g>", "exec"), ns)
     exec(compile(_grab(src, "_health_poll_failure"), "<g>", "exec"), ns)
     exec(compile(_grab(src, "browser_service_healthy"), "<g>", "exec"), ns)
     exec(compile(_grab(src, "browser_service_strict_ok"), "<g>", "exec"), ns)

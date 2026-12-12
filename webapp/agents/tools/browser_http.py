@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 
 import httpx
@@ -477,6 +478,45 @@ def _health_poll_failure(reason: str) -> bool:
     return False
 
 
+# ── [wave-93.3 D2] fast health lane URL ─────────────────────────────────────
+# browser_service serves a read-only /health mirror on a fast lane (port
+# 8004, browser_service/fast_health.py) so dashboard polls and celery
+# pre-flights stop queueing behind the main event loop on 8001. The URL is
+# DERIVED — no new required env anywhere: swap the port on the RESOLVED
+# BROWSER_SERVICE_URL. An explicit settings/env BROWSER_SERVICE_HEALTH_URL
+# wins (ops rollback: point it back at the legacy 8001 /health verbatim).
+FAST_HEALTH_PORT = 8004
+
+
+def _swap_url_port(url: str, port: int) -> str:
+    """Return ``url`` with its netloc port replaced (appended when absent).
+
+    urllib.parse-based so real hostnames parse; scheme/path/query survive.
+    """
+    parts = urllib.parse.urlsplit(url)
+    userinfo, sep, hostport = parts.netloc.rpartition("@")
+    if hostport.startswith("["):
+        host = hostport[: hostport.find("]") + 1]  # IPv6 literal, drop :port
+    else:
+        host = hostport.split(":", 1)[0]
+    netloc = f"{userinfo}{sep}{host}:{port}"
+    return urllib.parse.urlunsplit(parts._replace(netloc=netloc))
+
+
+def _health_url() -> str:
+    """Fast-lane /health URL: explicit override, else derived (port swap)."""
+    override = ""
+    try:
+        override = (
+            getattr(_dj_settings, "BROWSER_SERVICE_HEALTH_URL", "") or ""
+        ).strip()
+    except Exception:  # pragma: no cover - django not configured
+        override = os.environ.get("BROWSER_SERVICE_HEALTH_URL", "")
+    if override:
+        return override
+    return _swap_url_port(f"{BROWSER_SERVICE_URL}/health", FAST_HEALTH_PORT)
+
+
 def browser_service_healthy() -> bool:
     """[wave-33 T33-2] True when browser_service answers 200 AND is browsable.
 
@@ -490,11 +530,24 @@ def browser_service_healthy() -> bool:
 
     Set HEALTH_STRICT=1 to restore the wave-16 literal-"ok" gate (the
     pre-wave-33 behavior) without a code change.
+
+    [wave-93.3 D2] The GET targets the FAST lane (``_health_url``).
+    Deploy-window fallback: a ``ConnectError`` there means the fast
+    listener is ABSENT (old browser_service image mid-deploy) — ONE legacy
+    GET of ``{BROWSER_SERVICE_URL}/health`` decides instead; refused on
+    both is a definitive no. A timeout NEVER falls back: the legacy lane
+    shares the same event loop, so polling it again cannot rescue a wedge.
     """
     try:
-        resp = httpx.get(
-            f"{BROWSER_SERVICE_URL}/health", timeout=HEALTH_TIMEOUT_S
-        )
+        try:
+            resp = httpx.get(_health_url(), timeout=HEALTH_TIMEOUT_S)
+        except httpx.ConnectError:
+            # [wave-93.3 D2] deploy-window fallback — listener absent, not
+            # wedged. The legacy URL is exactly the pre-D2 expression, so
+            # the fallback call is byte-identical to today's primary.
+            resp = httpx.get(
+                f"{BROWSER_SERVICE_URL}/health", timeout=HEALTH_TIMEOUT_S
+            )
         if resp.status_code != 200:
             return _health_poll_failure(f"http={resp.status_code}")
         try:
@@ -522,11 +575,18 @@ def browser_service_strict_ok() -> bool:
     browsable gateway re-runs full scrapes against a service that may still
     be sick; a few extra parked minutes cost idle slots, a resumed-into-death
     run burns the site's quota. Deliberately unchanged by T33-2.
+
+    [wave-93.3 D2] Fast lane + the same refused-only legacy fallback as
+    ``browser_service_healthy`` — the resumer may resume a job moments
+    after a deploy, so it needs the same deploy-window tolerance.
     """
     try:
-        resp = httpx.get(
-            f"{BROWSER_SERVICE_URL}/health", timeout=HEALTH_TIMEOUT_S
-        )
+        try:
+            resp = httpx.get(_health_url(), timeout=HEALTH_TIMEOUT_S)
+        except httpx.ConnectError:
+            resp = httpx.get(
+                f"{BROWSER_SERVICE_URL}/health", timeout=HEALTH_TIMEOUT_S
+            )
         if resp.status_code != 200:
             return _health_poll_failure(f"http={resp.status_code} (strict)")
         try:
