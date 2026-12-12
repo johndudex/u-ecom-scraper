@@ -6880,6 +6880,22 @@ def build_code_tester_message(state: dict) -> list:
         '`overall_assessment: "CRASH"` and put the EXACT stderr/traceback verbatim in a '
         "top-level `crash_error` field. A crash is a code bug — the pipeline routes it to a "
         "targeted bug fix, not a full rewrite, so the verbatim error is essential.\n"
+        # [wave-93.4 B4] Transport carve-out: driver/relay/browser_service
+        # deaths are environment, not code — the deterministic classifier
+        # (route_after_testing._TRANSPORT_DEATH_RE) owns the budget-free
+        # retest for them, so a target:"scraper" panic here burns a writer
+        # cycle on code that was fine (prod 2579).
+        "EXCEPTION — transport death: if the crash stderr shows the DRIVER or relay died "
+        "(connection refused / ConnectionRefusedError / MaxRetryError against 127.0.0.1 "
+        "or a chromedriver port, `cannot connect to the driver`, `chrome not reachable`, "
+        "`DevToolsActivePort file doesn't exist`, `UcRelayUnavailable` / `uc relay "
+        "unavailable` / `uc relay preflight FAILED`, or a browser_service 502/503), that "
+        "is an INFRASTRUCTURE failure, NOT a code bug: still record the verbatim text in "
+        '`crash_error`, but do NOT set `remediation.target: "scraper"`, do NOT invent '
+        "selector/mapping issues from it, and note in the issue that the transport died "
+        "mid-run. The pipeline re-tests the same draft. The crash-capture rule above "
+        "still applies to REAL code tracebacks (AttributeError, NameError, selector "
+        "errors, FileNotFoundError).\n"
     )
 
     # [wave-58 1c] url_list + listing-shaped seeds DO have a Phase 1 — the
@@ -7001,6 +7017,11 @@ def build_code_tester_message(state: dict) -> list:
         f'(http/api empty or 403/blocked; playwright timed out) → `target: "strategy"` with the '
         f"cause in `reason` (timeout / blocked / api-400 / http-empty). The pipeline switches "
         f"strategy. Do NOT use `strategy` for selector or field-mapping bugs.\n"
+        f"- If the run died on TRANSPORT (driver/relay/browser_service outage — see the "
+        f'Crash Capture exception) → do NOT set `target: "scraper"` and do not list '
+        f'fields; keep `remediation.reason` starting with `INFRASTRUCTURE:`. Omitting '
+        f"`target` is correct for a transport death — the deterministic classifier "
+        f"owns routing for it.\n"
         f'- If everything passes → `target: "scraper"` (no real remediation needed).\n'
         f'When unsure, default to `"scraper"`. Only list fields that are required AND failed.\n\n'
         f"{strategy_constraint}{crash_capture}"
