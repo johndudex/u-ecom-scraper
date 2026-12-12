@@ -3921,6 +3921,33 @@ def _summarize_test_report(state: dict) -> str:
     except (ValueError, TypeError):
         confidence = 0.0
     issues = report.get("issues", [])
+    # [wave-93.4 P1 §3a] NOT-YOURS partition: proven non-code complaints
+    # (wall/infra/harness) are stripped from the writer's fixable lists into
+    # an explicit NOT-YOURS section. Gated on the kill-switch HELPER, not
+    # stamp presence (master ADV-1 B4: a stamped report with the switch off
+    # renders legacy); partition by INDEX (master §3.1: duplicate issue
+    # dicts must not double-strip). Unstamped reports: the index set stays
+    # empty → the lists render ``issues`` verbatim → byte-identical output.
+    _cc_active = False
+    if isinstance(report, dict):
+        try:
+            from .nodes.route_after_testing import complaint_routing_enabled
+
+            _cc_active = complaint_routing_enabled() and isinstance(
+                report.get("complaint_classes"), dict
+            )
+        except Exception:
+            _cc_active = False
+    _not_yours_idx: set = set()
+    if _cc_active:
+        _not_yours_idx = {
+            _j
+            for _j, _i in enumerate(issues)
+            if isinstance(_i, dict)
+            and str(_i.get("complaint_class") or "") in ("wall", "infra", "harness")
+        }
+    _not_yours = [i for _j, i in enumerate(issues) if _j in _not_yours_idx]
+    _fixable_issues = [i for _j, i in enumerate(issues) if _j not in _not_yours_idx]
     retry_count = state.get("test_retry_count", 0)
     if retry_count == FINAL_RETRY_SENTINEL:
         retry_label = "FINAL ATTEMPT"
@@ -3957,8 +3984,29 @@ def _summarize_test_report(state: dict) -> str:
         def _issue_text(i: dict) -> str:
             return i.get("description") or i.get("message") or i.get("problem") or ""
 
-        high = [i for i in issues if i.get("severity") == "high"]
-        medium = [i for i in issues if i.get("severity") == "medium"]
+        # [wave-93.4 P1 §3.2] Writer-priority order for the fixable lists:
+        # highest affected-sample frequency first, severity rank as the
+        # tiebreak. LIST-SAFE read (master R2 GAP 1): the prompt schema
+        # types affected_samples as a LIST of indices — int() of a list
+        # would TypeError inside the message builder (= job failure).
+        def _samples(i: dict) -> int:
+            v = i.get("affected_samples")
+            if isinstance(v, (list, tuple)):
+                return len(v)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return int(v)
+            return 0
+
+        _SEV_RANK = {"high": 0, "medium": 1, "low": 2}
+
+        def _sev_rank(i: dict) -> int:
+            return _SEV_RANK.get(str(i.get("severity") or "").lower(), 3)
+
+        high = [i for i in _fixable_issues if i.get("severity") == "high"]
+        medium = [i for i in _fixable_issues if i.get("severity") == "medium"]
+        if _cc_active:
+            high = sorted(high, key=lambda i: (-_samples(i), _sev_rank(i)))
+            medium = sorted(medium, key=lambda i: (-_samples(i), _sev_rank(i)))
         if high:
             lines.append(f"\n**HIGH severity ({len(high)}):**")
             for i in high[:5]:
@@ -4001,11 +4049,39 @@ def _summarize_test_report(state: dict) -> str:
         # Relay CLI-contract issues verbatim (Edit 7): the marker-prefixed
         # bounce must reach the next code_writer message intact so the fix
         # instruction's vocabulary matches the guard's.
-        _marked = [i for i in issues if "CLI CONTRACT VIOLATION" in _issue_text(i)]
+        # [wave-93.4 P1 §3a] The relay draws from the FIXABLE list: an
+        # argparse exit-2 caused by an unstaged seed (harness class,
+        # prod-2579 c4) is no longer relayed as a draft-bug instruction; a
+        # genuine draft argparse bug (class code) still is.
+        _marked = [
+            i for i in _fixable_issues if "CLI CONTRACT VIOLATION" in _issue_text(i)
+        ]
         if _marked:
             lines.append(
                 "\n**⚠️ CLI CONTRACT VIOLATION — targeted argparse fix, do NOT "
                 "regenerate the scraper:**\n" + _issue_text(_marked[0])
+            )
+        # [wave-93.4 P1 §3a] NOT-YOURS section: the writer must know which
+        # complaints are proven site/infra/harness conditions so it spends
+        # its changes only on the fixable issues above.
+        if _not_yours:
+            _ny_first = _not_yours[0]
+            _ny_cls = str(_ny_first.get("complaint_class") or "non-code")
+            _ny_desc = re.sub(
+                r"\s+", " ", str(_issue_text(_ny_first) or "")
+            ).strip()
+            if len(_ny_desc) > _ISSUE_DETAILS_CAP:
+                _ny_desc = _ny_desc[: _ISSUE_DETAILS_CAP - 1] + "…"
+            lines.append(
+                f"\n**NOT YOURS — proven non-code ({len(_not_yours)} issue(s), "
+                "do NOT attempt):**"
+            )
+            lines.append(f"  - {_ny_cls}: {_ny_desc}")
+            lines.append(
+                "These failures are site/infrastructure/test-harness "
+                "conditions. The writer cannot fix them; do NOT change "
+                "discovery, transport, proxy, or retry logic for them. Spend "
+                "changes only on the fixable issues above."
             )
     # [wave-56 F1] The counts and the fix-execution proof. "35 failed / 2
     # dead" reframes a summary the writer could read as selector nits; the
@@ -4931,12 +5007,49 @@ def build_code_writer_message(state: dict) -> list:
     retry_section = ""
     test_report_path = f"workspace/{slug}/test_report.json"
     if state.get("test_report"):
-        retry_section = (
-            f"\n\n{_summarize_test_report(state)}\n"
-            f"Read the full test report at: {test_report_path}\n"
-            f"Fix the scraper at: workspace/{slug}/scraper_draft.py\n"
-            f"Focus on the HIGH severity issues above. Do NOT change parts that work.\n"
-        )
+        # [wave-93.4 P1 §3b] Class-aware retry directive, gated on the
+        # kill-switch HELPER (lazy import — the house style here). The
+        # no-fixable branch is a hedge: the wall lane should have kept the
+        # writer out; if a legacy arm routes anyway, the brief hedges
+        # instead of silently pointing at unfixable issues.
+        _cc_brief = None
+        try:
+            from .nodes.route_after_testing import (
+                complaint_routing_enabled as _cc_enabled,
+            )
+
+            if _cc_enabled():
+                _cc_candidate = (state.get("test_report") or {}).get(
+                    "complaint_classes"
+                )
+                if isinstance(_cc_candidate, dict):
+                    _cc_brief = _cc_candidate
+        except Exception:
+            _cc_brief = None
+        if isinstance(_cc_brief, dict) and _cc_brief.get("primary_class"):
+            if _cc_brief.get("has_fixable_issues"):
+                retry_section = (
+                    f"\n\n{_summarize_test_report(state)}\n"
+                    f"Read the full test report at: {test_report_path}\n"
+                    f"Fix the scraper at: workspace/{slug}/scraper_draft.py\n"
+                    f"Focus ONLY on the writer-fixable HIGH issues above. "
+                    f"Issues marked NOT YOURS are proven site/infra/harness "
+                    f"conditions — do NOT attempt them.\n"
+                )
+            else:
+                retry_section = (
+                    f"\n\n{_summarize_test_report(state)}\n"
+                    f"Every complaint in this report is non-code "
+                    f"({_cc_brief.get('primary_class')}). Do NOT regenerate "
+                    f"the scraper; make no transport/discovery changes.\n"
+                )
+        else:
+            retry_section = (
+                f"\n\n{_summarize_test_report(state)}\n"
+                f"Read the full test report at: {test_report_path}\n"
+                f"Fix the scraper at: workspace/{slug}/scraper_draft.py\n"
+                f"Focus on the HIGH severity issues above. Do NOT change parts that work.\n"
+            )
 
     human_feedback_section = ""
     human_feedback = state.get("human_feedback", "")
