@@ -423,5 +423,70 @@ class TestShipPins:
         assert '"8004:8004"' in src, "browser_service ports must publish 8004"
 
 
+def test_fast_lane_verdict_twin_matches_server_canonical():
+    """[wave-93.3 D2 drift pin] fast_health owns a TWIN of server's pure
+    _compute_health_status (forced by the no-server-import constraint). This
+    pin exec's the CANONICAL server.py function and asserts both return
+    IDENTICAL verdicts across every branch (dead / ok / degraded /
+    degraded_persistent), so the lanes cannot silently diverge."""
+    import re
+    import typing
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    server_src = (repo / "browser_service" / "server.py").read_text()
+    m = re.search(
+        r"def _compute_health_status\(.*?(?=\n@app\.get|\n\n@|\ndef )",
+        server_src,
+        re.DOTALL,
+    )
+    assert m, "canonical _compute_health_status not found in server.py"
+    ns = {"Optional": typing.Optional}
+    exec(m.group(0), ns)  # noqa: S102 - trusted repo source
+    canonical = ns["_compute_health_status"]
+
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "wave933_fast_health_twin",
+        repo / "browser_service" / "fast_health.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    base = dict(
+        ready=True,
+        scraper_cdp_alive=True,
+        scraper_not_required=False,
+        mcp_cdp_alive=True,
+        mcp_process_alive=True,
+        mcp_http_state="up",
+        nav_state="ok",
+        poison={},
+        launch_recent={"ok": 2, "failed": 0},
+        degraded_since=None,
+        now=1000.0,
+        persist_after_s=600.0,
+    )
+    NOW = 1000.0
+    cases = [
+        base,
+        dict(base, ready=False),
+        dict(base, mcp_process_alive=False),
+        dict(base, mcp_cdp_alive=False),
+        dict(base, scraper_cdp_alive=False, scraper_not_required=False),
+        dict(base, mcp_http_state="down"),
+        dict(base, poison={"poisoned_threads": 3}),
+        dict(base, launch_recent={"ok": 0, "failed": 4}),
+        dict(base, nav_state="degraded", degraded_since=NOW - 100.0),
+        dict(base, nav_state="degraded", degraded_since=NOW - 700.0),
+        dict(base, nav_state="degraded", degraded_since=None),
+    ]
+    for i, case in enumerate(cases):
+        a = canonical(**case)
+        b = mod._compute_health_status(**case)
+        assert a == b, f"lane verdict drift on case {i}: canonical={a} twin={b}"
+
+
 if __name__ == "__main__":
     raise SystemExit(__import__("pytest").main([__file__, "-v"]))
