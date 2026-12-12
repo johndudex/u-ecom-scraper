@@ -435,7 +435,7 @@ def probe_single_rung(
         )
         return {
             "success": False,
-            "transport_error": str(exc)[:300],
+            "transport_error": str(exc)[:500],
             "method": method,
             "_request_url": url,
         }
@@ -509,6 +509,69 @@ def _is_infra_exception(exc: BaseException) -> bool:
         except (AttributeError, TypeError, ValueError):
             return False
     return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
+
+
+def _rung_exc_status(exc: BaseException) -> str:
+    """[wave-93.3 D3] The status-or-class token for a rung exception.
+
+    The status code IS the diagnosis (wave-55 H1) — so for an HTTP-status
+    failure the code comes back as a string ("504"); for transport failures
+    (no code exists) the CLASS name ("connect_error"/"read_timeout"/
+    "timeout") and for anything else "unknown". Single-sourced: the SessionLog
+    row builder (_rung_exc_lines) and the listing probe's additive attempts
+    "status" key both read this.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        response = getattr(exc, "response", None)
+        try:
+            return str(int(response.status_code))
+        except (AttributeError, TypeError, ValueError):
+            return "unknown"
+    if isinstance(exc, httpx.ConnectError):
+        return "connect_error"
+    if isinstance(exc, httpx.ReadTimeout):
+        return "read_timeout"
+    if isinstance(exc, httpx.TimeoutException):
+        return "timeout"
+    return "unknown"
+
+
+def _rung_exc_lines(
+    step_label: str,
+    exc: BaseException,
+    post_url: str,
+    target_url: str,
+    header: str | None = None,
+) -> str:
+    """[wave-93.3 D3] A failed rung's SessionLog row — status at the FRONT,
+    full URLs, cut in prose:
+
+        {header} http={status_or_class}
+        service: {post_url}
+        target: {target_url}
+        detail: {str(exc)[:400]}
+
+    Pure (no I/O). The caller's log wrapper owns the row prefix: ``[PROBE] ``
+    via _log_probe_step, ``[LISTING-PROBE] `` via the listing probe's _log —
+    so position 0 keeps whichever token the watchdog (tasks.py startswith
+    exclusion) and consumers pin, multi-line rows included. The httpx
+    exception string is demoted to the detail tail: the 400-char cut lands
+    in prose there, never mid-URL or mid-status. ``header`` overrides the
+    default ``{step_label} ERROR`` first-line label (the Akamai-bypass
+    failure row passes "… Akamai bypass failed"); the status is still
+    appended here so it stays single-sourced. Output goes to SessionLog rows
+    ONLY — never into rung_outcomes or the returned error field (the census
+    stays ``{step} error``/``{step} http={sc}`` prose-free).
+    """
+    status_or_class = _rung_exc_status(exc)
+    if header is None:
+        header = f"{step_label} ERROR"
+    return (
+        f"{header} http={status_or_class}\n"
+        f"service: {post_url}\n"
+        f"target: {target_url}\n"
+        f"detail: {str(exc)[:400]}"
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -733,11 +796,14 @@ def run_probe_with_captcha_check(
             step_name,
             url[:100],
         )
-        _log_probe_step(f"Trying {step_name} for {url[:80]}")
+        # [wave-93.3 D3] the rung POST url, hoisted so the error row can name
+        # the service endpoint it actually dialled (same string, same request).
+        _post_url = f"{service_url}/probe-single"
+        _log_probe_step(f"Trying {step_name} for {url}")
 
         try:
             resp = httpx.post(
-                f"{service_url}/probe-single",
+                _post_url,
                 json=probe_payload,
                 timeout=(
                     max(PROBE_TIMEOUT + 10, _step_timeout + 40)
@@ -893,8 +959,16 @@ def run_probe_with_captcha_check(
                             url[:80],
                             ak_exc,
                         )
+                        # [wave-93.3 D3] bypass failure row — same status-at-
+                        # front shape as the main rung ERROR row.
                         _log_probe_step(
-                            f"{step_name} Akamai bypass failed: {str(ak_exc)[:100]}"
+                            _rung_exc_lines(
+                                step_name,
+                                ak_exc,
+                                _post_url,
+                                url,
+                                header=f"{step_name} Akamai bypass failed",
+                            )
                         )
                         rung_outcomes.append(f"{_bypass_method} error")
                         # [wave-96 B3] C7: the bypass POST is a rung too —
@@ -981,7 +1055,10 @@ def run_probe_with_captcha_check(
                 url[:80],
                 exc,
             )
-            _log_probe_step(f"{step_name} ERROR: {str(exc)[:100]}")
+            # [wave-93.3 D3] status at the front, full URLs, cut in prose —
+            # the old "{str(exc)[:100]}" row cut mid-URL and never named the
+            # status code that IS the diagnosis (wave-55 H1).
+            _log_probe_step(_rung_exc_lines(step_name, exc, _post_url, url))
             methods_tried.append(step_name)
             rung_outcomes.append(f"{step_name} error")
             # [wave-96 B3] classify the rung exception: a 504-deadline /
@@ -1535,8 +1612,21 @@ def run_listing_probe_advisory(
                 )
                 _log(f"{rung} throttled (HTTP 429) — browser-service busy, parking rungs")
                 break
-            attempts.append({"method": rung, "error": str(exc)[:200]})
-            _log(f"{rung} errored: {str(exc)[:100]}")
+            # [wave-93.3 D3] error widened [:200]→[:400] + additive "status"
+            # (consumers read only .get("blocked")/method keys); the row keeps
+            # the [LISTING-PROBE] prefix (owned by _log) with status at front.
+            attempts.append(
+                {
+                    "method": rung,
+                    "error": str(exc)[:400],
+                    "status": _rung_exc_status(exc),
+                }
+            )
+            _log(
+                _rung_exc_lines(
+                    rung, exc, f"{service_url}/probe-single", listing_url
+                )
+            )
             continue
         ok = bool(data.get("success"))
         attempts.append(
