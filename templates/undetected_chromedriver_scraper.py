@@ -291,6 +291,59 @@ def _relay_port_alive(port: int) -> bool:
             pass
 
 
+# [wave-93.2 D1] Ports this process already preflighted OK (one CONNECT per
+# process — _make_sb_kwargs runs per page session; never re-charge it).
+_PREFLIGHTED_PORTS: set[int] = set()
+_RELAY_PREFLIGHT_TARGET = ("www.example.com", 80)
+
+
+def _relay_upstream_preflight(port: int) -> bool:
+    """[wave-93.2 D1] CONNECT through the relay to a neutral target.
+
+    A TCP-alive relay whose UPSTREAM is dead (expired residential session,
+    unusable creds) serves Chrome the ERR_SSL_PROTOCOL_ERROR error page as
+    "content" — the prod yeti run 'succeeded' with that junk row. One tiny
+    CONNECT here converts it into a loud UcRelayUnavailable before the run
+    burns its budget. Proxy values are never logged.
+    """
+    import socket
+
+    host, target_port = _RELAY_PREFLIGHT_TARGET
+    req = (
+        f"CONNECT {host}:{target_port} HTTP/1.1\r\n"
+        f"Host: {host}:{target_port}\r\n\r\n"
+    ).encode("latin1")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.settimeout(5.0)
+            sock.sendall(req)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 4096:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                buf += chunk
+    except OSError as exc:
+        logger.error(
+            "uc relay preflight FAILED (port %s): %s: %s — the relay's "
+            "upstream is unreachable; refusing a junk SSL-error run",
+            port, type(exc).__name__, str(exc)[:120],
+        )
+        return False
+    first_line = buf.split(b"\r\n", 1)[0].decode("latin1", "replace").strip()
+    toks = first_line.split()
+    code = toks[1] if len(toks) >= 2 else ""
+    if code != "200":
+        logger.error(
+            "uc relay preflight FAILED (port %s): upstream answered %r — "
+            "refusing a junk SSL-error run (residential creds/upstream "
+            "unusable)", port, first_line[:60],
+        )
+        return False
+    logger.info("uc relay preflight OK (port %s)", port)
+    return True
+
+
 class UcRelayUnavailable(RuntimeError):
     """[wave-93.2 D1] The UC transport has no usable local auth relay.
 
@@ -357,6 +410,26 @@ def _make_sb_kwargs(extra: dict | None = None, no_proxy: bool = False) -> dict[s
         if not port:
             port = _self_relay_port()
         if port:
+            # [wave-93.2 D1] Pre flight the relay's UPSTREAM once per process:
+            # a TCP-alive relay with a dead upstream is the prod junk-run
+            # shape (Chrome renders the SSL-error page as "content"). A race
+            # can kill the upstream AFTER the runner's staging preflight, and
+            # the self-relay path never had one at all.
+            if port not in _PREFLIGHTED_PORTS:
+                if not _relay_upstream_preflight(port):
+                    logger.error(
+                        "UC RELAY UNAVAILABLE: relay port %s is alive but its "
+                        "upstream is unusable — refusing a proxyless-quality "
+                        "junk run; pass --no-proxy to connect deliberately "
+                        "direct",
+                        port,
+                    )
+                    raise UcRelayUnavailable(
+                        f"uc relay unavailable: port {port} alive but upstream "
+                        "preflight failed (expired/unusable residential "
+                        "session) — refusing a junk run"
+                    )
+                _PREFLIGHTED_PORTS.add(port)
             kwargs["proxy"] = f"127.0.0.1:{port}"
             kwargs["chromium_arg"] = [
                 f"--proxy-server=http://127.0.0.1:{port}",

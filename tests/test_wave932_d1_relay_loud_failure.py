@@ -367,3 +367,73 @@ class TestTemplateLoudNoRelay:
             "re-raise UcRelayUnavailable before their generic handlers"
         )
         assert "class UcRelayUnavailable(RuntimeError):" in src
+
+
+class TestTemplateRelayUpstreamPreflight:
+    """[E2E-derived] The local yeti run reproduced the prod SSL shape
+    through the SELF-relay: creds present → relay starts → upstream dead →
+    Chrome eats the SSL error page and the run 'succeeds' with junk. The
+    draft must preflight the relay it is about to use — staged (a race can
+    kill the upstream after the runner's staging check) or self-started —
+    exactly once per process."""
+
+    def test_dead_upstream_relay_raises(self, monkeypatch):
+        """A staged port whose upstream answers 503 → UcRelayUnavailable,
+        never proxy kwargs against a dead tunnel."""
+        mod = _load_template()
+        fake = _FakeRelay("tunnel_failed")
+        port = fake.start()
+        try:
+            monkeypatch.setenv("SCRAPER_UC_RELAY_PORT", str(port))
+            mod._PREFLIGHTED_PORTS.clear()
+            with pytest.raises(mod.UcRelayUnavailable):
+                mod._make_sb_kwargs()
+        finally:
+            fake.stop()
+
+    def test_dead_accepted_upstream_relay_raises(self, monkeypatch):
+        """The prod shape verbatim: accepts the CONNECT then closes
+        mid-handshake → loud failure, not an SSL-error junk run."""
+        mod = _load_template()
+        fake = _FakeRelay("dead")
+        port = fake.start()
+        try:
+            monkeypatch.setenv("SCRAPER_UC_RELAY_PORT", str(port))
+            mod._PREFLIGHTED_PORTS.clear()
+            with pytest.raises(mod.UcRelayUnavailable):
+                mod._make_sb_kwargs()
+        finally:
+            fake.stop()
+
+    def test_healthy_relay_preflights_once_then_wins(self, monkeypatch):
+        """Happy path pinned + the memo: one preflight per process, then the
+        staged port is used for every per-page session."""
+        mod = _load_template()
+        fake = _FakeRelay("healthy")
+        port = fake.start()
+        try:
+            monkeypatch.setenv("SCRAPER_UC_RELAY_PORT", str(port))
+            mod._PREFLIGHTED_PORTS.clear()
+            calls = {"n": 0}
+            real = mod._relay_upstream_preflight
+
+            def counting(p):
+                calls["n"] += 1
+                return real(p)
+
+            monkeypatch.setattr(mod, "_relay_upstream_preflight", counting)
+            kwargs = mod._make_sb_kwargs()
+            assert kwargs["proxy"] == f"127.0.0.1:{port}"
+            kwargs2 = mod._make_sb_kwargs()
+            assert kwargs2["proxy"] == f"127.0.0.1:{port}"
+            assert calls["n"] == 1, "the preflight must run once per process"
+        finally:
+            fake.stop()
+
+    def test_no_proxy_skips_the_preflight(self, monkeypatch):
+        """--no-proxy never talks to a relay (deliberate direct mode)."""
+        mod = _load_template()
+        monkeypatch.delenv("SCRAPER_UC_RELAY_PORT", raising=False)
+        monkeypatch.setattr(uc_relay, "get_relay_port", lambda: None)
+        kwargs = mod._make_sb_kwargs(no_proxy=True)
+        assert "proxy" not in kwargs
