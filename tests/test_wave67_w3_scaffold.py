@@ -320,6 +320,10 @@ class TestW3SourcePins:
             '                **state,\n'
             '                "scaffold_active": _scaffold_active,\n'
             '                "writer_repair_policy": _w24_repair_policy,\n'
+            '                # [wave-93.2 D2] the EDIT-MODE hint must match the embed:\n'
+            '                # when the base is a flipped continuation the writer must\n'
+            '                # hear "continue the edited draft", not "read the template".\n'
+            '                "eow_flipped_continuation": _eow_flipped,\n'
             '            }\n'
             '        )'
         )

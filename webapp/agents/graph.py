@@ -6516,6 +6516,64 @@ _REVERIFY_RUNG_PREFIXES = (
 _ZERO_URL_STOP_REASONS = {"empty_render", "empty_first_page", "dedup_flat"}
 
 
+def _draft_is_substantial(draft_path: str) -> bool:
+    """[wave-93.2 D2] A real writer-authored draft, by the scaffold module's
+    own substance threshold (``SALVAGE_SEED_MIN_LINES``)."""
+    from .scaffold import SALVAGE_SEED_MIN_LINES
+
+    try:
+        with open(draft_path, encoding="utf-8", errors="replace") as fh:
+            return sum(1 for _ in fh) >= SALVAGE_SEED_MIN_LINES
+    except OSError:
+        return False
+
+
+def _writer_edit_base(state: dict, slug: str, template_file: str) -> tuple[str, bool]:
+    """The writer's embed base, decided once and testable in isolation.
+
+    Returns ``(code, flipped_continuation)``. ``code`` is the EXISTING draft
+    when the draft on disk is the work we want to continue — the node then
+    embeds it in place of the pristine template (T2.5 edit-over-write) — or
+    ``""`` when the writer should embed the template itself (fresh write).
+
+    Arms, in order:
+    - same-template parseable draft (classic T2.5 EOW — fix cycles);
+    - [wave-81] lane-3 patch base (restored production scraper);
+    - [wave-93.2 D2] flipped continuation — the analyzer's between-cycles
+      template re-pick (strategy rung/tier/site-history flip) changed the
+      pick while a parseable, substantial edited draft from THIS job is on
+      disk. The scaffold is (now) refused for that draft; the edited draft
+      must therefore be the fix input, byte-stable — reverting it to the raw
+      scaffold is the prod yeti defect (writer received placeholders
+      unsubstituted; previous cycle's edits lost).
+    """
+    from .draft_safety import draft_parses
+
+    if not template_file:
+        return "", False
+    draft_path = os.path.join(_get_project_root(), "workspace", slug, "scraper_draft.py")
+    parses = draft_parses(draft_path)
+    same_template = (
+        str(state.get("last_writer_template") or "") == template_file and parses
+    )
+    lane3 = state.get("triage_lane") == "3_patch" and parses
+    flipped_continuation = parses and not same_template and _draft_is_substantial(draft_path)
+    if not (same_template or lane3 or flipped_continuation):
+        return "", False
+    try:
+        with open(draft_path, encoding="utf-8", errors="replace") as ef:
+            code = ef.read()
+    except OSError:
+        return "", False
+    if flipped_continuation:
+        logger.info(
+            "[EOW] flipped continuation — template pick changed but a "
+            "parseable, substantial draft from this job is on disk; the "
+            "EDITED draft is the fix input (scaffold refused, byte-stable)"
+        )
+    return code, flipped_continuation
+
+
 def _should_scaffold(state: dict, template_file: str, draft_path: str) -> bool:
     """[wave-67 W3] The write-mode scaffold decision, composed.
 
@@ -6528,10 +6586,16 @@ def _should_scaffold(state: dict, template_file: str, draft_path: str) -> bool:
       stamp is what protects the base instead);
     - [wave-67 review m1] salvage seed — same-template draft that is
       UNPARSEABLE but substantial (wave-59 strike-2 repair finisher seeds
-      from it; the scaffold must not eat the proven mechanism).
+      from it; the scaffold must not eat the proven mechanism);
+    - [wave-93.2 D2] fix-cycle persistence — a PARSEABLE, substantial draft
+      is the next cycle's input no matter which template the analyzer
+      re-picked between cycles (the yeti site-history flip class). The
+      scaffold must never revert it to placeholders-unsubstituted raw
+      template.
 
     Safety valve: an UNPARSEABLE lane-3 draft still scaffolds — a corrupt
-    FM restore must never feed the writer garbage as its base.
+    FM restore must never feed the writer garbage as its base (and an
+    unparseable draft generally still scaffolds: garbage is not a base).
     """
     from .draft_safety import draft_parses
     from .scaffold import is_salvage_seed
@@ -6545,6 +6609,8 @@ def _should_scaffold(state: dict, template_file: str, draft_path: str) -> bool:
         return False  # lane-3 edit base — the production scraper being patched
     if is_salvage_seed(state, template_file, draft_path):
         return False  # strike-2 salvage seed — leave it for the finisher
+    if _draft_parses and _draft_is_substantial(draft_path):
+        return False  # [wave-93.2 D2] fix-cycle draft — byte-stable input
     return True
 
 
@@ -9725,49 +9791,39 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         except Exception as _exc:
             logger.warning("_invoke_code_writer: could not read template %s: %s", _template_file, _exc)
 
-        # [T2.5/wave-13] Edit-over-write: when the SAME template was the base
-        # last cycle AND a parseable draft from that cycle is still on disk,
-        # hand the writer the DRAFT in place of the pristine template. The
-        # writer then refines a known-good base instead of regenerating from
-        # scratch (job 46 class: ~25 min of from-scratch loops when the draft
-        # was one targeted edit from passing). A template CHANGE (strategy
-        # switch) skips this — regeneration is then genuinely required.
-        # [wave-70] Moved ABOVE the message build (same reason).
+        # [T2.5/wave-13] Edit-over-write: when the draft on disk is the work
+        # we want to continue, hand the writer the DRAFT in place of the
+        # pristine template. The writer then refines a known-good base
+        # instead of regenerating from scratch (job 46 class: ~25 min of
+        # from-scratch loops when the draft was one targeted edit from
+        # passing).
         # [wave-81 lane 3] A triage patch run arms EOW too: setup_workspace
         # restored the PRODUCTION scraper as scraper_draft.py and
         # ``last_writer_template`` is empty on a rerun's first window (it is
         # only set within a run), so the lane-3 stamp + a parseable draft is
-        # what arms the arm — the restored scraper is the edit base. The
-        # arm still lives INSIDE the template-read try-block (RATIFIED D2):
-        # an unreadable template or an unparseable draft falls back to
-        # today's behavior (the writer regenerates from the template).
+        # what arms the arm — the restored scraper is the edit base.
+        # [wave-93.2 D2] The arm set lives in _writer_edit_base and now ALSO
+        # covers the flipped continuation: the analyzer re-picked a different
+        # template between cycles while a parseable, substantial edited draft
+        # is on disk (scaffold refused by the matching _should_scaffold arm).
+        # The edited draft is the fix input, byte-stable — never the raw
+        # scaffold (the prod yeti shape).
         _eow_active = False
+        _eow_flipped = False
         try:
-            from .draft_safety import draft_parses
-
-            _eow_draft = os.path.join(_get_project_root(), "workspace", slug, "scraper_draft.py")
-            _eow_draft_parses = draft_parses(_eow_draft)
-            _eow_lane3 = state.get("triage_lane") == "3_patch" and _eow_draft_parses
-            if (
-                _template_code
-                and (
-                    str(state.get("last_writer_template") or "") == _template_file
-                    and _eow_draft_parses
-                    or _eow_lane3
-                )
-            ):
-                with open(_eow_draft, encoding="utf-8", errors="replace") as _ef:
-                    _template_code = _ef.read()
+            _eow_base_code, _eow_flipped = _writer_edit_base(state, slug, _template_file)
+            if _template_code and _eow_base_code:
+                _template_code = _eow_base_code
                 _eow_active = True
                 logger.info(
-                    "_invoke_code_writer: edit-over-write — %s with a parseable "
-                    "draft; the existing DRAFT is the base (no regen)",
+                    "_invoke_code_writer: edit-over-write — %s; the existing "
+                    "DRAFT is the base (no regen)",
                     (
-                        f"lane-3 patch base (template {_template_file} selected, "
-                        "restored scraper on disk)"
+                        "flipped continuation (template pick rotated between "
+                        "cycles, edited draft preserved)"
                     )
-                    if _eow_lane3
-                    else (f"same template {_template_file}"),
+                    if _eow_flipped
+                    else f"template {_template_file}",
                 )
         except Exception as _eow_exc:
             logger.warning("_invoke_code_writer: edit-over-write check failed: %s", _eow_exc)
@@ -9810,6 +9866,10 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                 **state,
                 "scaffold_active": _scaffold_active,
                 "writer_repair_policy": _w24_repair_policy,
+                # [wave-93.2 D2] the EDIT-MODE hint must match the embed:
+                # when the base is a flipped continuation the writer must
+                # hear "continue the edited draft", not "read the template".
+                "eow_flipped_continuation": _eow_flipped,
             }
         )
         _log_agent_context(state, "code-writer", messages)

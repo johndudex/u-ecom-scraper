@@ -5227,6 +5227,23 @@ def build_code_writer_message(state: dict) -> list:
                 "report asks for. Do NOT restart from the template — that discards prior "
                 "fixes and reintroduces past failures.\n"
             )
+        elif state.get("eow_flipped_continuation"):
+            # [wave-93.2 D2] the strategy ladder re-picked a DIFFERENT template
+            # between cycles, but the parseable, substantial edited draft was
+            # preserved (scaffold refused) and IS the embed above. The hint must
+            # say continue-draft, or the writer restarts from the raw template
+            # and discards the previous cycle's edits (the prod yeti shape).
+            template_hint = (
+                f"\n### EDIT MODE — CONTINUE THE EXISTING DRAFT (template pick rotated)\n"
+                f"The strategy ladder now selects templates/{template_file}, but a "
+                f"substantial edited draft from the previous cycle already exists at "
+                f"workspace/{slug}/scraper_draft.py and is embedded above BYTE-STABLE. "
+                "Treat THAT draft as your base: keep its working selectors/discovery "
+                "logic, apply the test report's fixes, and adapt the transport where "
+                "the newly selected template demands it (read "
+                f"templates/{template_file} for its shape when needed). Do NOT restart "
+                "from the raw template — that discards the previous cycle's edits.\n"
+            )
         elif state.get("strategy_rerun"):
             # [wave-24 W24-7] A rerun cycle re-picked the SAME strategy (the
             # anti-bot authority can force that) — the template-rewrite hint
