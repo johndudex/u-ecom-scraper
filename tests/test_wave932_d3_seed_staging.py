@@ -159,7 +159,7 @@ class TestD3SeedStaging:
         and the dispatch carries the sibling-relative arg."""
         captured = self._capture(monkeypatch)
         ws = _setup_ws(tmp_path)  # NO input_urls.json
-        result = self._run(
+        self._run(
             self._tool(monkeypatch), ws, "--sample --input input_urls.json"
         )
         on_disk = json.loads((ws / "input_urls.json").read_text())
@@ -175,7 +175,7 @@ class TestD3SeedStaging:
     ):
         """navigation mode: the F17-guarded listing candidate seeds the file
         (graph.py:9614 precedent — seed the LISTING, not per-item URLs)."""
-        captured = self._capture(monkeypatch)
+        self._capture(monkeypatch)
         ws = _setup_ws(tmp_path)
         self._run(self._tool(monkeypatch), ws, "--sample --input input_urls.json")
         on_disk = json.loads((ws / "input_urls.json").read_text())
@@ -194,7 +194,7 @@ class TestD3SeedStaging:
         self, monkeypatch, tmp_path, _list_page_state
     ):
         """A seed that already exists is hygiene's business, not D3's."""
-        captured = self._capture(monkeypatch)
+        self._capture(monkeypatch)
         ws = _setup_ws(tmp_path, ["https://www.yeti.com/p/1"])
         self._run(self._tool(monkeypatch), ws, "--sample --input input_urls.json")
         on_disk = json.loads((ws / "input_urls.json").read_text())

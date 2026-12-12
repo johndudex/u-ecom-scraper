@@ -119,7 +119,8 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime, timezone as dt_tz
+from datetime import datetime
+from datetime import timezone as dt_tz
 
 import pytest
 
@@ -293,10 +294,9 @@ class TestCheckTrackerRerun:
         complete Site + identical completed twin → the SELECTIVE rescrape
         path (skip flags all True), NOT _handle_new_site's silent full
         rebuild, and no duplicate Site row."""
+        from agents.nodes.check_tracker import check_tracker
         from django.test.utils import override_settings
         from scraper import models
-
-        from agents.nodes.check_tracker import check_tracker
 
         _quiet_event_rows(monkeypatch)
         site = _make_site(SITE_URL, SITE_SLUG, status="complete")
@@ -329,9 +329,8 @@ class TestCheckTrackerRerun:
         the row is ADOPTED (status in_progress, archived_at cleared) instead
         of Site.objects.create dying on site_slug_unique (swallowed today →
         the run proceeds site-less)."""
-        from django.utils import timezone as dj_tz
-
         from agents.nodes.check_tracker import _handle_new_site
+        from django.utils import timezone as dj_tz
         from scraper import models
 
         site = _make_site(
@@ -470,6 +469,7 @@ class TestFieldMappingCache:
         Site row holds the cached blob for the identical chip contract. After
         W76 the cache is read via find_site and resolve_mapping NEVER runs."""
         import scraper.tasks as tasks_mod
+
         from src import field_mapping as fm
 
         monkeypatch.setenv("FIELD_MAPPING_ENABLED", "1")
@@ -528,10 +528,9 @@ class TestFreshPathBlastRadius:
     def test_fresh_drifted_url_reaches_re_scrape_interrupt(
         self, tmp_path, monkeypatch
     ):
-        from django.test.utils import override_settings
-
         import agents.nodes.check_tracker as ct
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _quiet_event_rows(monkeypatch)
         _make_site(SITE_URL, SITE_SLUG, status="complete")
@@ -560,9 +559,8 @@ class TestFreshPathBlastRadius:
         """Interrupt-free companion: skip_approvals (intake's unattended
         contract) on the found complete row takes _handle_complete's auto
         re-scrape arm — proof the row is FOUND, not just re-created."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _quiet_event_rows(monkeypatch)
         site = _make_site(SITE_URL, SITE_SLUG, status="complete")

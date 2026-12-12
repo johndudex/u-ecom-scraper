@@ -106,9 +106,8 @@ class TestExistenceArm:
     ):
         """THE D4 test: draft + FAIL 0.90 report from a failed attempt → NO
         code/content skip; the writer must run again."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _mute_resume_log(monkeypatch)
         _site(status="in_progress")
@@ -126,9 +125,8 @@ class TestExistenceArm:
     ):
         """Artifacts from a KILLED attempt (no report at all, scraper never
         promoted) → regeneration, never reuse."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _mute_resume_log(monkeypatch)
         _site(status="in_progress")
@@ -141,9 +139,8 @@ class TestExistenceArm:
     def test_passing_report_preserves_skips(self, tmp_path, monkeypatch):
         """Pinned existing behavior: a PASS workspace report (a watchdog
         re-drive mid-run) keeps every skip."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _mute_resume_log(monkeypatch)
         _site(status="in_progress")
@@ -157,9 +154,8 @@ class TestExistenceArm:
     def test_published_pass_archive_counts(self, tmp_path, monkeypatch):
         """Evidence source 2: the published archive report PASSes (workspace
         copy absent — e.g. a re-drive on a cleaned workspace)."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _mute_resume_log(monkeypatch)
         _site(status="in_progress")
@@ -172,9 +168,8 @@ class TestExistenceArm:
     def test_promoted_scraper_counts(self, tmp_path, monkeypatch):
         """Evidence source 3: Site.has_scraper (SUCCESS-only promotion) →
         reuse licensed even with no readable report."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _mute_resume_log(monkeypatch)
         _site(status="in_progress", has_scraper=True)
@@ -188,9 +183,8 @@ class TestExistenceArm:
     ):
         """A FAIL archive (the last attempt failed) is NOT evidence: the
         guard refuses even though the file exists."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _mute_resume_log(monkeypatch)
         _site(status="in_progress")
@@ -217,9 +211,8 @@ class TestRescrapeDiffArm:
     ):
         """The config diff says 'unchanged', but the artifacts on disk are a
         failed attempt's → skip_code refused, product coupled with it."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _mute_resume_log(monkeypatch)
         _site(status="complete")
@@ -236,9 +229,8 @@ class TestRescrapeDiffArm:
     ):
         """Pinned existing behavior: unchanged config + a PASS report → the
         selective reuse stands."""
-        from django.test.utils import override_settings
-
         from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
 
         _mute_resume_log(monkeypatch)
         _site(status="complete")

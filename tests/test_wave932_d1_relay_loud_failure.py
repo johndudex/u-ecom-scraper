@@ -49,7 +49,6 @@ sys.path.insert(0, ROOT)
 
 import src.uc_relay as uc_relay  # noqa: E402
 
-
 # ── loaders ────────────────────────────────────────────────────────────────
 
 
@@ -164,7 +163,7 @@ class _FakeRelay:
         while not self._stop.is_set():
             try:
                 conn, _ = self.sock.accept()
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except OSError:
                 return
