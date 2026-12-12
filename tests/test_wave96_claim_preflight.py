@@ -266,8 +266,8 @@ class TestClaimPreflight:
         wt.run_scrape_task(job.id)
 
         job.refresh_from_db()
-        assert h.health_gets == [f"{bh.BROWSER_SERVICE_URL}/health"], (
-            "exactly one /health GET at claim time"
+        assert h.health_gets == [bh._health_url()], (
+            "exactly one /health GET at claim time (the fast lane)"
         )
         assert job.status == ScrapeJob.STATUS_RUNNING
         assert h.park_calls == []
