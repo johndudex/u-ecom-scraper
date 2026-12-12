@@ -97,6 +97,17 @@ FINGERPRINT_METHOD_PREFIXES: tuple[str, ...] = ("fingerprint",)
 # matched by _BLOCKED_RE further down.
 BAN_ABORT_SENTINEL: str = "BAN-ABORT:"
 
+# [wave-93.4 A4] Prefix of the honesty stamp run_scraper emits when a
+# url_list run starts with NO seed at all (empty payload, or the heal's
+# write failed). The P1 complaint-ontology harness class keys on THIS
+# PREFIX only; the full sentence lives at the stamp site in
+# agents.tools.shell_tools (master R2 GAP 3: the heal's OSError path is
+# indistinguishable to the caller, so the head clause must not claim
+# emptiness). Kept here so the classifier (route_after_testing) and the
+# stamp producer (shell_tools) can never drift apart. Module stays
+# import-pure: plain str literal, no imports.
+SEED_STAGE_ABSENT_STAMP: str = "[seed staged] absent"
+
 
 def ban_abort_token(n: int, last_url: str = "", last_status: int = 0) -> str:
     """Deterministic sentinel for a ban-breaker abort, e.g.

@@ -17,6 +17,7 @@ from contextlib import contextmanager
 import httpx
 from langchain_core.tools import tool
 
+from ..constants import SEED_STAGE_ABSENT_STAMP
 from .browser_http import post_scrape_with_retry
 
 logger = logging.getLogger(__name__)
@@ -628,6 +629,14 @@ def get_shell_tools(
         # job's leftovers), a poison link cannot reach the subprocess. Runs
         # BEFORE the extra_files staging in the browser branch, so the copy
         # browser_service receives is the filtered one.
+        # [wave-93.4 A4] Honesty-stamp slots for the seed-staging arms below
+        # (A1 url_list heal, A3 /tmp-seed normalization) — appended beside
+        # _seed_note in both result assemblies. Kept OUTSIDE the hygiene
+        # block: the hygiene call below stays byte-identical to HEAD (the
+        # reorder was rejected by critique — hygiene never runs over the D3
+        # materialization).
+        _seed_stage_note = ""
+        _seed_arg_note = ""
         _seed_note = ""
         if "--input" in cmd_args or "--urls" in cmd_args:
             _seed_note = _hygiene_input_seed(
@@ -651,28 +660,84 @@ def get_shell_tools(
         # excluded (query-owned, seedless by design).
         try:
             _d3_mode = str(_ts.get("input_mode") or "")
-            if "--input" in cmd_args and _d3_mode in ("navigation", "list_page"):
-                _d3_idx = cmd_args.index("--input")
-                _d3_val = (
-                    cmd_args[_d3_idx + 1]
-                    if _d3_idx + 1 < len(cmd_args) else ""
-                )
-                _d3_ws = os.path.dirname(full_path)
-                _d3_seed = os.path.join(_d3_ws, "input_urls.json")
-                if (
-                    _d3_val
-                    and os.path.basename(_d3_val.strip()) == "input_urls.json"
-                    and not os.path.isfile(_d3_seed)
-                ):
-                    _d3_listing = str(_listing_ts or _ts.get("url") or "").strip()
-                    if _d3_listing:
-                        with open(_d3_seed, "w", encoding="utf-8") as _d3_fh:
-                            json.dump({"urls": [_d3_listing]}, _d3_fh)
-                        logger.info(
-                            "run_scraper: D3 seed materialization — %s had no "
-                            "input_urls.json; staged the listing candidate as "
-                            "the seed (%s mode)",
-                            _d3_ws, _d3_mode,
+            if "--input" in cmd_args:
+                if _d3_mode in ("navigation", "list_page"):
+                    _d3_idx = cmd_args.index("--input")
+                    _d3_val = (
+                        cmd_args[_d3_idx + 1]
+                        if _d3_idx + 1 < len(cmd_args) else ""
+                    )
+                    _d3_ws = os.path.dirname(full_path)
+                    _d3_seed = os.path.join(_d3_ws, "input_urls.json")
+                    if (
+                        _d3_val
+                        and os.path.basename(_d3_val.strip()) == "input_urls.json"
+                        and not os.path.isfile(_d3_seed)
+                    ):
+                        _d3_listing = str(_listing_ts or _ts.get("url") or "").strip()
+                        if _d3_listing:
+                            with open(_d3_seed, "w", encoding="utf-8") as _d3_fh:
+                                json.dump({"urls": [_d3_listing]}, _d3_fh)
+                            logger.info(
+                                "run_scraper: D3 seed materialization — %s had no "
+                                "input_urls.json; staged the listing candidate as "
+                                "the seed (%s mode)",
+                                _d3_ws, _d3_mode,
+                            )
+                elif _d3_mode == "url_list":
+                    # [wave-93.4 A1] url_list sibling of D3 (prod 2579 cycles
+                    # 3-4): the tester lane never healed the payload seed, so
+                    # a missing/stale workspace input_urls.json crashed the
+                    # draft (FileNotFoundError) or measured a foreign file.
+                    # Execution heals this exact file (_stage_extra_files →
+                    # _heal_url_list_seed, run_execution.py) — the tester now
+                    # heals it from the SAME source of truth (state
+                    # input_urls), REUSED verbatim: url_list-only gate, A4
+                    # filter with unfiltered raw fallback (execution parity,
+                    # wave-56b 592 lesson), overwrite-with-payload,
+                    # no-guess-when-empty. search_term falls into neither arm
+                    # (seedless by design); _listing_ts is NOT consulted here
+                    # (it is the LISTING-shaped candidate behind
+                    # SCRAPER_LISTING_URL, a different contract).
+                    from agents.nodes.run_execution import _heal_url_list_seed
+
+                    _d3_payload = _ts.get("input_urls")
+                    _heal_url_list_seed(
+                        full_path, _d3_mode, _d3_payload,
+                        job_url=str(_ts.get("url") or ""),
+                    )
+                    _d3_staged = os.path.join(
+                        os.path.dirname(full_path), "input_urls.json")
+                    if os.path.isfile(_d3_staged) and any(
+                        str(u or "").strip() for u in (_d3_payload or [])
+                    ):
+                        try:
+                            with open(_d3_staged, encoding="utf-8") as _d3_fh:
+                                _d3_n = len(
+                                    json.load(_d3_fh).get("urls") or [])
+                            _seed_stage_note = (
+                                f"[seed staged] input_urls.json healed from "
+                                f"the url_list payload ({_d3_n} urls)"
+                            )
+                        except Exception:
+                            _seed_stage_note = (
+                                "[seed staged] input_urls.json healed from "
+                                "the url_list payload"
+                            )
+                    elif not os.path.isfile(_d3_staged):
+                        # [wave-93.4 A4] Honesty stamp — the P1 harness class
+                        # keys on the SEED_STAGE_ABSENT_STAMP prefix. Token-
+                        # collision note [w934 master BUILDER NOTES 9]: this
+                        # wording contains "empty", which site_history's
+                        # _NON_WALL_ISSUE_TOKENS also carries. Effect is
+                        # benign-to-CORRECT (a harness-absent row demoted from
+                        # wall evidence is the desired direction); no behavior
+                        # change — do not "fix" by rewording.
+                        _seed_stage_note = (
+                            f"{SEED_STAGE_ABSENT_STAMP} — no input_urls.json "
+                            "could be staged (empty url_list payload, or the "
+                            "heal's write failed); the run started with NO "
+                            "seed (row scope still judged)"
                         )
         except Exception as _d3_exc:
             logger.warning("run_scraper: D3 seed materialization skipped: %s", _d3_exc)
@@ -701,6 +766,23 @@ def get_shell_tools(
                         )
                         if os.path.isfile(_seed_abs):
                             cmd_args[_i + 1] = os.path.basename(_seed_abs)
+                        elif os.path.isfile(
+                            os.path.join(_scraper_dir, "input_urls.json")
+                        ):
+                            # [wave-93.4 A3] prod-2579 cycle 4: the arg names
+                            # a file browser_service can never see (outside
+                            # the workspace / already reaped). The staged
+                            # sibling IS this lane's seed — point the run at
+                            # it and SAY so. Runs AFTER the D3 block, so the
+                            # decision reads the freshest state. The local
+                            # lane's absolutization branch below is untouched
+                            # (its subprocess CAN resolve absolute paths).
+                            _seed_arg_note = (
+                                f"[seed staged] --input {_val!r} names no "
+                                f"stageable file — normalized to the staged "
+                                f"input_urls.json"
+                            )
+                            cmd_args[_i + 1] = "input_urls.json"
                     elif (
                         not os.path.isabs(_val)
                         and os.path.isfile(os.path.join(_scraper_dir, _val))
@@ -885,6 +967,24 @@ def get_shell_tools(
                                 _extra[_sf] = _fh.read()
                         except OSError:
                             pass
+                # [wave-93.4 A3b] Ship the seed the FINAL args name, whatever
+                # it is called — normalization already made the arg
+                # workspace-relative (or the caller named an existing sibling
+                # like seeds2.json); without this the container run_dir
+                # (browser_service has no workspace mount) can never resolve
+                # it. Read-only, basename-only, never raises.
+                try:
+                    _ii = cmd_args.index("--input")
+                    _iv = str(cmd_args[_ii + 1]).strip()
+                    if _iv and "://" not in _iv and _iv not in _extra:
+                        _ivp = os.path.join(_ws_dir, os.path.basename(_iv))
+                        if os.path.isfile(_ivp):
+                            with open(
+                                _ivp, encoding="utf-8", errors="replace"
+                            ) as _ifh:
+                                _extra[os.path.basename(_iv)] = _ifh.read()
+                except (ValueError, IndexError, OSError):
+                    pass
                 # W8: bounded retry on 429/502/503/504 + transport errors — a
                 # bare raise_for_status() turned browser-service backpressure
                 # into an opaque HTTPStatusError mid-test.
@@ -978,6 +1078,13 @@ def get_shell_tools(
                     output += f"\n{_scope_note}"
                 if _seed_note:
                     output += f"\n[{_seed_note}]"
+                # [wave-93.4 A4] Seed-staging honesty stamps (A1 heal, A3
+                # normalization) — the absent wording is P1's harness-class
+                # key (SEED_STAGE_ABSENT_STAMP prefix).
+                if _seed_stage_note:
+                    output += f"\n{_seed_stage_note}"
+                if _seed_arg_note:
+                    output += f"\n{_seed_arg_note}"
                 # [wave-93 B5] The draft aborted its own crawl after N
                 # consecutive bans (clean exit 2 + partial artifact). Surface
                 # the sentinel so the tester's report can carry it and the
@@ -1051,6 +1158,12 @@ def get_shell_tools(
                     _out += f"\n{_scope_note}"
                 if _seed_note:
                     _out += f"\n[{_seed_note}]"
+                # [wave-93.4 A4] Local-lane mirror of the seed-staging stamps
+                # (parity with the browser-lane result assembly).
+                if _seed_stage_note:
+                    _out += f"\n{_seed_stage_note}"
+                if _seed_arg_note:
+                    _out += f"\n{_seed_arg_note}"
                 # [wave-93 B5] Ban-breaker abort on the local lane: same
                 # sentinel surface as the browser lane, read from the output
                 # file the draft just wrote next to itself.
