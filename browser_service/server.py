@@ -460,8 +460,12 @@ NAV_WINDOW_MIN_SAMPLES = 3
 # outcome ∈ {ok, fail, throttled, crash, resource}; "resource" (launch-failure
 # class: Errno 11 / OOM) also counts as fail in the rate. "throttled" (429
 # backpressure) is EXCLUDED from the fail rate — 429 is the system WORKING.
-_NAV_OUTCOMES: deque = deque()
-_NAV_RESOURCE_FAILURES: deque = deque()
+# [wave-93.3 D5] Bounded at 4096: the 600s window needs 6.83 outcomes/s
+# sustained to overflow, so eviction only ever drops entries that are already
+# expired — while capping what was an unbounded (one-tuple-per-/navigate
+# forever) leak.
+_NAV_OUTCOMES: deque = deque(maxlen=4096)
+_NAV_RESOURCE_FAILURES: deque = deque(maxlen=4096)
 
 
 def _record_nav_outcome(outcome: str) -> None:
@@ -967,6 +971,18 @@ def _ephemeral_protected_pids() -> set[int]:
 SCRAPE_IN_FLIGHT: dict[str, float] = {}
 SCRAPE_PROTECTION_GRACE_S = 600.0
 
+# [wave-93.3 D5] Kill switch for the ensure-skip guard in _run_scrape_guarded.
+# RCA (memory, wave-93.3): uc/cloak drafts SELF-LAUNCH their own browser —
+# they never touch the shared Scraper Chrome (scraper_runner pops
+# BROWSER_CDP_ENDPOINT for exactly those flavors) — yet the unconditional
+# ensure re-promoted a ~250-400MB idle Chrome floor after every uc run.
+# Read at CALL time (no redeploy to flip): unset/"1"/anything-not-listed =
+# skip enabled (default); "0"/"false"/"no"/"off" restores the legacy
+# always-ensure behavior. NOTE: _run_scrape_guarded inlines the literal
+# (f1 exec-harness self-containment) — the source pin in
+# tests/test_wave933_d5_scraper_ensure_skip.py keeps the two in lockstep.
+_SCRAPER_ENSURE_SKIP_STEALTH_ENV = "SCRAPER_ENSURE_SKIP_STEALTH"
+
 
 def _scrape_protection_active() -> bool:
     now = time.monotonic()
@@ -988,9 +1004,26 @@ def _run_scrape_guarded(rid: str, **kwargs):
     """
     _SCRAPER_LAST_BUSY[0] = time.monotonic()
     try:
-        from .scraper_runner import run_scraper_script
+        # STEALTH_SELF_LAUNCH_FLAVORS is single-sourced runner-side (server
+        # imports runner, never the reverse — runner must stay fastapi-free).
+        from .scraper_runner import STEALTH_SELF_LAUNCH_FLAVORS, run_scraper_script
 
-        if not browser_pool.ensure_scraper_chrome():
+        # [wave-93.3 D5] uc/cloak drafts self-launch their own browser and
+        # never touch the shared Scraper Chrome — ensuring it here was pure
+        # waste that re-promoted a ~250-400MB idle floor after every uc run.
+        # Call-time env read, inlined (f1 exec-harness self-containment).
+        _eo = kwargs.get("env_overrides") or {}
+        _stealth = (_eo.get("STEALTH_BROWSER", "") or "").strip().lower()
+        _ensure_skip = os.environ.get("SCRAPER_ENSURE_SKIP_STEALTH", "1")
+        if (
+            _stealth in STEALTH_SELF_LAUNCH_FLAVORS
+            and _ensure_skip.strip().lower() not in ("0", "false", "no", "off")
+        ):
+            logger.info(
+                "D5: STEALTH_BROWSER=%s draft self-launches — Scraper Chrome ensure skipped",
+                _stealth,
+            )
+        elif not browser_pool.ensure_scraper_chrome():
             return {
                 "returncode": -1,
                 "stderr": "Scraper Chrome failed to launch (lazy start) — see browser_service logs",

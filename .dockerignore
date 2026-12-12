@@ -32,3 +32,6 @@ scrapers/*/analysis/
 scripts/test_nav_*.py
 .opencode/node_modules/
 config/proxy.json
+
+# [wave-93.3 D5] untracked UI-review screenshots (6.3MB PNGs) — never ship in the image context
+browser_service/_ui_review/

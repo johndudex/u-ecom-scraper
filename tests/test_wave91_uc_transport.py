@@ -431,10 +431,13 @@ class TestRunnerUcStaging:
         assert lines["relay"] == "<absent>"
 
     def test_runner_source_pins_uc_relay_staging(self):
-        """Source locks: pop rule covers ("cloak", "uc"); the port env name
-        and the src.uc_relay loader-injection contract are present."""
+        """Source locks: pop rule covers the shared self-launch flavor set
+        ([wave-93.3 D5] constant, single-sourced runner-side; server.py's
+        ensure-skip guard imports it); the port env name and the
+        src.uc_relay loader-injection contract are present."""
         src = open(RUNNER_PATH, encoding="utf-8").read()
-        assert 'if _stealth in ("cloak", "uc"):' in src
+        assert "if _stealth in STEALTH_SELF_LAUNCH_FLAVORS:" in src
+        assert 'STEALTH_SELF_LAUNCH_FLAVORS = ("cloak", "uc")' in src
         assert 'env["SCRAPER_UC_RELAY_PORT"]' in src
         assert "uc_relay.set_credential_loader" in src
         assert "uc_relay.get_relay_port" in src

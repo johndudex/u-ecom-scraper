@@ -18,6 +18,15 @@ PROJECT_ROOT = os.environ.get("PROJECT_ROOT", "/app")
 DISPLAY = os.environ.get("DISPLAY", ":98")
 BROWSER_SERVICE_URL = os.environ.get("BROWSER_SERVICE_URL", "http://127.0.0.1:8001")
 
+# [wave-93.3 D5] The stealth flavors that SELF-LAUNCH their own browser and
+# must NOT receive the shared Scraper Chrome's CDP endpoint. Single source of
+# truth: server.py's _run_scrape_guarded ensure-skip guard imports THIS tuple
+# (server → runner import direction ONLY — a runner-side `from .server import`
+# would drag FastAPI into every subprocess-launching caller; see the wave-14
+# note at the CDP staging below). Keep both sites in lockstep — drift pin:
+# tests/test_wave933_d5_scraper_ensure_skip.py (TestLockstepDriftPin).
+STEALTH_SELF_LAUNCH_FLAVORS = ("cloak", "uc")
+
 # ── Active-run registry + cancellation [wave-14 job-133/317] ────────────────
 # rid (the /tmp run-dir basename, e.g. "scrape_ab12...") → run metadata. The
 # registry lets /cancel reach a run by rid or by the django job_id that was
@@ -675,7 +684,9 @@ def _run_scraper_script_impl(
     if env_overrides:
         env.update(env_overrides)
     _stealth = (env.get("STEALTH_BROWSER", "") or "").strip().lower()
-    if _stealth in ("cloak", "uc"):
+    # [wave-93.3 D5] shared constant — server.py's ensure-skip guard imports
+    # this same STEALTH_SELF_LAUNCH_FLAVORS (lockstep by construction)
+    if _stealth in STEALTH_SELF_LAUNCH_FLAVORS:
         # [wave-38/91] cloak AND uc drafts self-launch their own browser —
         # handing either the shared Scraper Chrome's CDP endpoint is wrong
         # (a uc draft would ignore it at best, and the pop keeps the relay
