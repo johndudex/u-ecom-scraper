@@ -638,23 +638,75 @@ def get_shell_tools(
             if _seed_note:
                 logger.info("run_scraper: %s", _seed_note)
 
-        # [wave-73 fix-2] Absolutize the seed the draft is about to read. The
-        # writer emits relative seeds ("--input input_urls.json") that resolve
-        # next to the draft — true on the browser lane (its cwd IS the scraper
-        # dir) and false on this lane (cwd = project root), which is how 1796's
-        # seed read Errno-2'd and the draft fell back to a worse URL. Both
-        # lanes now receive the same absolute path. Only rewrite when the
-        # sibling file actually exists: a URL value or a path pointing
-        # elsewhere is left untouched.
+        # [wave-93.2 D3] SEED MATERIALIZATION (navigation/list_page): the
+        # tester's phase recipe prescribes `--input input_urls.json`, but for
+        # a list_page job with an empty Site.input_urls NOTHING writes that
+        # file (the intake FM fallback is url_list-only; setup_workspace
+        # writes only when input_urls is non-empty; the writer's nav-derived
+        # seed needs nav item links) — so the draft hit its graceful no-seed
+        # gate and exited 0 with 0 URLs: the silent no-op the prod yeti run
+        # died on. Materialize the seed here, deterministically, from the
+        # SAME source of truth execution stages (the F17-guarded listing
+        # candidate; a list_page job's own URL). search_term is deliberately
+        # excluded (query-owned, seedless by design).
+        try:
+            _d3_mode = str(_ts.get("input_mode") or "")
+            if "--input" in cmd_args and _d3_mode in ("navigation", "list_page"):
+                _d3_idx = cmd_args.index("--input")
+                _d3_val = (
+                    cmd_args[_d3_idx + 1]
+                    if _d3_idx + 1 < len(cmd_args) else ""
+                )
+                _d3_ws = os.path.dirname(full_path)
+                _d3_seed = os.path.join(_d3_ws, "input_urls.json")
+                if (
+                    _d3_val
+                    and os.path.basename(_d3_val.strip()) == "input_urls.json"
+                    and not os.path.isfile(_d3_seed)
+                ):
+                    _d3_listing = str(_listing_ts or _ts.get("url") or "").strip()
+                    if _d3_listing:
+                        with open(_d3_seed, "w", encoding="utf-8") as _d3_fh:
+                            json.dump({"urls": [_d3_listing]}, _d3_fh)
+                        logger.info(
+                            "run_scraper: D3 seed materialization — %s had no "
+                            "input_urls.json; staged the listing candidate as "
+                            "the seed (%s mode)",
+                            _d3_ws, _d3_mode,
+                        )
+        except Exception as _d3_exc:
+            logger.warning("run_scraper: D3 seed materialization skipped: %s", _d3_exc)
+
+        # [wave-73 fix-2 → wave-93.2 D3] Seed-arg normalization, now LANE-AWARE.
+        # Local lane (cwd = project root): a relative seed resolves wrong, so it
+        # is absolutized when the sibling exists (the wave-73 fix, unchanged —
+        # the draft may run with a CWD that is not the scraper dir).
+        # Browser lane: browser_service has NO workspace mount (an EMPTY
+        # /app/workspace dir is baked by its Dockerfile), so the wave-73
+        # worker-absolute /app/workspace/... path can NEVER resolve in the
+        # subprocess — the prod yeti arg came through exactly that shape. The
+        # staged sibling (extra_files → run_dir/<basename>) IS the browser
+        # lane's seed: hand the draft the BARE filename so the template's
+        # os.path.join(SCRIPT_DIR, ...) hits it. An absolute workspace path the
+        # caller passed is normalized the same way; a URL value is untouched.
         _scraper_dir = os.path.dirname(full_path) or cwd
         for _i, _arg in enumerate(cmd_args):
             if _arg == "--input" and _i + 1 < len(cmd_args):
                 _val = cmd_args[_i + 1]
-                if (not os.path.isabs(_val)
-                        and "://" not in _val
-                        and os.path.isfile(os.path.join(_scraper_dir, _val))):
-                    cmd_args[_i + 1] = os.path.abspath(
-                        os.path.join(_scraper_dir, _val))
+                if "://" not in _val:
+                    if needs_browser:
+                        _seed_abs = (
+                            _val if os.path.isabs(_val)
+                            else os.path.join(_scraper_dir, _val)
+                        )
+                        if os.path.isfile(_seed_abs):
+                            cmd_args[_i + 1] = os.path.basename(_seed_abs)
+                    elif (
+                        not os.path.isabs(_val)
+                        and os.path.isfile(os.path.join(_scraper_dir, _val))
+                    ):
+                        cmd_args[_i + 1] = os.path.abspath(
+                            os.path.join(_scraper_dir, _val))
                 break
 
         # Discovery env overrides — computed ONCE for BOTH paths. (Previously
