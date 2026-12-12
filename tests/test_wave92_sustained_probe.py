@@ -1069,8 +1069,11 @@ class TestS13ServerWrappingSource:
 
     def test_wrapper_exists_with_token_and_finally_reset(self):
         src = self._src()
-        assert src.count("_run_with_sustain_budget(") == 5, (
-            "1 definition + exactly 4 wrapped executor sites"
+        # [wave-93.3 D1] 6 = 1 definition + the 4 sync endpoint sites + the
+        # async probe lane's executor entry (B3 sustain-budget parity: the
+        # async lane must set the same contextvar inside its probe thread).
+        assert src.count("_run_with_sustain_budget(") == 6, (
+            "1 definition + 4 sync endpoint sites + the wave-93.3 D1 async site"
         )
         i = src.index("def _run_with_sustain_budget(")
         body = src[i:src.index("\ndef ", i + 10)]
