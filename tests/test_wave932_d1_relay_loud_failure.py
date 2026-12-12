@@ -293,7 +293,11 @@ class TestRunnerStagingLoud:
         assert "residential_upstream_loader" in src
         assert "uc_relay.set_credential_loader" in src
         assert 'env["SCRAPER_UC_RELAY_PORT"]' in src
-        assert 'if _stealth in ("cloak", "uc"):' in src
+        # [w93.4] updated for w93.3-d5 lockstep (71ed844): the literal
+        # `if _stealth in ("cloak", "uc"):` became the shared constant
+        # STEALTH_SELF_LAUNCH_FLAVORS — same flavors, single-sourced (the
+        # runner-side comment at :719 pins the lockstep intent).
+        assert "_stealth in STEALTH_SELF_LAUNCH_FLAVORS" in src
 
 
 # ── template: loud no-relay failure ────────────────────────────────────────
