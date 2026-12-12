@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import glob
 import logging
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -21,6 +23,7 @@ from pydantic import BaseModel, Field
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
+from . import probe_async
 from .browser_pool import browser_pool
 from .capacity import (
     GLOBAL_MEMORY_GATE_RATIO,
@@ -141,6 +144,46 @@ RESTART_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="restart
 # within one cycle instead of silent.
 MAINT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="maint")
 PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="probe")
+# [wave-93.3 D1] the async probe lane's own pool (NOT run_in_executor — nobody
+# awaits it; the 202 is committed right after .submit() returns). 2 workers =
+# PROBE_EXECUTOR parity: one hung probe still admits the next. The probe fn
+# itself runs on a short-lived daemon thread spawned INSIDE the worker body so
+# the pooled thread can enforce the legacy `timeout + 30` deadline arm via
+# future.result() — a thread poisoned by the sync-playwright guard dies with
+# its run (fresh name every time), so the pool-swap machinery stays a sync-lane
+# concern. The registry lives in the fastapi-free probe_async module.
+PROBE_ASYNC_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="probe_async")
+
+# [wave-93.3 D1] async lane knobs (call-time reads — flip without a redeploy).
+# ACCEPT off → 501 async_unsupported (the worker latches to the legacy sync
+# path on 501). MAX_PENDING caps the in-flight registry (429 async_full).
+_ASYNC_ACCEPT_ENV = "SCRAPER_PROBE_ASYNC_ACCEPT"
+_ASYNC_MAX_PENDING_ENV = "SCRAPER_PROBE_ASYNC_MAX_PENDING"
+_ASYNC_OFF_VOCAB = {"0", "false", "no", "off"}
+_ASYNC_MAX_PENDING_DEFAULT = 16
+# The legacy deadline arm's slack: asyncio.wait_for(..., request.timeout + 30)
+# in probe_single. Named so the exec-harness tests can shrink it; the value is
+# the legacy contract and must not drift.
+_PROBE_ASYNC_DEADLINE_SLACK_S = 30.0
+# The 202/pending hint the worker clamps to [1, 10].
+_PROBE_ASYNC_POLL_AFTER_S = 3
+_ASYNC_REAP_INTERVAL_S = 15.0
+
+
+def _probe_async_accept_enabled() -> bool:
+    raw = (os.environ.get(_ASYNC_ACCEPT_ENV) or "").strip().lower()
+    return raw not in _ASYNC_OFF_VOCAB
+
+
+def _probe_async_max_pending() -> int:
+    raw = (os.environ.get(_ASYNC_MAX_PENDING_ENV) or "").strip()
+    if not raw:
+        return _ASYNC_MAX_PENDING_DEFAULT
+    try:
+        val = int(raw)
+    except ValueError:
+        return _ASYNC_MAX_PENDING_DEFAULT
+    return val if val > 0 else _ASYNC_MAX_PENDING_DEFAULT
 
 
 # ── [wave-92] sustained-probe caller budget ────────────────────────────────
@@ -2252,6 +2295,34 @@ def _stop_fast_health_lane(handle) -> None:
         logger.error("fast health lane shutdown failed", exc_info=True)
 
 
+async def _periodic_async_probe_reap() -> None:
+    """[wave-93.3 D1] the async probe registry's orphan sweep — the third
+    task in this grouped region. Abandons rungs past
+    last_activity + payload_timeout + SCRAPER_PROBE_ASYNC_TTL_EXTRA_S (the
+    worker's poll deadline fires first in the common case; this is the
+    no-poller/no-completion backstop), caches the 504 deadline shape so the
+    late poll replays it (B1), and drops done-unclaimed entries past
+    SCRAPER_PROBE_ASYNC_CLAIM_GRACE_S."""
+    while True:
+        await asyncio.sleep(_ASYNC_REAP_INTERVAL_S)
+        try:
+            report = probe_async.async_reap(
+                time.monotonic(),
+                ttl_extra=probe_async.async_ttl_extra_s(),
+                claim_grace=probe_async.async_claim_grace_s(),
+            )
+            if report["abandoned"] or report["dropped"]:
+                logger.warning(
+                    "async probe reaper: %d abandoned (504 cached), %d dropped, "
+                    "%d still pending",
+                    report["abandoned"],
+                    report["dropped"],
+                    report["pending"],
+                )
+        except Exception:
+            logger.exception("async probe reaper cycle failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # [wave-33 E1] the boot line — the cheapest deploy-vs-crash discriminator.
@@ -2274,6 +2345,17 @@ async def lifespan(app: FastAPI):
         logger.warning("Browser pool started with errors: %s", startup_result["errors"])
     else:
         logger.info("Browser pool started successfully")
+
+    # [wave-93.3 D1] wire the async probe registry's collaborators (idempotent,
+    # once per process): slot releases serialize under probe_async's _SLOT_LOCK
+    # (GAP A), and the reaper's abandon arm kills the launched roots exactly
+    # like the legacy deadline arm does. Lives INSIDE lifespan — a module-level
+    # call would sit in the source span the f1/D5 exec harnesses sweep, and
+    # their fixed namespaces have no probe_async name.
+    probe_async.async_configure(
+        slot_release=_probe_slot_release,
+        abandon=_ephemeral_abandon,
+    )
 
     proxy_servers = []
     if MCP_CDP_PORT != CDP_FORWARD_MCP:
@@ -2301,12 +2383,16 @@ async def lifespan(app: FastAPI):
     # reaper task lands beside it without merge conflicts.
     heartbeat_task = asyncio.create_task(_loop_heartbeat())
     fast_lane_handle = _start_fast_health_lane()
+    # [wave-93.3 D1] third task in the grouped region: the async probe
+    # registry's orphan reaper (15s cadence).
+    async_probe_reaper_task = asyncio.create_task(_periodic_async_probe_reap())
     try:
         yield
     finally:
         cleanup_task.cancel()
         liveness_task.cancel()
         heartbeat_task.cancel()
+        async_probe_reaper_task.cancel()
         _stop_fast_health_lane(fast_lane_handle)
 
     if mcp_process and mcp_process.poll() is None:
@@ -2638,8 +2724,17 @@ async def probe(request: ProbeRequest):
         _ephemeral_release(call_id)
 
 
-@app.post("/probe-single")
-async def probe_single(request: SingleProbeRequest):
+def _build_probe_method_map(request: SingleProbeRequest, call_id: Optional[str]) -> dict:
+    """[wave-93.3 D1] the /probe-single method_map, hoisted VERBATIM out of
+    probe_single so the async lane (POST /probe-single/async) validates and
+    submits through the IDENTICAL construction. Pure hoist: same keys in the
+    same order, same per-rung timeouts, same launch hooks — the hooks bind the
+    ``call_id`` PARAMETER (the old closure late-bound probe_single's local,
+    which the executor read after the slot acquire), so callers rebuild after
+    the ephemeral register: build #1 with ``call_id=None`` validates the
+    method (its launch hooks can never fire — no probe has started), build #2
+    with the real call_id executes. A build is pure: lambdas plus one
+    µs-scale detect_country parse."""
     from .probe import (
         _try_cloak,
         _try_direct_http,
@@ -2649,28 +2744,9 @@ async def probe_single(request: SingleProbeRequest):
     )
     from src.geo import detect_country as _detect_country
 
-    method = request.method
     country = request.country or _detect_country(request.url)
 
-    # [wave-33 C1b] capacity admission for browser-launching rungs only —
-    # direct_http/fingerprint rungs are cheap diagnostics and stay exempt.
-    # Callers learned to park on 429 (C1a); refusing here must never cause
-    # MORE launches.
-    if _is_browser_launch_method(method):
-        verdict = await _admit(f"probe-single:{method}")
-        if not verdict["admitted"]:
-            return _backpressure(
-                429,
-                (
-                    f"memory pressure ({(verdict['mem_ratio'] or 0):.0%} of cgroup "
-                    "limit) — refusing browser launch"
-                ),
-                30,
-                error_class="memory_pressure",
-                mem_ratio=round(verdict["mem_ratio"], 3) if verdict["mem_ratio"] else None,
-            )
-
-    method_map = {
+    return {
         "direct_http": lambda: _try_direct_http(
             request.url, min(request.timeout, 15), "none"
         ),
@@ -2804,6 +2880,34 @@ async def probe_single(request: SingleProbeRequest):
         ),
     }
 
+
+@app.post("/probe-single")
+async def probe_single(request: SingleProbeRequest):
+    method = request.method
+
+    # [wave-33 C1b] capacity admission for browser-launching rungs only —
+    # direct_http/fingerprint rungs are cheap diagnostics and stay exempt.
+    # Callers learned to park on 429 (C1a); refusing here must never cause
+    # MORE launches.
+    if _is_browser_launch_method(method):
+        verdict = await _admit(f"probe-single:{method}")
+        if not verdict["admitted"]:
+            return _backpressure(
+                429,
+                (
+                    f"memory pressure ({(verdict['mem_ratio'] or 0):.0%} of cgroup "
+                    "limit) — refusing browser launch"
+                ),
+                30,
+                error_class="memory_pressure",
+                mem_ratio=round(verdict["mem_ratio"], 3) if verdict["mem_ratio"] else None,
+            )
+
+    # [wave-93.3 D1] validation pass of the hoisted map (call_id=None —
+    # its launch hooks can never fire, no probe has started). Keeps the
+    # 400 ahead of the slot acquire exactly as before the hoist.
+    method_map = _build_probe_method_map(request, None)
+
     if method not in method_map:
         return JSONResponse(
             status_code=400,
@@ -2833,6 +2937,11 @@ async def probe_single(request: SingleProbeRequest):
             )
         call_id = f"probe-single-{time.monotonic_ns()}"
         _ephemeral_register(call_id, f"probe-single:{method}")
+
+    # [wave-93.3 D1] execution pass: the hoisted hooks bind the call_id
+    # PARAMETER, so the map must be rebuilt now that call_id exists
+    # (byte-parity with the old late-bound local the executor read).
+    method_map = _build_probe_method_map(request, call_id)
 
     try:
         loop = asyncio.get_event_loop()
@@ -2913,6 +3022,307 @@ async def probe_single(request: SingleProbeRequest):
         if call_id:
             _ephemeral_release(call_id)
             _probe_slot_release()
+
+
+def _run_async_probe_entry(
+    poll_id: str,
+    call_id: Optional[str],
+    request_timeout: float,
+    method_map: dict,
+    method: str,
+) -> None:
+    """[wave-93.3 D1] PROBE_ASYNC_EXECUTOR body — the async lane's executor
+    parity (B3). Loop-free: the wave-92 sustain-budget contextvar is set
+    INSIDE the worker thread by the same ``_run_with_sustain_budget`` wrapper
+    the sync lane uses; the legacy ``request.timeout + 30`` deadline arm is
+    enforced via ``future.result(timeout=...)`` on a short-lived daemon probe
+    thread (a pooled thread blocked in the probe fn cannot wait-with-timeout
+    on itself). Terminal caching + the slot release go through
+    probe_async.async_settle — the single-owner ``released`` flag decides who
+    pays the release, so this settle losing a race (reaper/poll terminal got
+    there first) is a harmless no-op. The finally releases the ephemeral
+    entry exactly like the legacy handler's finally; the SLOT release is NOT
+    here — it happens once, inside the winner's flip."""
+    # A queued body whose entry the reaper already settled (or that was
+    # popped terminal) must not launch a probe nobody will poll — legacy
+    # wait_for cancels queued work; this is that parity. Flows through the
+    # same finally so the ephemeral entry is still popped.
+    try:
+        if probe_async.async_is_released(poll_id):
+            logger.warning(
+                "async probe %s (method=%s) settled before its worker started "
+                "— bailing without launching",
+                poll_id,
+                method,
+            )
+            return
+
+        probe_fn = method_map[method]
+        # concurrent.futures.Future (not a pooled submit): the probe runs on
+        # THIS wrapper's dedicated daemon thread, the pooled thread stays
+        # free to enforce the deadline — and a thread the sync-playwright
+        # guard poisons dies with its run (fresh name every time).
+        inner: concurrent.futures.Future = concurrent.futures.Future()
+
+        def _probe_inner():
+            try:
+                inner.set_result(
+                    _run_with_sustain_budget(request_timeout, probe_fn)
+                )
+            except BaseException as exc:  # noqa: BLE001 — the future IS the transport
+                try:
+                    inner.set_exception(exc)
+                except Exception:
+                    logger.exception("async probe %s inner future already resolved", poll_id)
+
+        threading.Thread(
+            target=_probe_inner, name=f"probe-async-{method}", daemon=True
+        ).start()
+        start = time.monotonic()
+        try:
+            result = inner.result(timeout=request_timeout + _PROBE_ASYNC_DEADLINE_SLACK_S)
+        except concurrent.futures.TimeoutError:
+            # the legacy deadline arm: the probe thread cannot be cancelled,
+            # so kill what it launched (reuse-guarded) and cache the 504 —
+            # the replayed poll then classifies byte-identically to sync (B1).
+            killed = _ephemeral_abandon(call_id) if call_id else 0
+            logger.error(
+                "Probe-single async deadline for %s method=%s (> %ss; "
+                "abandon-kill signalled %d)",
+                str(request_timeout),
+                method,
+                request_timeout + _PROBE_ASYNC_DEADLINE_SLACK_S,
+                killed,
+            )
+            probe_async.async_settle(
+                poll_id,
+                504,
+                {
+                    "success": False,
+                    "method": method,
+                    "error": "Probe deadline exceeded",
+                },
+            )
+            return
+        except Exception as exc:
+            # the legacy 500 arm.
+            logger.exception("Single async probe failed for method=%s", method)
+            probe_async.async_settle(
+                poll_id,
+                500,
+                {
+                    "success": False,
+                    "method": method,
+                    "error": str(exc)[:500],
+                    "elapsed": 0,
+                },
+            )
+            return
+        elapsed = round(time.monotonic() - start, 2)
+        if result is None:
+            # the legacy 200-None-blocked shape, byte-identical (B1: a 200
+            # replay, the worker reads blocked=True out of the body).
+            probe_async.async_settle(
+                poll_id,
+                200,
+                {
+                    "success": False,
+                    "method": method,
+                    "proxy_tier": "none",
+                    "status_code": 0,
+                    "title": "",
+                    "body_length": 0,
+                    "needs_browser": True,
+                    "blocked": True,
+                    "jsonld": [],
+                    "meta": {},
+                    "selector_results": {},
+                    "error": "Method returned no result",
+                    "elapsed": elapsed,
+                },
+            )
+            return
+        try:
+            result["elapsed"] = elapsed
+        except (TypeError, ValueError):
+            logger.warning(
+                "async probe %s got a non-dict result from %s — wrapping",
+                poll_id,
+                method,
+            )
+            result = {"success": False, "method": method, "error": f"non-dict rung result: {result!r}"[:300]}
+        probe_async.async_settle(poll_id, 200, result)
+    except Exception:
+        # belt: no exit path may leave the entry unsettled — the poll would
+        # otherwise hang pending until the reaper. Cache the 500 arm's shape.
+        logger.exception("async probe entry %s crashed outside its arms", poll_id)
+        probe_async.async_settle(
+            poll_id,
+            500,
+            {
+                "success": False,
+                "method": method,
+                "error": "async probe worker crashed",
+                "elapsed": 0,
+            },
+        )
+    finally:
+        if call_id:
+            _ephemeral_release(call_id)
+
+
+@app.post("/probe-single/async")
+async def probe_single_async(request: SingleProbeRequest):
+    """[wave-93.3 D1] the async lane's submit: commit the probe on
+    PROBE_ASYNC_EXECUTOR, answer 202 {pending, poll_id, poll_after_s} — short
+    requests only, nothing long-lived for the gateway to cut. The worker
+    (probe_tools._probe_rung_async) polls GET /probe-single/poll/{id}; the
+    terminal poll REPLAYS the original status (B1) so raise_for_status()
+    classifies byte-identically to the sync path.
+
+    Gate order mirrors the legacy handler: 400 unknown method → 501 kill
+    switch → memory gate → slot acquire → registry cap. SCRAPER_PROBE_ASYNC_ACCEPT=0
+    answers 501 async_unsupported (the worker latches to the legacy sync path
+    on 501 — nothing was launched)."""
+    method = request.method
+
+    # 400 FIRST — validity via the shared hoisted map (call_id=None: the
+    # validation build's launch hooks can never fire).
+    method_map = _build_probe_method_map(request, None)
+    if method not in method_map:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "success": False,
+                "error": f"Unknown method: {method}. Valid: {list(method_map.keys())}",
+            },
+        )
+
+    # kill switch (call-time read): the lane can be turned off without a
+    # redeploy; the worker reads the 501 and falls back to the sync POST.
+    if not _probe_async_accept_enabled():
+        return JSONResponse(
+            status_code=501,
+            content={
+                "success": False,
+                "async_unsupported": True,
+                "error": (
+                    "async probe lane disabled (SCRAPER_PROBE_ASYNC_ACCEPT=0) "
+                    "— use POST /probe-single"
+                ),
+            },
+        )
+
+    # [wave-33 C1b] memory gate + slot admission, browser-launching rungs
+    # only — the same shapes the legacy handler answers (callers park on 429).
+    call_id: Optional[str] = None
+    if _is_browser_launch_method(method):
+        verdict = await _admit(f"probe-single-async:{method}")
+        if not verdict["admitted"]:
+            return _backpressure(
+                429,
+                (
+                    f"memory pressure ({(verdict['mem_ratio'] or 0):.0%} of cgroup "
+                    "limit) — refusing browser launch"
+                ),
+                30,
+                error_class="memory_pressure",
+                mem_ratio=round(verdict["mem_ratio"], 3) if verdict["mem_ratio"] else None,
+            )
+        # GAP A: the acquire runs under probe_async's _SLOT_LOCK — the SAME
+        # lock every async-lane release consults, so the counter can neither
+        # double-decrement nor over-admit.
+        if not probe_async.async_slot_acquire(_probe_slot_try_acquire):
+            _record_reject("probe_slots")  # [wave-33 E1] slot exhaustion/h
+            return _backpressure(
+                429,
+                (
+                    f"all {PROBE_MAX_CONCURRENT} probe slots busy with concurrent "
+                    "browser probes — retry shortly"
+                ),
+                10,
+                error_class="probe_slots_busy",
+            )
+
+    # registry cap (AFTER the slot acquire per the approved order — release
+    # the just-acquired slot on refusal; nothing else owns it yet).
+    max_pending = _probe_async_max_pending()
+    if not probe_async.async_can_accept(max_pending):
+        if _is_browser_launch_method(method):
+            _probe_slot_release()
+        return _backpressure(
+            429,
+            (
+                f"async probe registry full (>{max_pending} pending) — "
+                "retry shortly"
+            ),
+            10,
+            error_class="async_full",
+        )
+
+    if _is_browser_launch_method(method):
+        call_id = f"probe-single-async-{time.monotonic_ns()}"
+        _ephemeral_register(call_id, f"probe-single-async:{method}")
+
+    # execution pass of the hoisted map: the launch hooks bind THIS call_id.
+    method_map = _build_probe_method_map(request, call_id)
+
+    poll_id = uuid.uuid4().hex
+    # Register BEFORE the submit: a fast rung (fingerprint* fails in ms) can
+    # otherwise settle — or hit the settled-bail — while the event loop is
+    # still between submit() and registration, leaving a cacheless done
+    # future (the poll then crash-pulls a 500). Registration + the real
+    # future attach are synchronous on the loop before the 202 — no poll can
+    # interleave — and the worker thread always finds its entry.
+    probe_async.async_submit(poll_id, None, call_id, request.timeout, method=method)
+    # committed the moment .submit() returns; nobody awaits it.
+    future = PROBE_ASYNC_EXECUTOR.submit(
+        _run_async_probe_entry, poll_id, call_id, request.timeout, method_map, method
+    )
+    probe_async.async_attach_future(poll_id, future)
+    return JSONResponse(
+        status_code=202,
+        content={
+            "pending": True,
+            "poll_id": poll_id,
+            "poll_after_s": _PROBE_ASYNC_POLL_AFTER_S,
+        },
+    )
+
+
+@app.get("/probe-single/poll/{poll_id}")
+async def probe_single_poll(poll_id: str):
+    """[wave-93.3 D1] the async lane's poll. 202 pending → keep polling;
+    terminal → REPLAY the ORIGINAL status code (B1: 200 genuine completions
+    including the 200-None-blocked shape, 504 deadline, 500 exception — the
+    worker's raise_for_status() + json() then flows byte-identically to the
+    sync path); unknown/expired id → 404 expired (the worker raises
+    ReadTimeout and classifies infra). The registry call is µs-scale and
+    lock-protected — it runs directly on the loop, no executor."""
+    outcome = probe_async.async_poll(poll_id, time.monotonic())
+    kind = outcome[0]
+    if kind == "pending":
+        return JSONResponse(
+            status_code=202,
+            content={
+                "pending": True,
+                "poll_id": poll_id,
+                "age_s": round(outcome[1], 2),
+                "poll_after_s": _PROBE_ASYNC_POLL_AFTER_S,
+            },
+        )
+    if kind == "terminal":
+        status_code, body = outcome[1], outcome[2]
+        return JSONResponse(status_code=status_code, content=body)
+    return JSONResponse(
+        status_code=404,
+        content={
+            "success": False,
+            "pending": False,
+            "expired": True,
+            "error": "unknown or expired poll id",
+        },
+    )
 
 
 @app.post("/render")

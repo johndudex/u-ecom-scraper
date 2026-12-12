@@ -63,7 +63,10 @@ def _cgroup_memory_ratio() -> float | None:
 # excess callers get the same 429 shape the C1a callers already park on.
 # HTTP-flavoured rungs (direct_http_*, fingerprint_*) stay exempt — cheap
 # diagnostics, no browser, nothing to gate. The counter is only ever touched
-# from the event loop between awaits, so no lock of its own.
+# from the event loop between awaits, so no lock of its own — except the
+# wave-93.3 async lane (POST /probe-single/async): its submits and releases
+# run on executor/reaper threads and serialize through probe_async's
+# _SLOT_LOCK instead (single-owner release, GAP A).
 PROBE_MAX_CONCURRENT = int(os.environ.get("PROBE_MAX_CONCURRENT", "2"))
 _probe_slots_in_use = 0
 
