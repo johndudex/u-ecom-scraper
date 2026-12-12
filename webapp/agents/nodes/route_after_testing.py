@@ -291,6 +291,31 @@ _LAUNCH_FAILURE_RE = re.compile(
     r"|launch .*exceeded.*timeout",
     re.IGNORECASE,
 )
+# [wave-93.4 B1] DRIVER/RELAY transport death = environment, not code
+# (prod 2579 cycles 1-3: UC driver died ~72s in on a refused driver port;
+# relay preflight FAILED / UcRelayUnavailable on all launch attempts).
+# Deliberately NOT in browser_http._INFRA_MARKERS: that tuple feeds the
+# report-level park + infra census, and a single dead run wants the wave-71
+# bounded retest, not a park. Anchors are loopback/driver/relay SPECIFIC so a
+# draft's "Connection refused" to the TARGET SITE stays a code/strategy
+# signal (_TRACEBACK_RE / zero-item arms keep it). A bare
+# InvalidSessionIdException is deliberately NOT matched here — a
+# driver-quit-then-use is a DRAFT bug and must keep its writer cycle.
+_TRANSPORT_DEATH_RE = re.compile(
+    r"ucrelayunavailable"                                   # template raise (no Error suffix — _TRACEBACK_RE misses it)
+    r"|uc relay unavailable"                                # template message :428/:452
+    r"|uc relay preflight failed"                           # template :328/:338 + runner :580/:594 declines
+    r"|uc relay staging (?:declined|unavailable)"           # runner :591/:599/:604 staging declines
+    r"|maxretryerror[^\n]{0,160}/session/"                  # urllib3 pool hitting the webdriver WIRE endpoint (/session/<id>) — a target-site MaxRetryError never carries /session/
+    r"|(?:127\.0\.0\.1|localhost|\[::1\])[^\n]{0,160}(?:connection\s?refused|econnrefused|connectionrefusederror|max retries exceeded)"
+    r"|(?:connection\s?refused|connectionrefusederror|econnrefused)[^\n]{0,160}(?:127\.0\.0\.1|localhost)"
+    r"|(?:chromedriver|geckodriver|msedgedriver)[^\n]{0,120}(?:refused|died|not reachable|has exited|unexpectedly exited)"
+    r"|webdriverexception[^\n]{0,160}(?:not reachable|cannot connect|devtoolsactiveport|refused|disconnected|tab crashed)"
+    r"|devtoolsactiveport file doesn'?t exist"
+    r"|chrome not reachable"
+    r"|(?:cannot connect to the (?:chromedriver|driver))",
+    re.IGNORECASE,
+)
 
 
 def _remap_proven_dead(state: dict, fields: list) -> bool:
@@ -805,6 +830,16 @@ def classify_test_failure(
         return (
             "retest",
             f"browser launch/death — environment, not code ({crash[:80]})",
+        )
+
+    # [wave-93.4 B1] Driver/relay TRANSPORT death = environment, not code
+    # (same medicine + same consumer as the launch arm above: capped-2 retest,
+    # budget untouched; prod 2579 burned a writer cycle per dead driver).
+    if _TRANSPORT_DEATH_RE.search(crash):
+        return (
+            "retest",
+            f"browser/driver transport died — environment, not code "
+            f"({crash[:80]})",
         )
 
     # Code bug: a wrong CSS selector — the strategy is fine, the selector is
