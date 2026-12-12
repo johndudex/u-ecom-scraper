@@ -347,6 +347,16 @@ _INFRA_MARKERS = (
     "navigate_throttled",
     "memory gate tripped",
     "Errno 11",
+    # [wave-93.4 B2] Residual-leak patch: these are the CLIENT's own
+    # emissions (_summarize_failure :225-235 / throttle :217-222) — the draft
+    # cannot produce them (they name browser_service), and requests' site-side
+    # phrasing is "502 Server Error: …", never "browser_service returned
+    # HTTP 502". A report whose only failure signals are these is a gateway
+    # outage: park (wave-37 medicine), never a strategy switch.
+    "browser_service returned HTTP 502",
+    "browser_service returned HTTP 503",
+    "browser_service returned HTTP 504",
+    "browser_service throttled the scrape",
 )
 # The crash channel additionally carries the site-flavored throttle phrasing
 # the /scrape retry ladder surfaces ("HTTP 429", "Too Many Requests").
