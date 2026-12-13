@@ -13,6 +13,7 @@ tests must assert the target ACTUALLY RUNS, not just that the return is str.
 """
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import sys
@@ -203,8 +204,14 @@ class TestConditionalEdgeMapCompleteness:
 
     def test_every_router_return_literal_is_registered(self):
         rat = self._rat_mod()
-        with open(rat.__file__, encoding="utf-8") as fh:
-            src = fh.read()
+        # [w93.4] scan scope narrowed from module-wide to the ROUTER FUNCTION:
+        # the module now also hosts the wave-93.4 complaint-class ontology
+        # (derive_complaint_classes/_rem_field_of), whose helpers legitimately
+        # return complaint-class literals ("code", "wall", ...) that are NOT
+        # router destinations. The pin's intent — every literal the ROUTER
+        # returns is a registered conditional-edge destination — is preserved
+        # (and sharpened) by scanning route_after_testing's own body.
+        src = inspect.getsource(rat.route_after_testing)
         ends = self._ends(self._build(), "code_tester")
         rets = set(re.findall(r'return "([a-z_]+)"', src))
         rets |= {"cleanup", "human_approval", "code_writer"}  # helper-rewritten dests

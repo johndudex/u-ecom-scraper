@@ -55,8 +55,34 @@ def _grab(name: str, path: str = SERVER_PATH) -> str:
 
 
 def _probe_single_body() -> str:
+    """The SYNC probe-single route body. [w93.4] Boundary updated for the
+    wave-93.3 D1-server restructure (1744e15): the rung map moved to
+    `_build_probe_method_map` (see _probe_method_map_body) and the async
+    submit/poll routes now sit between this route and /render — the old
+    slice leaked async-lane 429 sites into every count. The original
+    contract (launch hooks on browser rungs only; exhaustion backpressure
+    on exactly the memory-gate + probe-slot 429s) is preserved on the
+    sync body; the async lane's added 429s are asserted separately."""
     src = open(SERVER_PATH, encoding="utf-8").read()
     i = src.index('@app.post("/probe-single")')
+    j = src.index('@app.post("/probe-single/async")')
+    return src[i:j]
+
+
+def _probe_method_map_body() -> str:
+    """[w93.4] The rung wiring home since wave-93.3 D1: all 10 browser rungs
+    (3 playwright + 3 cloak + 3 uc_chrome aliases + uc_residential) carry
+    their launch hooks here; the HTTP-flavoured rungs stay launch-free."""
+    src = open(SERVER_PATH, encoding="utf-8").read()
+    i = src.index("def _build_probe_method_map(")
+    j = src.index('@app.post("/probe-single")')
+    return src[i:j]
+
+
+def _probe_async_body() -> str:
+    """[w93.4] The async submit/poll lane region (wave-93.3 D1)."""
+    src = open(SERVER_PATH, encoding="utf-8").read()
+    i = src.index('@app.post("/probe-single/async")')
     j = src.index('@app.post("/render")')
     return src[i:j]
 
@@ -133,15 +159,24 @@ class TestProbeSingleWiring:
     def test_registry_register_and_release(self):
         body = _probe_single_body()
         assert "_ephemeral_register(call_id" in body, "T33-4 deferral lands here"
-        fin = body[body.rindex("finally:"):]
+        # [w93.4] target the ROUTE's own exit path: the narrowed sync slice
+        # also contains a later helper whose finally deliberately omits the
+        # slot release (it never acquires one — see its inline comment).
+        reg = body.index("_ephemeral_register(call_id")
+        fin = body[body.index("finally:", reg):]
+        cut = fin.find("\n\n\n")
+        fin = fin[:cut] if cut != -1 else fin
         assert "_ephemeral_release(" in fin
         assert "_probe_slot_release()" in fin, "slot must free on EVERY exit path"
 
     def test_launch_hook_on_all_browser_rungs_only(self):
         """10 browser rungs (3 playwright + 3 cloak + 3 uc_chrome aliases +
         wave-91's uc_residential) track their roots; the HTTP-flavoured rungs
-        stay launch-free."""
-        body = _probe_single_body()
+        stay launch-free. [w93.4] The rung wiring lives in
+        _build_probe_method_map since wave-93.3 D1 — counted there; the sync
+        route body itself stays launch-free (hooks ride the method map it
+        consumes)."""
+        body = _probe_method_map_body()
         assert body.count("launch_hook=") == 10
         for line in body.splitlines():
             if "_try_direct_http(" in line or "_try_fingerprint(" in line:
@@ -166,6 +201,15 @@ class TestProbeSingleWiring:
             "memory-gate 429 (C1b) + probe-slot 429 (D2)"
         )
         assert 'error_class="memory_pressure"' in body
+        # [w93.4] wave-93.3 D1 added the async submit/poll lane with its own
+        # 429 backpressure sites (submit-full / memory / slot-busy). Same
+        # exhaustion medicine, new transport — asserted so the lane cannot
+        # silently drop the 429 wiring.
+        async_body = _probe_async_body()
+        assert async_body.count("_backpressure(") >= 3, (
+            "async 429 sites must keep the backpressure wiring"
+        )
+        assert 'error_class="probe_slots_busy"' in async_body
 
     def test_health_reports_probe_slots(self):
         src = open(SERVER_PATH, encoding="utf-8").read()
