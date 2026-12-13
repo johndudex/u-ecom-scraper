@@ -40,7 +40,7 @@ import pytest
 import scraper.views as views
 from agents.tools import browser_http as bh
 from django.conf import settings
-from django.test import TestCase, override_settings
+from django.test import TestCase
 
 FAST_LANE_PORT = 8004
 
@@ -98,15 +98,6 @@ def _fast_body(status: str = "ok", **extra) -> dict:
     return body
 
 
-class TestFastLaneSetting(TestCase):
-    def test_setting_exists_and_defaults_falsy(self):
-        """The DERIVATION is the primary path — the setting exists purely as
-        an ops override, so the default MUST be falsy (no unsafe underscore
-        hostname default: it would DNS-fail on Railway)."""
-        self.assertTrue(hasattr(settings, "BROWSER_SERVICE_HEALTH_URL"))
-        self.assertFalse(settings.BROWSER_SERVICE_HEALTH_URL)
-
-
 class TestDashboardFastLane(TestCase):
     """``_check_browser_service`` — one GET at the fast lane, mapping
     intact, ``loop_status`` surfaced."""
@@ -125,16 +116,6 @@ class TestDashboardFastLane(TestCase):
         get.assert_called_once_with(_expected_fast_url(), timeout=5)
         self.assertEqual(result["status"], "up")
 
-    def test_explicit_override_wins_over_derivation(self):
-        """Ops rollback: pin the setting → the check probes IT verbatim
-        (kill switch back to the legacy :8001 lane, no code change)."""
-        pinned = "http://browser-health-pin.example:9999/health"
-        with override_settings(BROWSER_SERVICE_HEALTH_URL=pinned):
-            with patch.object(
-                views.httpx, "get", return_value=_Resp(200, _fast_body())
-            ) as get:
-                views._check_browser_service()
-        get.assert_called_once_with(pinned, timeout=5)
 
     def test_ok_body_maps_up(self):
         result, _ = self._check_with(_Resp(200, _fast_body("ok")))

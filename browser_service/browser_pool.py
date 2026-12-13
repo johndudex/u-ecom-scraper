@@ -14,15 +14,15 @@ SCRAPER_CDP_PORT = int(os.environ.get("SCRAPER_CDP_PORT", "9223"))
 XVFB_RESOLUTION = os.environ.get("XVFB_RESOLUTION", "1920x1080x24")
 STARTUP_TIMEOUT = int(os.environ.get("STARTUP_TIMEOUT", "45"))
 CHROME_USER_DATA_DIR = "/tmp/chrome-profiles"
-# W6/W9: when set, the Scraper Chrome (9223) is NOT started at boot — the
-# /scrape path launches it on first use (ensure_scraper_chrome). /health
-# treats a deliberately-unstarted Chrome as healthy (scraper_not_required) —
-# without that, lazy + the stricter AND = 503 from boot → the compose
-# healthcheck fails → depends_on service_healthy blocks django/celery from
-# ever starting. Default ON (the persistent Scraper Chrome serves only the
-# deprecated /scrape path; ~250-400MB of idle RSS for nothing); set
-# SCRAPER_CHROME_LAZY=0 via env to restore eager start without a rebuild.
-SCRAPER_CHROME_LAZY = os.environ.get("SCRAPER_CHROME_LAZY", "1") == "1"
+# W6/W9, unconditional since wave-93.5: the Scraper Chrome (9223) is NOT
+# started at boot — the /scrape path launches it on first use
+# (ensure_scraper_chrome). /health treats a deliberately-unstarted Chrome as
+# healthy (scraper_not_required) — without that, lazy + the stricter AND =
+# 503 from boot → the compose healthcheck fails → depends_on service_healthy
+# blocks django/celery from ever starting. (The persistent Scraper Chrome
+# serves only the deprecated /scrape path; ~250-400MB of idle RSS for
+# nothing. The SCRAPER_CHROME_LAZY=0 eager-start env is deleted.)
+SCRAPER_CHROME_LAZY = True  # unconditional; name kept for health-state semantics
 # W9 headless mode — scoped to the MCP Chrome ONLY (the Scraper Chrome is
 # deleted in Phase D of the rework plan; headless+UA polish there is sunk
 # cost — its guards get fixed as part of lazy anyway). Skips Xvfb, appends
@@ -112,16 +112,13 @@ class BrowserPool:
                 "CHROME_HEADLESS=1" if MCP_HEADLESS else "DISPLAY empty",
             )
         self._start_mcp_chrome(errors)
-        if SCRAPER_CHROME_LAZY:
-            # W9: the Scraper Chrome serves only the deprecated /scrape path —
-            # don't pay ~250-400MB of idle RSS at boot; ensure_scraper_chrome()
-            # launches it on first use.
-            logger.info(
-                "SCRAPER_CHROME_LAZY=1 — Scraper Chrome not started at boot "
-                "(launched on first /scrape via ensure_scraper_chrome)"
-            )
-        else:
-            self._start_scraper_chrome(errors)
+        # W9 (unconditional since wave-93.5): the Scraper Chrome serves only
+        # the deprecated /scrape path — don't pay ~250-400MB of idle RSS at
+        # boot; ensure_scraper_chrome() launches it on first use.
+        logger.info(
+            "Scraper Chrome not started at boot (lazy — launched on first "
+            "/scrape via ensure_scraper_chrome)"
+        )
 
         if not errors:
             self._ready = True
@@ -171,7 +168,7 @@ class BrowserPool:
         """``"up" | "down" | "lazy_idle"`` (W6).
 
         Lets /health consumers distinguish a deliberately-unstarted Chrome
-        (SCRAPER_CHROME_LAZY, never launched) from a dead one — the two look
+        (lazy, never launched) from a dead one — the two look
         identical (proc is None) to ``health()``.
         """
         proc = self._scraper_chrome_proc
@@ -185,14 +182,13 @@ class BrowserPool:
         """True while the lazy Scraper Chrome has not yet been launched.
 
         Feeds /health's lazy-aware AND: ``mcp_cdp_alive AND (scraper_cdp_alive
-        OR scraper_not_required())``. False whenever LAZY is off (today's
-        always-started behavior) or the Chrome has been launched at least once
-        (then its CDP liveness is required, as before).
+        OR scraper_not_required())``. False once the Chrome has been launched
+        at least once (then its CDP liveness is required, as before).
         """
-        return bool(SCRAPER_CHROME_LAZY) and self.scraper_chrome_state() == "lazy_idle"
+        return self.scraper_chrome_state() == "lazy_idle"
 
     def scraper_chrome_required(self) -> bool:
-        """The W9 predicate: False while LAZY=1 and never ensured.
+        """The W9 predicate: False while lazy and never ensured.
 
         One predicate drives every consumer — check_cdp_liveness skips the
         scraper leg, the liveness loop never auto-restarts a never-started

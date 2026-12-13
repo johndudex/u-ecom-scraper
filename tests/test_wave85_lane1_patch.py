@@ -35,7 +35,7 @@ Fold dispositions pinned here:
 - #13 candidate FM key best-effort deleted on tester failure/escalation.
 
 RED-FIRST NOTE: written BEFORE the implementation — tasks.py has no
-``_lane1_code_patch_enabled`` / ``_lane1_test_budget``, ``_run_project_only_job``
+``_lane1_test_budget``, ``_run_project_only_job``
 never touches scraper bytes, and ``run_existing_scraper`` takes no
 ``timeout_seconds``/``cli_args`` kwargs. That is the point.
 
@@ -539,26 +539,6 @@ class TestLane1Patch:
         assert block["promoted"] is True
         assert block["scraper_md5_after"] == _md5(prod)
 
-    def test_lane1_code_patch_off_inert(self, monkeypatch, tmp_path):
-        """Kill switch: LANE1_CODE_PATCH=0 → lane 1 byte-identical to today:
-        no patch, no candidate/restore/report keys, no Step rows, the
-        production md5 untouched, and NO wave85_patch key in the decision."""
-        from scraper import models
-
-        job, prior, fm = self._setup(monkeypatch)
-        monkeypatch.setenv("LANE1_CODE_PATCH", "0")
-        calls = _run_lane1(monkeypatch, tmp_path, job, (FRESH_ROWS, 2, None))
-        job.refresh_from_db()
-
-        assert calls == []
-        assert job.status == models.ScrapeJob.STATUS_COMPLETED
-        assert fm.files[PROD_KEY] == SCRAPER_SOURCE, "md5 untouched"
-        assert not any(".w85" in k for k in fm.writes), "no wave-85 artifacts"
-        assert _step(job) is None, "no Step rows under the kill switch"
-        assert "wave85_patch" not in _decision(fm), (
-            "the decision block is byte-identical to today's under off"
-        )
-        assert models.ScrapeJob.objects.filter(parent_job=job).count() == 0
 
     def test_budget_seconds_honored(self, monkeypatch, tmp_path):
         """Fold #11: the bounded wall is LANE1_TEST_BUDGET_SECONDS (when no

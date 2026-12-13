@@ -112,10 +112,6 @@ class TestDistillationFieldsLine:
 
 
 class TestGuidanceGating:
-    def test_guidance_off_when_kill_switch(self, monkeypatch):
-        monkeypatch.setenv("FIELD_MAPPING_ENABLED", "0")
-        st = _state(field_notes={"title": "include brand"})
-        assert _field_guidance_section(st) == ""
 
     def test_guidance_on_by_default(self, monkeypatch):
         monkeypatch.delenv("FIELD_MAPPING_ENABLED", raising=False)

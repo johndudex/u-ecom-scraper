@@ -409,36 +409,18 @@ class TestInfraAbort:
         )
         assert result.get("probe_failed") is not True
 
-    def test_env_zero_disables_abort(self, monkeypatch):
-        """SCRAPER_PROBE_INFRA_ABORT_N=0 = legacy walk: all 16 rungs burn,
-        verdict unchanged (probe_failed) — and the all-infra census renders
-        the honest INFRA tail."""
-        monkeypatch.setenv(ABORT_ENV, "0")
-        monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
-        monkeypatch.setattr(pt.httpx, "post", _exc_post(_infra_exc("504")))
-        monkeypatch.setattr(pt, "_verify_captcha_free", _no_captcha)
-
-        result = pt.run_probe_with_captcha_check(f"https://{_domain()}/p/x", job_id=0)
-
-        assert result.get("probe_failed") is True
-        assert len(result.get("methods_tried", [])) == 16, (
-            "RED: 0 did not disable the abort — the legacy full walk must "
-            "still run with the kill switch on"
-        )
-        # the natural tail of an all-infra census is the OUTAGE vocabulary
-        assert result["error"].startswith("[PROBE-FAILED 0/16 browser_unavailable]")
-
-    def test_env_threshold_respected(self, monkeypatch):
-        """The env reads at call time: N=1 aborts on the FIRST infra rung."""
-        monkeypatch.setenv(ABORT_ENV, "1")
+    def test_abort_fires_at_the_constant_four(self, monkeypatch):
+        """[wave-93.5] The env reader is gone — INFRA_ABORT_N is the constant
+        4: an all-infra walk aborts after EXACTLY 4 rungs with the honest
+        INFRA tail (never the 16-rung burn)."""
         monkeypatch.setattr(pt.httpx, "post", _exc_post(_infra_exc("refused")))
         monkeypatch.setattr(pt, "_verify_captcha_free", _no_captcha)
 
         result = pt.run_probe_with_captcha_check(f"https://{_domain()}/p/x", job_id=0)
 
-        assert len(result.get("methods_tried", [])) == 1, (
-            "RED: SCRAPER_PROBE_INFRA_ABORT_N=1 did not abort at the first "
-            "infra rung — the env must read at call time"
+        assert len(result.get("methods_tried", [])) == 4, (
+            "the abort must fire at the INFRA_ABORT_N constant (4), "
+            f"got {result.get('methods_tried')}"
         )
         assert result.get("probe_failed") is True
 
@@ -594,16 +576,24 @@ class TestHonestVocabulary:
 
     def test_all_akamai_arm_stays(self, monkeypatch):
         """[§3.5d] The all-akamai arm is a measured claim and stays
-        byte-identical: every rung akamai-flagged, every bypass killed by the
-        service (abort disabled via N=0)."""
-        monkeypatch.setenv(ABORT_ENV, "0")
-        monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
+        byte-identical: every rung akamai-flagged, every bypass refused by
+        the service at SITE class (403 — a non-infra raise keeps the
+        streak-reset discipline, so the full 16-rung walk reaches the
+        all-akamai tail)."""
+
+        def _site_refusal():
+            return httpx.HTTPStatusError(
+                "403 refused (fake)",
+                request=SimpleNamespace(url="http://bs/probe-single"),
+                response=SimpleNamespace(status_code=403, headers={}),
+            )
+
         monkeypatch.setattr(
             pt.httpx,
             "post",
             _scripted_post(
                 lambda payload: (
-                    _infra_exc("refused")
+                    _site_refusal()
                     if _is_bypass_post(payload)
                     else _fail_403(akamai=True)
                 )

@@ -179,7 +179,7 @@ u-ecom-scraper/
 │   └── config/                   # Django settings, Celery config, URLs
 ├── browser_service/             # Browser automation (FastAPI + Chrome)
 │   ├── Dockerfile                # Chrome + Xvfb + SeleniumBase + Playwright
-│   ├── server.py                 # /probe, /scrape, /health endpoints
+│   ├── server.py                 # /probe, /scrape (STAGED FOR REMOVAL), /health endpoints
 │   ├── browser_pool.py           # Chrome lifecycle management
 │   ├── probe.py                  # 7-step auto-escalating page probe
 │   └── scraper_runner.py         # Run browser scrapers as subprocesses

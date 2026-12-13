@@ -173,7 +173,6 @@ class TestServiceLadder:
         monkeypatch.setattr(mod, "active_escalation_steps", lambda: steps)
         monkeypatch.setattr(mod, "_proxy_tier_configured", lambda tier: True)
         monkeypatch.setattr(mod, "detect_country", lambda url: None)
-        monkeypatch.setattr(mod, "fingerprint_step_enabled", lambda: False)
         monkeypatch.setattr(
             mod, "_dispatch_step",
             # [wave-33 T33-4 migration] run_probe plumbs launch_hook/should_stop

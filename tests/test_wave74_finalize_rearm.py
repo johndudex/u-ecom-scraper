@@ -404,16 +404,6 @@ class TestRearmRefuses:
         assert job.status == ScrapeJob.STATUS_FAILED
         assert "skip_test_rows_fail_bar" in _admissions(job)
 
-    def test_kill_switch_disables_rearm(self, monkeypatch, tmp_path):
-        job, _writes, _payloads, tl, _final_key = _flagship_world(
-            monkeypatch, tmp_path)
-        monkeypatch.setenv("FINALIZE_REARM_ENABLED", "0")
-        calls = _mock_rerun(monkeypatch, tmp_path, rows=_good_rows(3),
-                            when=tl["rerun"])
-        _finalize(job)
-        assert calls == []
-        assert job.status == ScrapeJob.STATUS_FAILED
-        assert "skip_disabled" in _admissions(job)
 
     def test_rerun_exception_keeps_todays_stamp(self, monkeypatch, tmp_path):
         # incl. the bare state["site_slug"] read at run_execution.py:1462 —

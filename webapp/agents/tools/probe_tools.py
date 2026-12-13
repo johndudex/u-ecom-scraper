@@ -20,8 +20,6 @@ from urllib.parse import urlparse
 import httpx
 from langchain_core.tools import tool
 
-from src.uc_relay import uc_transport_enabled
-
 from .browser_http import throttle_retry_after
 
 logger = logging.getLogger(__name__)
@@ -48,9 +46,7 @@ CACHE_EXPIRY_HOURS = 4
 # identity failed). It is NOT a restore of the removed uc_chrome_* rungs: new
 # name, new auth mechanism (the src/uc_relay.py local auth relay — every
 # in-browser auth path is dead on Chrome 158), new position. Server-side the
-# rung is tier-guarded (residential creds) and kill-switched via
-# SCRAPER_UC_TRANSPORT; the django-side _walk filter below keeps a
-# kill-switched rollback ladder-identical.
+# rung is tier-guarded (residential creds).
 ESCALATION_STEPS = [
     # HTTP-flavoured (curl_cffi fingerprint = browser TLS, no JS)
     ("direct_http", "none"),
@@ -441,36 +437,14 @@ def probe_single_rung(
         }
 
 
-def _ladder_restart_enabled() -> bool:
-    """[wave-71 W3] Cached-rung ladder restart — DEFAULT-ON.
-
-    The idiom asymmetry with the route_after_testing leniency gates (which
-    are default-OFF allow-sets) is deliberate: this recovers measurements
-    the ProbeCache SUPPRESSED (a failed cached rung used to leave the
-    skipped cheap prefix unmeasured → ALL-FAIL for a site a 2-second HTTP
-    GET would pass), it does not relax any gate.
-    """
-    import os
-
-    return str(os.environ.get("SCRAPER_PROBE_LADDER_RESTART", "1")).strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
 # ── [wave-96 B3] infra fail-fast in the ladder ────────────────────────────
 # The Dec-2026 wedge: browser_service wedged and every /probe-single POST
 # answered 504 (executor deadline) or transport-refused — but the ladder kept
 # walking all 16 rungs × 2 passes ≈ 50 min per job into a dead service. At
 # INFRA_ABORT_N consecutive infra-class rung failures the walk aborts early
 # (4 × ~120-190s client deadlines ≈ 8-13 min vs the ~50 min full burn) with
-# the honest outage verdict (wave-96 B4). ``SCRAPER_PROBE_INFRA_ABORT_N=0``
-# disables the abort (legacy full walk). Read at call time so the kill switch
-# flips without a redeploy.
-INFRA_ABORT_ENV = "SCRAPER_PROBE_INFRA_ABORT_N"
-INFRA_ABORT_DEFAULT = 4
+# the honest outage verdict (wave-96 B4).
+INFRA_ABORT_N = 4
 
 
 class _InfraAbort(Exception):
@@ -478,20 +452,6 @@ class _InfraAbort(Exception):
     failures; the ladder wrapper (_walk) catches it and jumps to the all-fail
     tail with the outage-shaped census (wave-96 B4). Never escapes
     run_probe_with_captcha_check."""
-
-
-def _infra_abort_n() -> int:
-    """Consecutive-infra-abort threshold: env ``SCRAPER_PROBE_INFRA_ABORT_N``
-    (default 4; 0 = disabled = legacy walk). Tolerant read at call time:
-    unset/empty/malformed → default, negative → 0 (same off-shape)."""
-    raw = (os.environ.get(INFRA_ABORT_ENV) or "").strip()
-    if not raw:
-        return INFRA_ABORT_DEFAULT
-    try:
-        value = int(raw)
-    except ValueError:
-        return INFRA_ABORT_DEFAULT
-    return value if value >= 0 else 0
 
 
 def _is_infra_exception(exc: BaseException) -> bool:
@@ -577,64 +537,39 @@ def _rung_exc_lines(
 # ═══════════════════════════════════════════════════════════════════════════
 # [wave-93.3 D1] async rung submit+poll + bounded gateway retry (worker side)
 # ═══════════════════════════════════════════════════════════════════════════
-# The Dec-2026 gateway cut: an idle browser_service gateway killed any single
-# HTTP request that outlived ~60s — every 90s/300s probe rung's POST died
-# with a 504 BEFORE the probe finished, and the ladder read the cut as a rung
-# failure. Two worker-side repairs, both behind call-time envs (flip without
-# a redeploy; both default-OFF = byte-identical legacy):
-#
-# - bounded gateway retry (``SCRAPER_PROBE_GW_RETRY_N``): a sync POST cut by
-#   502/504 (pre-payload) is retried N times INSIDE the same client deadline
-#   — the rung verdict still lands when the probe is shorter than the wall;
-#   uc (300s payload) is excluded (its cut is expected, a retry cannot save
-#   it) and ``httpx.TimeoutException`` is NEVER retried (a client-deadline
-#   cut is a real measurement of the wall);
-# - async lane (``SCRAPER_PROBE_ASYNC``): eligible rungs (payload timeout
-#   >= ``SCRAPER_PROBE_ASYNC_MIN_TIMEOUT_S``, default 55) submit
-#   ``POST /probe-single/async`` (committed 202 + poll_id) and poll
-#   ``GET /probe-single/poll/{id}`` — short requests, nothing long-lived for
-#   the gateway to cut. Terminal poll responses REPLAY the original status
-#   code (B1), so ``raise_for_status() + json()`` — and therefore the
-#   downstream infra/site classification — is byte-identical to the sync
-#   path. Submit 404/501 latches the process to the legacy sync path
-#   (nothing was launched server-side on those statuses — safe); 429
-#   re-raises AS-IS so the outer 429-park precedence wins unchanged;
-#   transport/timeout on the submit NEVER re-POSTs (double-launch guard —
-#   the server TTL reaper cleans orphans).
+# The async probe lane (wave-93.3): eligible rungs (payload timeout
+# >= ``SCRAPER_PROBE_ASYNC_MIN_TIMEOUT_S``, default 55) submit
+# ``POST /probe-single/async`` (committed 202 + poll_id) and poll
+# ``GET /probe-single/poll/{id}`` — short requests, nothing long-lived for
+# the gateway to cut (the Dec-2026 gateway killed any single HTTP request
+# that outlived ~60s, so every 90s/300s sync rung POST died with a 504
+# BEFORE the probe finished). Terminal poll responses REPLAY the original
+# status code (B1), so ``raise_for_status() + json()`` — and therefore the
+# downstream infra/site classification — is byte-identical to the sync
+# path. Submit 404 latches the process to the legacy sync path (nothing
+# was launched server-side — safe runtime fallback when the route is
+# absent mid-deploy); 429 re-raises AS-IS so the outer 429-park precedence
+# wins unchanged; transport/timeout on the submit NEVER re-POSTs
+# (double-launch guard — the server TTL reaper cleans orphans).
 #
 # All rung-side census/infra accounting stays in _try_single_step's untouched
 # outer code: these helpers raise exactly like the inline
 # post/raise_for_status/json they replaced and append NOTHING to
 # methods_tried/rung_outcomes — one census line, one methods_tried entry,
-# ONE infra bump per rung regardless of retries or polls (R13 #15).
+# ONE infra bump per rung regardless of polls (R13 #15).
 
-PROBE_ASYNC_ENV = "SCRAPER_PROBE_ASYNC"
-_ASYNC_ON_VOCAB = {"1", "true", "yes", "on"}
 PROBE_ASYNC_MIN_TIMEOUT_ENV = "SCRAPER_PROBE_ASYNC_MIN_TIMEOUT_S"
 _ASYNC_MIN_TIMEOUT_DEFAULT_S = 55.0
 PROBE_ASYNC_POLL_INTERVAL_ENV = "SCRAPER_PROBE_ASYNC_POLL_INTERVAL_S"
 _ASYNC_POLL_INTERVAL_DEFAULT_S = 3.0
 PROBE_ASYNC_POLL_TOLERANCE_ENV = "SCRAPER_PROBE_ASYNC_POLL_TOLERANCE"
 _ASYNC_POLL_TOLERANCE_DEFAULT = 3
-PROBE_GW_RETRY_ENV = "SCRAPER_PROBE_GW_RETRY_N"
-_GW_RETRY_DEFAULT = 0
-PROBE_GW_RETRY_BACKOFF_ENV = "SCRAPER_PROBE_GW_RETRY_BACKOFF_S"
-_GW_RETRY_BACKOFF_DEFAULT_S = 15.0
-PROBE_GW_RETRY_MAX_PAYLOAD_ENV = "SCRAPER_PROBE_GW_RETRY_MAX_PAYLOAD_S"
-_GW_RETRY_MAX_PAYLOAD_DEFAULT_S = 120.0
 
 # [D1] process-global latch: once the service answers an async submit with
-# 404/501 (route absent / async accept off), every later rung in THIS
-# process goes straight to the legacy sync POST (per-process until a worker
-# restart — harmless; the runbook flip-order hazard is exactly this).
+# 404 (route absent — old browser_service image mid-deploy), every later
+# rung in THIS process goes straight to the legacy sync POST (per-process
+# until a worker restart — harmless).
 _ASYNC_UNAVAILABLE = False
-
-
-def _probe_async_enabled() -> bool:
-    """``SCRAPER_PROBE_ASYNC`` on-vocabulary read at call time (default
-    off = byte-identical legacy walk)."""
-    raw = (os.environ.get(PROBE_ASYNC_ENV) or "").strip().lower()
-    return raw in _ASYNC_ON_VOCAB
 
 
 def _async_min_timeout() -> float:
@@ -679,46 +614,6 @@ def _async_poll_tolerance() -> int:
     return val if val >= 0 else _ASYNC_POLL_TOLERANCE_DEFAULT
 
 
-def _gw_retry_n() -> int:
-    """Gateway-cut retry count for the sync rung POST (default 0 = off =
-    byte-identical legacy single POST). Tolerant read at call time;
-    unset/empty/malformed/non-positive → 0."""
-    raw = (os.environ.get(PROBE_GW_RETRY_ENV) or "").strip()
-    if not raw:
-        return _GW_RETRY_DEFAULT
-    try:
-        val = int(raw)
-    except ValueError:
-        return _GW_RETRY_DEFAULT
-    return val if val > 0 else 0
-
-
-def _gw_retry_backoff_s() -> float:
-    """Sleep between gateway retries (default 15). Tolerant read at call
-    time; capped by the remaining client deadline AT USE."""
-    raw = (os.environ.get(PROBE_GW_RETRY_BACKOFF_ENV) or "").strip()
-    if not raw:
-        return _GW_RETRY_BACKOFF_DEFAULT_S
-    try:
-        val = float(raw)
-    except ValueError:
-        return _GW_RETRY_BACKOFF_DEFAULT_S
-    return val if val >= 0 else _GW_RETRY_BACKOFF_DEFAULT_S
-
-
-def _gw_retry_max_payload_s() -> float:
-    """Payload-timeout ceiling for retry qualification (default 120 — the
-    uc rung's 300s payload is excluded). Tolerant read at call time."""
-    raw = (os.environ.get(PROBE_GW_RETRY_MAX_PAYLOAD_ENV) or "").strip()
-    if not raw:
-        return _GW_RETRY_MAX_PAYLOAD_DEFAULT_S
-    try:
-        val = float(raw)
-    except ValueError:
-        return _GW_RETRY_MAX_PAYLOAD_DEFAULT_S
-    return val if val > 0 else _GW_RETRY_MAX_PAYLOAD_DEFAULT_S
-
-
 def _probe_json_or(resp, default):
     """``resp.json()`` or ``default`` — poll/submit bodies are advisory
     except where pinned; a malformed body must not mask the status."""
@@ -742,7 +637,7 @@ def _probe_poll_wait_s(hint) -> float:
     return min(10.0, max(1.0, wait))
 
 
-def _probe_rung_sync_retrying(
+def _probe_rung_sync(
     probe_payload: dict,
     payload_timeout: float,
     client_timeout: float,
@@ -750,75 +645,16 @@ def _probe_rung_sync_retrying(
     step_name: str,
     log=None,
 ) -> dict:
-    """The legacy sync rung POST with a bounded gateway-cut retry.
-
-    EXACTLY the inline ``httpx.post(url, json=, timeout=)/raise_for_status()
-    /json()`` the rung block used before wave-93.3 — same url, same payload,
-    same client timeout on the first attempt (with ``GW_RETRY_N=0`` there is
-    EXACTLY ONE ``httpx.post`` and zero behavioral difference) — plus up to
-    ``SCRAPER_PROBE_GW_RETRY_N`` retries when the SERVICE's gateway cut the
-    request pre-payload:
-
-    - ``HTTPStatusError`` with status in (502, 504) AND
-      ``payload_timeout <= SCRAPER_PROBE_GW_RETRY_MAX_PAYLOAD_S`` (default
-      120 — uc's 300s payload is excluded: its gateway cut is the expected
-      shape, a retry cannot save it);
-    - pre-response ``TransportError`` (``exc.response is None`` — connect
-      refused / reset before any bytes; a mid-body ReadError WITH a response
-      object does not retry);
-    - NEVER ``httpx.TimeoutException`` — re-raised immediately.
-
-    Backoff = ``SCRAPER_PROBE_GW_RETRY_BACKOFF_S`` capped by the remaining
-    client deadline; each retry's own httpx timeout is capped the same way,
-    so the overall budget never grows. Raises the LAST exception on
-    exhaustion (one infra classification downstream); appends NOTHING to the
-    rung census (the outer untouched code does that exactly once per rung).
-    """
+    """The legacy sync rung POST — EXACTLY the inline
+    ``httpx.post(url, json=, timeout=)/raise_for_status()/json()`` the rung
+    block used before wave-93.3: same url, same payload, same client
+    timeout. Raises exactly like it (HTTPStatusError for non-2xx, the
+    parsed JSON dict for 2xx); appends NOTHING to the rung census (the
+    outer untouched code does that exactly once per rung)."""
     post_url = f"{service_url}/probe-single"
-    retries = _gw_retry_n()
-    deadline = time.monotonic() + client_timeout
-    attempt = 0
-    while True:
-        if attempt == 0:
-            # byte-identical legacy first attempt: the full client timeout.
-            attempt_timeout = client_timeout
-        else:
-            remaining = deadline - time.monotonic()
-            attempt_timeout = min(client_timeout, remaining)
-            if attempt_timeout <= 0:
-                raise httpx.ReadTimeout(
-                    f"gateway retry budget exhausted for {step_name} "
-                    f"({client_timeout}s client deadline)"
-                )
-        last_exc: BaseException | None = None
-        try:
-            resp = httpx.post(post_url, json=probe_payload, timeout=attempt_timeout)
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.TimeoutException:
-            # a client-deadline cut is a real measurement of the wall —
-            # a retry cannot save it (and would burn the whole budget).
-            raise
-        except httpx.HTTPStatusError as exc:
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            qualifies = status in (502, 504) and (
-                payload_timeout <= _gw_retry_max_payload_s()
-            )
-            if not qualifies or attempt >= retries:
-                raise
-            last_exc = exc
-        except httpx.TransportError as exc:
-            if getattr(exc, "response", None) is not None or attempt >= retries:
-                raise
-            last_exc = exc
-        attempt += 1
-        backoff = min(_gw_retry_backoff_s(), max(0.0, deadline - time.monotonic()))
-        if log is not None:
-            log(
-                f"{step_name} gateway {_rung_exc_status(last_exc)} — "
-                f"retry {attempt}/{retries} in {backoff:.0f}s"
-            )
-        time.sleep(backoff)
+    resp = httpx.post(post_url, json=probe_payload, timeout=client_timeout)
+    resp.raise_for_status()
+    return resp.json()
 
 
 def _probe_rung_async(
@@ -835,7 +671,7 @@ def _probe_rung_async(
       - 202 → the launch is COMMITTED — poll loop until
         ``start + client_deadline - 15`` (poll GET client timeout 15;
         interval = the server's ``poll_after_s`` clamped to [1, 10]);
-      - 404/501 → nothing was launched server-side: latch
+      - 404 → nothing was launched server-side: latch
         ``_ASYNC_UNAVAILABLE`` (process-global) and take THIS rung (and
         every later one) via the legacy sync POST;
       - 429 → re-raised AS-IS (the outer 429-park precedence wins);
@@ -853,7 +689,7 @@ def _probe_rung_async(
     """
     global _ASYNC_UNAVAILABLE
     if _ASYNC_UNAVAILABLE:
-        return _probe_rung_sync_retrying(
+        return _probe_rung_sync(
             probe_payload, payload_timeout, client_timeout, service_url, step_name,
             log=log,
         )
@@ -862,7 +698,7 @@ def _probe_rung_async(
     )
     if resp.status_code in (404, 501):
         _ASYNC_UNAVAILABLE = True
-        return _probe_rung_sync_retrying(
+        return _probe_rung_sync(
             probe_payload, payload_timeout, client_timeout, service_url, step_name,
             log=log,
         )
@@ -920,18 +756,18 @@ def _probe_exchange(
 ) -> dict:
     """The rung POST, async-first (shared by ladder rungs AND the Akamai
     bypass — both are browser-or-http rungs inside the same walk): a payload
-    whose timeout reaches the async floor (``SCRAPER_PROBE_ASYNC_MIN_TIMEOUT_S``)
-    submits to the async lane and polls when ``SCRAPER_PROBE_ASYNC`` is on;
-    everything else — and every rung once the lane has been rejected — takes
-    the bounded-retry sync POST. Raises exactly like the inline
+    whose timeout reaches the async floor
+    (``SCRAPER_PROBE_ASYNC_MIN_TIMEOUT_S``) submits to the async lane and
+    polls; everything else — and every rung once the lane has been
+    rejected — takes the plain sync POST. Raises exactly like the inline
     post/raise_for_status/json this replaced (HTTPStatusError for non-2xx,
     the parsed JSON dict for 2xx)."""
-    if _probe_async_enabled() and payload_timeout >= _async_min_timeout():
+    if payload_timeout >= _async_min_timeout():
         return _probe_rung_async(
             probe_payload, payload_timeout, client_timeout, service_url, step_name,
             log=log,
         )
-    return _probe_rung_sync_retrying(
+    return _probe_rung_sync(
         probe_payload, payload_timeout, client_timeout, service_url, step_name,
         log=log,
     )
@@ -1361,8 +1197,7 @@ def run_probe_with_captcha_check(
                         # park above stays first and never bumps.
                         if _is_infra_exception(ak_exc):
                             infra_streak += 1
-                            _abort_n = _infra_abort_n()
-                            if _abort_n and infra_streak >= _abort_n:
+                            if infra_streak >= INFRA_ABORT_N:
                                 raise _InfraAbort(
                                     f"{infra_streak} consecutive infra-class "
                                     f"rung failures (last: {_bypass_method})"
@@ -1448,13 +1283,12 @@ def run_probe_with_captcha_check(
             # [wave-96 B3] classify the rung exception: a 504-deadline /
             # transport-class failure is the SERVICE being unavailable, not
             # the site refusing — count consecutive infra rungs and abort the
-            # walk at SCRAPER_PROBE_INFRA_ABORT_N (0 = disabled). Any other
-            # exception class resets the streak. The 429 park above stays
-            # first and parks without bumping.
+            # walk at INFRA_ABORT_N. Any other exception class resets the
+            # streak. The 429 park above stays first and parks without
+            # bumping.
             if _is_infra_exception(exc):
                 infra_streak += 1
-                _abort_n = _infra_abort_n()
-                if _abort_n and infra_streak >= _abort_n:
+                if infra_streak >= INFRA_ABORT_N:
                     raise _InfraAbort(
                         f"{infra_streak} consecutive infra-class rung "
                         f"failures (last: {step_name})"
@@ -1475,15 +1309,6 @@ def run_probe_with_captcha_check(
         nonlocal phase1, phase2_type, attempts, infra_abort
         for i in range(start, stop):
             step_name, proxy_tier = ESCALATION_STEPS[i]
-
-            # [wave-91 F5] kill-switch parity: with SCRAPER_UC_TRANSPORT=0 the
-            # django-side walk never SENDS the uc rung. Unlike the fingerprint
-            # rungs (which run unconditionally django-side), the uc rung
-            # launches a full browser — the rollback must be ladder-identical.
-            # Skipped BEFORE the attempts budget and the methods_tried census
-            # so a switch-off walk is byte-identical to the pre-wave ladder.
-            if step_name.startswith("uc_") and not uc_transport_enabled():
-                continue
 
             # In phase 2, skip methods of same type as method_1
             if not phase1 and _classify_method(step_name) == phase2_type:
@@ -1552,7 +1377,6 @@ def run_probe_with_captcha_check(
             and not_found_status == 0
             and throttle_wait is None
             and not infra_abort
-            and _ladder_restart_enabled()
         ):
             _cached_rung = ESCALATION_STEPS[skip_to][0]
             logger.warning(
@@ -1593,8 +1417,7 @@ def run_probe_with_captcha_check(
     #               cache stores the FINAL winner, so the next walk skips
     #               straight to the uc identity.
     # Bounded: ONE extra rung, the shared max_steps budget, no spend after a
-    # terminal 404/410 or a 429 park, and the SCRAPER_UC_TRANSPORT kill
-    # switch keeps the rollback ladder-identical. A non-flip-eligible domain
+    # terminal 404/410 or a 429 park. A non-flip-eligible domain
     # (flip_eligible False) never reaches this gate — byte-identical walk.
     if (
         flip_eligible
@@ -1603,7 +1426,6 @@ def run_probe_with_captcha_check(
         and not_found_status == 0
         and throttle_wait is None
         and not infra_abort
-        and uc_transport_enabled()
         and (max_steps is None or attempts < max_steps)
     ):
         logger.info(
@@ -1780,7 +1602,7 @@ def run_probe_with_captcha_check(
     # [wave-96 B4] …and the message reads the census too, with TWO honest
     # shapes (plan §3.5d):
     #   INFRA  — every rung error-class (the abort case, or a natural tail
-    #            where infra rungs >= SCRAPER_PROBE_INFRA_ABORT_N): the
+    #            where infra rungs >= INFRA_ABORT_N (4)): the
     #            service was unavailable, and the literal carries an EXISTING
     #            site_history._OUTAGE_TOKENS member ("browser service
     #            unavailable") so row_is_block demotes outage rows to
@@ -1794,12 +1616,11 @@ def run_probe_with_captcha_check(
     # FUTURE rows carrying the INFRA literal flip from Class-B block-evidence
     # to demoted NOT-evidence.
     _census = ", ".join(rung_outcomes) or "no rungs completed"
-    _abort_n = _infra_abort_n()
     _error_rungs = sum(1 for _o in rung_outcomes if _o.endswith(" error"))
     _infra_outage = bool(infra_abort) or (
         bool(rung_outcomes)
         and _error_rungs == len(rung_outcomes)
-        and _error_rungs >= _abort_n
+        and _error_rungs >= INFRA_ABORT_N
     )
     if not captcha_info and (akamai_count == 0 or infra_abort):
         _log_probe_step(

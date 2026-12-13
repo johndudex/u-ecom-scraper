@@ -472,8 +472,6 @@ class TestFieldMappingCache:
 
         from src import field_mapping as fm
 
-        monkeypatch.setenv("FIELD_MAPPING_ENABLED", "1")
-
         chips = ["price", "img_url"]
         want_hash = fm.content_hash_for(chips, "product")
         cached_blob = {

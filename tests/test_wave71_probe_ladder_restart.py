@@ -44,7 +44,6 @@ import pytest  # noqa: E402
 
 probe_tools = importlib.import_module("agents.tools.probe_tools")  # noqa: E402
 
-ENV = "SCRAPER_PROBE_LADDER_RESTART"
 URL = "https://storm.example.com/"
 CACHED_METHOD = "playwright_residential"  # an EXPENSIVE browser rung
 
@@ -81,7 +80,6 @@ def ladder_env(monkeypatch):
         "_verify_captcha_free",
         lambda data: {"captcha_detected": False, "confidence": 1.0},
     )
-    monkeypatch.delenv(ENV, raising=False)
     return None
 
 
@@ -140,23 +138,8 @@ class TestLadderRestart:
             f"cached rung retried: {calls}"
         )
 
-    def test_restart_is_default_on(self, ladder_env, monkeypatch):
-        assert probe_tools._ladder_restart_enabled() is True
 
-    @pytest.mark.parametrize("val", ("0", "false", "no", "off"))
-    def test_deny_set_disables(self, ladder_env, monkeypatch, val):
-        monkeypatch.setenv(ENV, val)
-        assert probe_tools._ladder_restart_enabled() is False
 
-    def test_kill_switch_restores_all_fail(self, ladder_env, monkeypatch):
-        monkeypatch.setenv(ENV, "0")
-        _cache_hit(monkeypatch)
-        calls = _fake_post(monkeypatch, {"direct_http": _ok()})
-        result = probe_tools.run_probe_with_captcha_check(URL, job_id=0)
-        assert "direct_http" not in calls, (
-            "kill switch must restore today's byte-identical skip semantics"
-        )
-        assert result.get("success") is False
 
 
 class TestSkipContractUnchanged:

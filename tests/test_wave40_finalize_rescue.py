@@ -337,30 +337,6 @@ def test_promotion_publishes_a_compiling_draft(monkeypatch, tmp_path):
     assert (tmp_path / "scrapers" / slug / "scraper.py").read_text() == source
 
 
-def test_kill_switch_disables_the_finalize_rescue(monkeypatch, tmp_path):
-    """REAL_ITEMS_RESCUE_ENABLED=0 kills the whole chokepoint, not just the
-    evidence helper — a switch-off job keeps its honest FAILED."""
-    from django.conf import settings
-    from django.utils import timezone
-
-    monkeypatch.setenv("REAL_ITEMS_RESCUE_ENABLED", "0")
-    job = ScrapeJob.objects.create(
-        url="https://www.sephora.cz/", status=ScrapeJob.STATUS_RUNNING,
-        started_at=timezone.now() - timezone.timedelta(hours=2))
-    key = "scrapers/sephora-cz/output_2026-09-20_235455_000001_99.json"
-    _fm(monkeypatch, [key], {key: json.dumps(
-        {"products": [{"title": f"p{i}", "price": "9",
-                       "url": f"https://x/p/{i}"} for i in range(19)]})})
-    monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
-    _freeze_state(monkeypatch, {
-        "execution_status": "FAILED", "product_count": 0,
-        "last_tested_draft_fp": "abc", "input_mode": "navigation",
-        "error_message": "noop draft twice"})
-    tasks._finalize_job(job)
-    job.refresh_from_db()
-    assert job.status == ScrapeJob.STATUS_FAILED
-    assert job.product_count == 0
-    assert job.output_file == ""
 
 
 def test_rescue_never_clobbers_a_productive_run(monkeypatch, tmp_path):

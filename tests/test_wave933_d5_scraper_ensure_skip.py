@@ -6,10 +6,12 @@ so ``_run_scrape_guarded``'s unconditional ``browser_pool.ensure_scraper_chrome(
 is pure waste for them — and worse, after every uc run it re-promoted a
 ~250-400MB idle Scraper-Chrome floor that nothing on the box needed.
 
-The guard: when the run's env_overrides name a self-launching flavor AND the
-call-time env knob ``SCRAPER_ENSURE_SKIP_STEALTH`` is enabled (default), skip
-the ensure; anything else (plain / non-stealth overrides / kill switch) keeps
-the legacy always-ensure behavior byte-identically.
+The guard: when the run's env_overrides name a self-launching flavor, skip
+the ensure; anything else (plain / non-stealth overrides) keeps
+the legacy always-ensure behavior byte-identically. (The call-time env knob
+``SCRAPER_ENSURE_SKIP_STEALTH`` was removed in wave-93.5 — the skip is
+unconditional; the dead-switch pin below proves no env value restores the
+always-ensure behavior.)
 
 Pure-python: the guarded runner is executed from source (fastapi import
 stubbed) — grab-and-exec harness copied from tests/test_f1_orphan_killer.py.
@@ -180,27 +182,21 @@ class TestLegacyPathsKeepEnsure:
         assert out["returncode"] == 0
 
 
-# ── 5. kill switch restores legacy ──────────────────────────────────────────
+# ── 5. the skip is UNCONDITIONAL (wave-93.5 removed the knob) ───────────────
 
 
-class TestKillSwitch:
-    @pytest.mark.parametrize("off_value", ["0", "false", "no", "off", "FALSE", " Off "])
-    def test_off_vocabulary_restores_always_ensure(self, monkeypatch, off_value):
-        _out, pool, runner_calls, _ns = _run_guard(
-            monkeypatch, env_overrides={"STEALTH_BROWSER": "uc"}, env_knob=off_value
-        )
-        assert len(pool.calls) == 1, (
-            f"SCRAPER_ENSURE_SKIP_STEALTH={off_value!r} must restore the "
-            "legacy always-ensure behavior"
-        )
-        assert len(runner_calls) == 1
-
-    def test_on_vocabulary_and_unset_keep_the_skip(self, monkeypatch):
-        for knob in (None, "1", "true", "yes", ""):
+class TestSkipUnconditional:
+    def test_no_env_value_changes_the_skip(self, monkeypatch):
+        """[wave-93.5] dead-switch regression: the SCRAPER_ENSURE_SKIP_STEALTH
+        read is deleted — every vocabulary (including the old kill values)
+        keeps the skip for self-launching flavors."""
+        for knob in (None, "0", "1", "true", "false", "no", "off", "FALSE", " Off "):
             _out, pool, _runner_calls, _ns = _run_guard(
                 monkeypatch, env_overrides={"STEALTH_BROWSER": "uc"}, env_knob=knob
             )
-            assert pool.calls == [], f"knob={knob!r} must keep the ensure skip"
+            assert pool.calls == [], (
+                f"knob={knob!r} must keep the ensure skip (the switch is gone)"
+            )
 
 
 # ── 6. ensure-failure short-circuit stays legacy-only ───────────────────────
@@ -301,20 +297,11 @@ class TestDequeMaxlenSourcePin:
         assert "_NAV_OUTCOMES: deque = deque(maxlen=4096)" in src
         assert "_NAV_RESOURCE_FAILURES: deque = deque(maxlen=4096)" in src
 
-    def test_env_knob_constant_declared(self):
-        """The kill switch has a single documented name at module level; the
-        guard body inlines the read (f1 exec-harness self-containment), so the
-        pin also asserts the inline literal can't drift from the constant."""
-        src = _server_src()
-        m = re.search(
-            r'^_SCRAPER_ENSURE_SKIP_STEALTH_ENV\s*=\s*["\']([^"\']+)["\']', src, re.M
-        )
-        assert m, "_SCRAPER_ENSURE_SKIP_STEALTH_ENV must be declared in server.py"
-        assert m.group(1) == ENSURE_SKIP_ENV
-        guard = _grab_guard_src()
-        assert f'os.environ.get("{ENSURE_SKIP_ENV}"' in guard or (
-            f"os.environ.get('{ENSURE_SKIP_ENV}'" in guard
-        ), "the guard reads the knob at CALL time, inline (no helper)"
+    # [wave-93.5] the _SCRAPER_ENSURE_SKIP_STEALTH_ENV constant-declaration
+    # pin is dropped with the constant itself; the absence + unconditional-
+    # skip pins live in tests/test_wave935_bs_switch_removal.py
+    # (TestEnsureSkipAlwaysOn) and in
+    # test_unconditional_ensure_gone_for_self_launch_flavors below.
 
     def test_unconditional_ensure_gone_for_self_launch_flavors(self):
         """Behavioral shape pin (belt for the exec tests): the guard contains

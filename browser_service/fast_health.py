@@ -22,8 +22,8 @@ HARD CONSTRAINTS (pinned by tests/test_wave933_fast_health.py):
 - Blanket handler failure is a 503 envelope with ``loop_status:
   "handler_error"`` — NEVER a bare 500.
 
-Kill switch: ``BROWSER_SERVICE_FAST_HEALTH=0`` skips the thread entirely
-(read once at start). Port: ``FAST_HEALTH_PORT`` (default 8004). Selfheal
+The lane is ALWAYS-ON (wave-93.5 removed the revert switch; replacement
+safety = git revert). Port: ``FAST_HEALTH_PORT`` (default 8004). Selfheal
 stays on :8001 on purpose — a fast-lane-only flap never restarts the
 container.
 """
@@ -266,15 +266,12 @@ class _FastHealthHandler(BaseHTTPRequestHandler):
 
 
 def start_fast_health(*, state_provider=None, heartbeat_reader=None):
-    """Start the lane. Returns (thread, server) or None on the kill switch.
+    """Start the lane. Returns (thread, server).
 
-    Bind failures raise — server.py wraps this call and logs loud. The kill
-    switch is read ONCE here (flip requires a restart, matching every other
-    BS kill switch's start-time semantics).
+    Bind failures raise — server.py wraps this call and logs loud. (The
+    wave-93.5 revert switch is gone; the lane is always-on.)
     """
     global _STATE_PROVIDER, _HEARTBEAT_READER
-    if os.environ.get("BROWSER_SERVICE_FAST_HEALTH", "") == "0":
-        return None
     port = int(os.environ.get("FAST_HEALTH_PORT", str(DEFAULT_PORT)))
     _STATE_PROVIDER = state_provider
     _HEARTBEAT_READER = heartbeat_reader

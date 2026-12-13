@@ -85,8 +85,6 @@ def _syntax_gate_outcome(content: str) -> tuple[str, bool]:
     contract (pinned across wave-22/25/40/59 tests); callers that need to
     know a write proceeded ONLY because the streak lifted read the tuple.
     """
-    if os.getenv("SCRAPER_DRAFT_SYNTAX_GATE", "1") == "0":
-        return "", False
     try:
         compile(content, "<draft>", "exec")
     except SyntaxError as exc:
@@ -586,11 +584,10 @@ def _f821_outcome(path: str, content: str) -> tuple[str, bool]:
     if not findings:
         # [wave-40 T7] helper CALL-signature gate — same rejection shape the
         # F821 check returns (the tool result IS the rejection; nothing is
-        # written), guarded by its own kill switch.
-        if os.getenv("SCRAPER_DRAFT_CALL_GATE", "1") != "0":
-            _call = draft_call_violation(content)
-            if _call:
-                return _call, False
+        # written).
+        _call = draft_call_violation(content)
+        if _call:
+            return _call, False
         return "", lift
     shown = findings[:_F821_MAX_FINDINGS]
     more = len(findings) - len(shown)
@@ -617,9 +614,7 @@ def _f821_rejections(path: str, content: str) -> str:
     a broken linter must never block a write — ``_fix_scraper_syntax`` at the
     phase boundary stays the authoritative backstop. Gate 0 is BOUNDED
     (critic-2's wedging concern): after ``_SYNTAX_REJECT_MAX`` consecutive
-    syntax rejections the streak counter lifts the block. Kill switches:
-    ``SCRAPER_DRAFT_CALL_GATE=0`` disarms gate 2 only;
-    ``SCRAPER_DRAFT_SYNTAX_GATE=0`` disarms gate 0 only.
+    syntax rejections the streak counter lifts the block.
 
     Public string contract — pinned across the wave-22/25/40/59 tests; the
     call-scoped ``(rejection, lift)`` disposition (wave-60 N1) lives in

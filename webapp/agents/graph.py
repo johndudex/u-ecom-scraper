@@ -2667,33 +2667,19 @@ def check_accessibility(state: ScrapeState, config: RunnableConfig) -> Command:
         # Fires on the STAMPED state flag only (graph.py never re-derives the
         # diff — one definition lives in check_tracker), for nav-family modes
         # (url_list reruns keep validate_analysis — a criteria edit is not a
-        # walk), gated by triage_mode() read at CALL time so RERUN_TRIAGE=off
-        # keeps today's route byte-identically. skip_site_analysis is already
-        # True in this branch, so the bare sibling-arm shape needs no update
-        # dict.
+        # walk). skip_site_analysis is already True in this branch, so the
+        # bare sibling-arm shape needs no update dict.
         if (
             state.get("nav_changed")
             and state.get("input_mode") in ("navigation", "list_page", "search_term")
         ):
-            try:
-                from scraper.triage import triage_mode as _triage_mode
-
-                _nav_gate_open = _triage_mode() != "off"
-            except Exception:
-                # Import failure must not silently kill the A12 kill switch —
-                # fall back to the env directly (same semantics as
-                # triage_mode(): anything but 'off' is open).
-                _nav_gate_open = (
-                    (os.environ.get("RERUN_TRIAGE") or "").strip().lower() != "off"
-                )
-            if _nav_gate_open:
-                logger.info(
-                    "check_accessibility: nav-changed rerun (input_mode=%s) → "
-                    "browser_traverse re-walk (stale navigation_analysis would "
-                    "ship the OLD urls)",
-                    state.get("input_mode"),
-                )
-                return Command(goto="browser_traverse")
+            logger.info(
+                "check_accessibility: nav-changed rerun (input_mode=%s) → "
+                "browser_traverse re-walk (stale navigation_analysis would "
+                "ship the OLD urls)",
+                state.get("input_mode"),
+            )
+            return Command(goto="browser_traverse")
         return Command(goto="validate_analysis")
 
     url = state.get("product_url", "") or state.get("url", "")
@@ -3333,7 +3319,7 @@ def _writer_window_gate(job_id: int, agent=None) -> bool:
     gate must never hang the worker unbounded — bounded waiting, then let
     the classified-retry stretch ride what remains). Any gate-internal
     failure fails OPEN: waiting is a best-effort optimization, never a new
-    way to kill a job. ``WRITER_WINDOW_GATE=0`` disarms.
+    way to kill a job.
 
     [8b] Each cycle BURSTS WRITER_WINDOW_GATE_BURST (default 3) back-to-back
     canaries and requires ALL green: a single green request cannot see a
@@ -3344,8 +3330,6 @@ def _writer_window_gate(job_id: int, agent=None) -> bool:
     from Z.AI the canary is inapplicable and the gate returns immediately
     (see _writer_gate_skipped_for).
     """
-    if os.getenv("WRITER_WINDOW_GATE", "1") == "0":
-        return True
     if agent is not None:
         skip, why = _writer_gate_skipped_for(agent)
         if skip:
@@ -6241,7 +6225,7 @@ def _decide_strategy(state: ScrapeState) -> dict[str, Any]:
         # spend the SECOND axis: escalate the proxy tier and re-run the
         # derived strategy at it. Bounded (2 extra cycles max) and honest —
         # a different IP class is a new experiment, recorded as such.
-        if _exhausted_goto and _two_dim_ladder_enabled():
+        if _exhausted_goto:
             _tiered = _escalate_tier_axis(analysis)
             if _tiered is not None:
                 analysis = _tiered
@@ -6264,7 +6248,6 @@ def _decide_strategy(state: ScrapeState) -> dict[str, Any]:
             job_id
             and _prior_strategy
             and not _exhausted_goto
-            and _transport_reverify_enabled()
         ):
             _rv_conn = analysis.get("connectivity")
             _rv_method = (
@@ -6432,17 +6415,8 @@ _STRATEGY_ESCALATION = ["http_requests", "http_navigation", "playwright", "inter
 # doomed re-run the exhaustion rule exists to stop. Tiers escalate sideways
 # (none → datacenter → residential) BEFORE routing out; the derived strategy
 # is re-run at the higher tier (code_writer reads scraper_analysis.proxy_tier
-# and bakes it into the draft). Env kill-switch: SCRAPER_TWO_DIM_LADDER=0.
+# and bakes it into the draft).
 _PROXY_TIER_LADDER = ("none", "datacenter", "residential")
-
-
-def _two_dim_ladder_enabled() -> bool:
-    try:
-        return os.environ.get("SCRAPER_TWO_DIM_LADDER", "1").strip().lower() not in (
-            "0", "false", "no",
-        )
-    except Exception:
-        return False
 
 
 def _tier_configured(tier: str) -> bool:
@@ -6627,15 +6601,6 @@ def _safe_found_count(value: object) -> int:
         return 0
 
 
-def _transport_reverify_enabled() -> bool:
-    try:
-        return os.environ.get(
-            "SCRAPER_TRANSPORT_REVERIFY", "1"
-        ).strip().lower() not in ("0", "false", "no")
-    except Exception:
-        return False
-
-
 def _is_block_signature(data: Any) -> bool:
     """Conservative verdict: ONLY a measured block may advance a rung.
 
@@ -6804,20 +6769,19 @@ def _reverify_transport(
             analysis, _all, skip_approvals=skip_approvals, input_mode=input_mode
         )
         if exhausted:
-            if _two_dim_ladder_enabled():
-                tiered = _escalate_tier_axis(analysis)
-                if tiered is not None:
-                    analysis = tiered
-                    new_tried.append({
-                        "strategy": analysis.get("strategy"),
-                        "reason": (
-                            "transport re-verification: proxy-tier escalation "
-                            f"to {analysis.get('proxy_tier')} after ladder "
-                            "exhaustion"
-                        ),
-                        "tier": analysis.get("proxy_tier"),
-                    })
-                    continue
+            tiered = _escalate_tier_axis(analysis)
+            if tiered is not None:
+                analysis = tiered
+                new_tried.append({
+                    "strategy": analysis.get("strategy"),
+                    "reason": (
+                        "transport re-verification: proxy-tier escalation "
+                        f"to {analysis.get('proxy_tier')} after ladder "
+                        "exhaustion"
+                    ),
+                    "tier": analysis.get("proxy_tier"),
+                })
+                continue
             return analysis, new_tried, exhausted
     # [wave-93.1 W93.1-4a] Budget-spent COMMIT guard: the probe budget is
     # spent, but the pick that is about to stand (goto=None → a committed
@@ -6849,20 +6813,19 @@ def _reverify_transport(
             "tier": analysis.get("proxy_tier"),
         })
         if exhausted:
-            if _two_dim_ladder_enabled():
-                tiered = _escalate_tier_axis(analysis)
-                if tiered is not None:
-                    analysis = tiered
-                    new_tried.append({
-                        "strategy": analysis.get("strategy"),
-                        "reason": (
-                            "transport re-verification: proxy-tier escalation "
-                            f"to {analysis.get('proxy_tier')} after ladder "
-                            "exhaustion"
-                        ),
-                        "tier": analysis.get("proxy_tier"),
-                    })
-                    continue
+            tiered = _escalate_tier_axis(analysis)
+            if tiered is not None:
+                analysis = tiered
+                new_tried.append({
+                    "strategy": analysis.get("strategy"),
+                    "reason": (
+                        "transport re-verification: proxy-tier escalation "
+                        f"to {analysis.get('proxy_tier')} after ladder "
+                        "exhaustion"
+                    ),
+                    "tier": analysis.get("proxy_tier"),
+                })
+                continue
             return analysis, new_tried, exhausted
     logger.warning(
         "_reverify_transport: probe budget spent — the %s pick stands "
@@ -8647,7 +8610,7 @@ def _strategy_axis_escape(state: ScrapeState, update: dict) -> dict | None:
             # spend the TIER axis once: the same strategy at the next
             # configured proxy tier is a genuinely different experiment;
             # re-testing identical bytes is not.
-            if cur != "internal_api" and _two_dim_ladder_enabled():
+            if cur != "internal_api":
                 _tier_esc = _escalate_tier_axis(dict(_analysis))
                 if _tier_esc is not None:
                     _prev_tier = str(_analysis.get("proxy_tier") or "none") or "none"
@@ -8774,9 +8737,8 @@ def _derive_repair_policy(
     mapping/scraper. EVERYTHING else — first drafts, template changes,
     unparseable drafts, strategy targets, missing remediation — is "legacy",
     which means byte-identical wave-24 behavior (non-fix windows arm nothing;
-    first-draft windows keep zero guard). WRITER_REPAIR_POLICY=off (case-
-    insensitive) forces legacy everywhere: the rollback is an env flip, no
-    redeploy. Note the strategy branch is defensive only — strategy-target
+    first-draft windows keep zero guard). Note the strategy branch is
+    defensive only — strategy-target
     cycles pivot before the writer via refine-fix.
 
     [wave-81] ``triage_patch`` (lane-3 surgical patch): the restored
@@ -8788,8 +8750,6 @@ def _derive_repair_policy(
     same-template fingerprint a rerun cannot have. ``triage_patch``
     defaults False: every non-lane-3 caller stays byte-identical.
     """
-    if os.environ.get("WRITER_REPAIR_POLICY", "").strip().lower() == "off":
-        return "legacy"
     target = ""
     if isinstance(remediation, dict):
         target = str(remediation.get("target") or "").strip().lower()
@@ -9844,7 +9804,7 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # the tail builder consumes it via the state-merge (it runs before the
         # ContextVar stamps exist). "patch" only on EOW fix cycles whose tester
         # remediation targets mapping/scraper; everything else stays legacy =
-        # byte-identical wave-24 behavior. WRITER_REPAIR_POLICY=off forces legacy.
+        # byte-identical wave-24 behavior.
         # [wave-81] lane-3 patch runs pass triage_patch + the tester feedback —
         # the patch signal on an instruction-only rerun is feedback-only.
         _w24_repair_policy = _derive_repair_policy(
@@ -10017,7 +9977,7 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # fenced block that violates a helper signature (the 760/791/762 crash
         # class) is therefore left unsalvaged — the job keeps its honest
         # no-draft path instead of smuggling a draft into testing that can only
-        # crash at execution. SCRAPER_DRAFT_CALL_GATE=0 disarms the fence too.
+        # crash at execution.
         try:
             from .draft_safety import (
                 draft_call_violation,
@@ -10036,10 +9996,7 @@ def _invoke_code_writer(state: ScrapeState, config: RunnableConfig) -> dict[str,
                         break
                 if _cw_text:
                     _fenced = extract_fenced_python(_cw_text)
-                    if _fenced and (
-                        os.getenv("SCRAPER_DRAFT_CALL_GATE", "1") != "0"
-                        and draft_call_violation(_fenced)
-                    ):
+                    if _fenced and draft_call_violation(_fenced):
                         logger.warning(
                             "_invoke_code_writer: fence recovery SKIPPED — the fenced "
                             "scraper violates a helper signature the write-path gate "
@@ -12690,28 +12647,22 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
             # [wave-93.4 P1 §2d] Complaint-class stamp — deterministic
             # derivation of evidence already in hand (infra markers, blocked
             # vocabulary, stop_reasons, item counts, checkpoint banked URLs).
-            # Zero probes, zero LLM calls. SCRAPER_COMPLAINT_ROUTING=off
-            # skips the write entirely (no report key, no workspace
-            # write-back → archived bytes identical).
+            # Zero probes, zero LLM calls.
             # Checkpoint evidence is CURRENT-JOB (H3 does not protect across
             # runs — run_execution deletes the checkpoint file); within-job
             # banked>0 proves the discovery logic against the CURRENT draft
             # only, up to the wall lane's 2-retest bound.
             try:
-                from .nodes.route_after_testing import (
-                    complaint_routing_enabled,
-                    stamp_complaint_classes,
-                )
+                from .nodes.route_after_testing import stamp_complaint_classes
 
-                if complaint_routing_enabled():
-                    _cc_ws = os.path.join(_get_project_root(), "workspace", slug)
-                    report = stamp_complaint_classes(
-                        report,
-                        workspace_dir=_cc_ws,
-                        checkpoint_urls=_checkpoint_url_count(
-                            _read_discovery_checkpoint(_cc_ws)
-                        ),
-                    )
+                _cc_ws = os.path.join(_get_project_root(), "workspace", slug)
+                report = stamp_complaint_classes(
+                    report,
+                    workspace_dir=_cc_ws,
+                    checkpoint_urls=_checkpoint_url_count(
+                        _read_discovery_checkpoint(_cc_ws)
+                    ),
+                )
             except Exception as _cc_exc:
                 logger.debug(
                     "_invoke_code_tester: complaint stamp skipped: %s", _cc_exc
@@ -13097,7 +13048,7 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
         # regex literal) passed testing and crashed at execution hours later.
         # The write-path gate rejects these at the writer now; this belt covers
         # a draft that reached disk another way (FM restore, hand-carried
-        # workspace, a gate disarmed by SCRAPER_DRAFT_CALL_GATE=0).
+        # workspace).
         if not _cli_violation:
             try:
                 from .draft_safety import (

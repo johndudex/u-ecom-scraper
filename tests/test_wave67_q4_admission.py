@@ -224,16 +224,6 @@ class TestAdmissionGate:
         assert self.wt._admission_gate(job, rescrape=False) is False
         assert called == []
 
-    def test_env_kill_switch_skips_the_gate(self, monkeypatch):
-        called = []
-        monkeypatch.setattr(
-            self.wt, "_admission_conviction_probe",
-            lambda url, job_id=0: called.append(url) or _probe(),
-        )
-        monkeypatch.setenv("ADMISSION_PROBE_ENABLED", "0")
-        job = self._job()
-        assert self.wt._admission_gate(job, rescrape=False) is False
-        assert called == []
 
     def test_gate_is_wired_before_the_claim_in_run_scrape_task(self):
         """[pin] The gate sits between the row fetch and the exec-lock

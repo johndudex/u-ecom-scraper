@@ -81,17 +81,10 @@ def test_get_llm_default_stays_litellm_only():
     assert get_llm().streaming is False
 
 
-def test_kill_switch_reverts_the_writer_lane(monkeypatch):
-    """CODE_WRITER_STREAMING=0 is the rollback: the writer's client goes
-    back to the litellm-only default with no code change."""
-    monkeypatch.setenv("CODE_WRITER_STREAMING", "0")
-    assert _client_of(_writer_agent()).streaming is False
-
-
-@pytest.mark.parametrize("flag", ["false", "no", "off", " 0 "])
-def test_kill_switch_accepts_the_obvious_spellings(monkeypatch, flag):
-    monkeypatch.setenv("CODE_WRITER_STREAMING", flag)
-    assert sub._code_writer_streams() is False
+def test_writer_lane_always_streams(self=None):
+    """[wave-93.5] CODE_WRITER_STREAMING is gone — the writer lane ALWAYS
+    streams (the RCA A7 rollback no longer exists)."""
+    assert _client_of(_writer_agent()).streaming is True
 
 
 def test_no_chunk_watchdog_is_active_on_the_streaming_lane():

@@ -126,7 +126,7 @@ IMPLEMENTATION CHECKLIST (RED → GREEN — next phase makes ONLY these changes)
               # decision to FM analysis/; _prune_fm_outputs best-effort.
               # No LLM, no graph. [wave-85 contract update] No scraper write
               # UNLESS the deterministic patch applies cleanly and the
-              # bounded tester passes (LANE1_CODE_PATCH, default on):
+              # bounded tester passes (the lane-1 patch cycle, unconditional since wave-93.5):
               # refusal/failure keeps the md5 invariant and escalates to
               # lane 3; a production-scraper ABSENT skips patch+test with
               # an honest record; Step rows (phase="testing") appear only
@@ -1014,19 +1014,6 @@ class TestEscalation:
         assert approval.status == models.Approval.STATUS_PENDING
         assert job.status == models.ScrapeJob.STATUS_WAITING_APPROVAL
 
-    def test_escalation_rechecks_mode_at_execution_time(self, monkeypatch):
-        """A12/F11: the env may have flipped since dispatch — the
-        escalation arm re-checks triage_mode() != 'off' when it runs and
-        does nothing under off."""
-        import scraper.tasks as tasks_mod
-        from scraper import models
-
-        job = _failed_job(LANE_PROJECT, error="projection yielded 0 rows")
-        out, seen = self._escalate(monkeypatch, job, env="off")
-
-        assert out is None
-        assert "new_id" not in seen
-        assert models.ScrapeJob.objects.filter(parent_job=job).count() == 0
 
 
 # ─────────────────────── A4: approval-gate wiring ───────────────────────────
@@ -1060,28 +1047,6 @@ class TestRouter:
         monkeypatch.setenv("RERUN_TRIAGE", env)
         return tasks_mod._route_job_lane(job, rescrape=rescrape)
 
-    def test_off_mode_never_calls_llm(self, monkeypatch):
-        """The kill switch: env off → the router goes straight to the graph;
-        Layer 1 is never invoked (and lane executors never run)."""
-        import scraper.tasks as tasks_mod
-        import scraper.triage as triage_mod
-
-        monkeypatch.setenv("RERUN_TRIAGE", "off")
-
-        def _boom(*a, **k):
-            raise AssertionError("Layer 1 LLM must not run under off mode")
-
-        monkeypatch.setattr(triage_mod, "run_layer1_triage", _boom)
-        graph_calls = []
-        monkeypatch.setattr(
-            tasks_mod, "_run_graph_job",
-            lambda job, **k: graph_calls.append(job.id),
-        )
-        job = _running_job(["title", "price", "rating"], lane="")
-
-        self._route(monkeypatch, job, env="off", rescrape=True)
-
-        assert graph_calls == [job.id], "off mode takes today's graph path"
 
     def test_layer1_stamps_and_dispatches_by_lane(self, monkeypatch):
         """on + rescrape + empty lane + FIX-SHAPED (A3: the row's fix
@@ -1293,15 +1258,6 @@ class TestThreading:
             "run_scrape_task must not call _run_graph_job directly anymore"
         )
 
-    def test_dispatch_arms_recheck_mode(self):
-        """A12/F11: every dispatch-producing arm in tasks.py re-checks
-        triage_mode() at execution time."""
-        with open(TASKS_PY, encoding="utf-8") as fh:
-            src = fh.read()
-        block = _fn_block(TASKS_PY, "_maybe_escalate_lane")
-        assert "triage_mode" in block, (
-            "_maybe_escalate_lane must re-check the kill switch when it runs"
-        )
 
 
 if __name__ == "__main__":

@@ -660,13 +660,15 @@ class TestServerSourcePins:
         assert "async_submit(" in body
         assert '"pending": True' in body and '"poll_after_s"' in body
 
-    def test_route_gate_order_400_accept_501_memory_slots_cap(self):
+    def test_route_gate_order_400_memory_slots_cap(self):
+        # [wave-93.5] the 501 kill-switch arm is deleted — gate order is now
+        # 400 → memory → slots → registry cap, with no accept gate.
         src = _server_src()
         m = re.search(r'@app\.post\("/probe-single/async"\)(.*?)(?=\n@app\.|\n@app )', src, re.S)
         assert m
         body = m.group(1)
         assert "Unknown method:" in body, "400 mirrors the legacy body shape"
-        assert "async_unsupported" in body, "501 kill-switch shape"
+        assert "async_unsupported" not in body, "501 is never emitted"
         assert "_admit(" in body, "browser-launching rungs keep the memory gate"
         assert "memory_pressure" in body
         assert '_record_reject("probe_slots")' in body, "slot-429 reject parity"
@@ -731,9 +733,24 @@ class TestServerSourcePins:
         assert "SCRAPER_PROBE_ASYNC_CLAIM_GRACE_S" in src
 
     def test_env_knob_names_declared(self):
+        # [wave-93.5] the ACCEPT switch is deleted (absence pin); the
+        # registry-cap knob survives.
         src = _server_src()
-        assert ACCEPT_ENV in src
+        assert ACCEPT_ENV not in src, "SCRAPER_PROBE_ASYNC_ACCEPT is deleted"
         assert MAX_PENDING_ENV in src
+
+    def test_dead_switch_accept_env_cannot_disable_the_lane(self, monkeypatch):
+        """[wave-93.5] dead-switch regression: with the old revert value set,
+        the route has no disabled arm to consult — 501 is never emitted and
+        the accept path is unconditional."""
+        monkeypatch.setenv(ACCEPT_ENV, "0")
+        src = _server_src()
+        assert "_probe_async_accept_enabled" not in src
+        assert "async_unsupported" not in src
+        route = re.search(
+            r'@app\.post\("/probe-single/async"\)(.*?)(?=\n@app\.|\n@app )', src, re.S
+        )
+        assert route and "501" not in route.group(1)
 
     def test_server_wires_the_configure_hooks(self):
         src = _server_src()

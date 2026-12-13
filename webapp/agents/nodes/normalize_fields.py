@@ -194,11 +194,9 @@ def _verify_mappings(slug: str, state: ScrapeState, analysis: dict) -> dict:
     of guesses. Strictly additive: any failure returns the analysis unchanged.
     """
     try:
-        from src.field_verification import verify_enabled, verify_field_mappings
+        from src.field_verification import verify_field_mappings
     except Exception as exc:
         logger.debug("normalize_fields: field_verification unavailable: %s", exc)
-        return {}
-    if not verify_enabled():
         return {}
     try:
         analysis, summary = verify_field_mappings(slug, state, analysis)

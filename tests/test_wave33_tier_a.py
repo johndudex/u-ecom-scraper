@@ -364,9 +364,10 @@ class TestT33_2FourStateHealth:
 # ── T33-2: celery consumers ─────────────────────────────────────────────────
 
 
-def _bhttp_ns(monkeypatch, status_code, body, strict=""):
+def _bhttp_ns(monkeypatch, status_code, body):
     """Exec browser_service_healthy/browser_service_strict_ok with a fake
-    httpx and an explicit HEALTH_STRICT value."""
+    httpx (HEALTH_STRICT was removed in wave-93.5 — the strict lane is
+    browser_service_strict_ok, a separate function)."""
     fake_resp = types.SimpleNamespace(status_code=status_code, json=lambda: body)
 
     class _FakeHttpx:
@@ -378,7 +379,6 @@ def _bhttp_ns(monkeypatch, status_code, body, strict=""):
         "httpx": _FakeHttpx,
         "HEALTH_TIMEOUT_S": 6.0,
         "BROWSER_SERVICE_URL": "http://browser_service:8001",
-        "HEALTH_STRICT": strict.strip().lower() in ("1", "true", "yes", "on"),
         "time": time,
         "logger": __import__("logging").getLogger("t33"),
         # [wave-93.3 D2] free names the fast-lane resolver introduces:
@@ -429,11 +429,6 @@ class TestT33_2CeleryConsumers:
         assert ns["browser_service_healthy"]() is False
         assert ns["browser_service_strict_ok"]() is False
 
-    def test_health_strict_restores_literal_ok(self, monkeypatch):
-        ns = _bhttp_ns(
-            monkeypatch, 200, {"status": "degraded", "browsable": True}, strict="1"
-        )
-        assert ns["browser_service_healthy"]() is False
 
     def test_resumer_keeps_the_strict_gate(self):
         """The beat park-RESUMER must require literal ok: resuming a parked job

@@ -463,16 +463,6 @@ PREFLIGHT_POLL_S = 10.0
 # [wave-16 B3] Beat-resumer batch (oldest parked first) per tick — small by
 # design: the scrape worker pool is 3 slots, so a stampede only queues anyway.
 BROWSER_RESUME_BATCH = int(os.environ.get("BROWSER_RESUME_BATCH", "3"))
-# [wave-33 T33-2] Absent/unset = the safe default (accept degraded). Setting
-# it restores the wave-16 literal-"ok" semantics everywhere
-# browser_service_healthy() is used — resolved at import; the browser-service
-# boot line logs the resolved value for deploy-day visibility.
-HEALTH_STRICT = os.environ.get("HEALTH_STRICT", "").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
 
 
 def _health_poll_failure(reason: str) -> bool:
@@ -493,8 +483,7 @@ def _health_poll_failure(reason: str) -> bool:
 # 8004, browser_service/fast_health.py) so dashboard polls and celery
 # pre-flights stop queueing behind the main event loop on 8001. The URL is
 # DERIVED — no new required env anywhere: swap the port on the RESOLVED
-# BROWSER_SERVICE_URL. An explicit settings/env BROWSER_SERVICE_HEALTH_URL
-# wins (ops rollback: point it back at the legacy 8001 /health verbatim).
+# BROWSER_SERVICE_URL.
 FAST_HEALTH_PORT = 8004
 
 
@@ -514,16 +503,7 @@ def _swap_url_port(url: str, port: int) -> str:
 
 
 def _health_url() -> str:
-    """Fast-lane /health URL: explicit override, else derived (port swap)."""
-    override = ""
-    try:
-        override = (
-            getattr(_dj_settings, "BROWSER_SERVICE_HEALTH_URL", "") or ""
-        ).strip()
-    except Exception:  # pragma: no cover - django not configured
-        override = os.environ.get("BROWSER_SERVICE_HEALTH_URL", "")
-    if override:
-        return override
+    """Fast-lane /health URL: BROWSER_SERVICE_URL with its port swapped."""
     return _swap_url_port(f"{BROWSER_SERVICE_URL}/health", FAST_HEALTH_PORT)
 
 
@@ -537,9 +517,6 @@ def browser_service_healthy() -> bool:
     errors — park-into-failure, worse than parking). Anything else — 503
     (dead / degraded_persistent), a transport error, a non-JSON body, a body
     without a browsable verdict — reads as "no": a maybe is a no.
-
-    Set HEALTH_STRICT=1 to restore the wave-16 literal-"ok" gate (the
-    pre-wave-33 behavior) without a code change.
 
     [wave-93.3 D2] The GET targets the FAST lane (``_health_url``).
     Deploy-window fallback: a ``ConnectError`` there means the fast
@@ -567,8 +544,6 @@ def browser_service_healthy() -> bool:
         status = body.get("status")
         if status == "ok":
             return True
-        if HEALTH_STRICT:
-            return _health_poll_failure(f"status={status} (strict)")
         if status == "degraded" and body.get("browsable") is True:
             return True
         return _health_poll_failure(

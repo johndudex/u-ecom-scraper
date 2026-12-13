@@ -398,38 +398,7 @@ class TestByteIdentityControls:
             f"today's walk never POSTs browser rungs after an fp win (got {calls})"
         )
 
-    def test_kill_switch_uc_transport_walk_is_ladder_identical(
-        self, walk_env, monkeypatch
-    ):
-        """CONTROL: SCRAPER_UC_TRANSPORT=0 → the flip follow-up never sends
-        uc — the rollback is ladder-identical (wave-91 F5 parity)."""
-        monkeypatch.setenv("SCRAPER_UC_TRANSPORT", "0")
-        calls, result, _saved = _walk(
-            monkeypatch,
-            walk_env,
-            FLIP_ROWS,
-            {"fingerprint_chrome_none": D_FP_SUSTAINED_WIN},
-        )
-        assert "uc_residential" not in calls, (
-            "kill switch ON → no uc POST even on a flip-eligible domain"
-        )
-        assert result.get("method") == "fingerprint_chrome_none"
 
-    def test_flip_kill_switch_returns_the_walk_to_today(self, walk_env, monkeypatch):
-        """CONTROL: SCRAPER_SITE_HISTORY_FLIP=0 → the helper returns None
-        without the ORM and the walk is byte-identical (the documented
-        rollback for the whole wave-93 flip layer)."""
-        monkeypatch.setenv(FLIP_ENV, "0")
-        mgr = _install_fake_models(monkeypatch, FLIP_ROWS)
-        calls, result, _saved = _walk(
-            monkeypatch,
-            walk_env,
-            FLIP_ROWS,
-            {"fingerprint_chrome_none": D_FP_SUSTAINED_WIN},
-        )
-        assert mgr.calls == [], "flip kill switch → zero ORM queries"
-        assert "uc_residential" not in calls
-        assert result.get("method") == "fingerprint_chrome_none"
 
 
 # ═══════════════════════════════════════════════════════════════════════════

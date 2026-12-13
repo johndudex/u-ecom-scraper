@@ -297,20 +297,6 @@ class TestNavRerunLadder:
             "route — only a nav-family nav_changed stamp re-walks"
         )
 
-    def test_off_mode_nav_rerun_keeps_today_route(self, monkeypatch):
-        """A12: RERUN_TRIAGE=off kills the G3 arm — a nav-changed navigation
-        rerun keeps TODAY's validate_analysis route byte-identically (the
-        kill switch outranks the re-walk, same rollback-supreme shape as
-        WRITER_REPAIR_POLICY=off in wave-70/81)."""
-        monkeypatch.setenv(RERUN_TRIAGE_ENV, "off")
-        from agents.graph import check_accessibility
-
-        cmd = check_accessibility(_nav_changed_state(input_mode="navigation"), {})
-        assert cmd.goto == "validate_analysis", (
-            "RERUN_TRIAGE=off must keep today's validate_analysis route even "
-            "for a nav-changed navigation rerun — the ladder arm is gated on "
-            "triage_mode() != 'off'"
-        )
 
 
 # ───────────── TestNavChangedStamp: check_tracker + state wiring ────────────

@@ -82,7 +82,6 @@ OUTAGE_TOKENS = (
     "probe timed out",
 )
 
-FLIP_ENV = "SCRAPER_SITE_HISTORY_FLIP"
 
 # rows are (url, status, error_message), PRE-ORDERED newest-first (id DESC)
 YETI_HISTORY_ROWS = [
@@ -283,24 +282,15 @@ def _yeti_state(url: str = YETI_URL) -> dict:
 
 
 class TestFlipSignalUnit:
-    def test_kill_switch_returns_none_without_orm(self, monkeypatch):
-        # control: kill switch unset (default ON) -> the stub IS consulted
+    def test_signal_consults_the_stub_without_orm_kill(self, monkeypatch):
+        # [wave-93.5] the FLIP kill switch is removed — the signal is
+        # unconditional; this keeps the wiring control (the stub IS queried).
         mgr = _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
         verdict = site_history.site_history_flip_signal(_yeti_state())
         assert verdict is not None
         assert mgr.calls, "wiring control: the stub was queried at all"
-        # kill: SCRAPER_SITE_HISTORY_FLIP=0 -> None and ZERO further queries
-        mgr2 = _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
-        monkeypatch.setenv(FLIP_ENV, "0")
-        assert site_history.site_history_flip_signal(_yeti_state()) is None
-        assert mgr2.calls == [], "kill switch must return None WITHOUT the ORM"
-        monkeypatch.setenv(FLIP_ENV, "false")
-        assert site_history.site_history_flip_signal(_yeti_state()) is None
-        monkeypatch.setenv(FLIP_ENV, "no")
-        assert site_history.site_history_flip_signal(_yeti_state()) is None
 
     def test_verdict_shape_and_threshold(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         # one block row -> below MIN_BLOCK_JOBS
         _install_fake_models(monkeypatch, YETI_HISTORY_ROWS[:1])
         assert site_history.site_history_flip_signal(_yeti_state()) is None
@@ -318,7 +308,6 @@ class TestFlipSignalUnit:
         assert set(verdict) == {"block_jobs", "sample_errors", "source"}
 
     def test_full_yeti_shape_counts_five_rows(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
         verdict = site_history.site_history_flip_signal(_yeti_state())
         assert verdict is not None
@@ -327,7 +316,6 @@ class TestFlipSignalUnit:
         assert len(verdict["sample_errors"]) <= 3
 
     def test_completed_job_on_host_suppresses_signal(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         rows = list(YETI_HISTORY_ROWS) + [
             ("https://www.yeti.com/bags", "completed", ""),
         ]
@@ -338,7 +326,6 @@ class TestFlipSignalUnit:
         """[N11] A high-traffic domain whose recent-80 candidate window is
         all failures must not weaken the COMPLETED guard — the second
         bounded completed-check query finds the old success."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         failures = [
             (f"https://www.yeti.com/bags?page={i}", "failed", CLASS_A_CASCADE)
             for i in range(81, 0, -1)  # ids 100..20 newest-first
@@ -354,7 +341,6 @@ class TestFlipSignalUnit:
     def test_suffix_filter_rejects_foreign_netlocs(self, monkeypatch):
         """icontains('yeti.com') matches rows whose URL merely CONTAINS the
         domain — the python-side netloc suffix filter must reject them."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         rows = [
             # netloc yeti.company.com: contains yeti.com, host does NOT match
             ("https://yeti.company.com/bags", "failed", CLASS_A_CASCADE),
@@ -369,7 +355,6 @@ class TestFlipSignalUnit:
         assert site_history.site_history_flip_signal(_yeti_state()) is None
 
     def test_suffix_filter_accepts_subdomains(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         rows = [
             ("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE),
             ("https://au.yeti.com/collections/dry-goods", "failed", CLASS_B_PROBE),
@@ -382,7 +367,6 @@ class TestFlipSignalUnit:
     def test_co_nz_evidence_does_not_pool(self, monkeypatch):
         """Two unrelated .co.nz tenants: briscoes' derivation must not read
         otherbrand's block rows (the [B6] pooling bug)."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         rows = [
             # otherbrand.co.nz: two measured block rows (would flip a naive
             # co.nz-pooled domain)
@@ -402,12 +386,10 @@ class TestFlipSignalUnit:
 
     @pytest.mark.parametrize("url", ["", "not-a-url", "mailto:x@y.z"])
     def test_empty_or_hostless_url_is_none(self, monkeypatch, url):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
         assert site_history.site_history_flip_signal(_yeti_state(url)) is None
 
     def test_no_state_at_all_is_none(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
         assert site_history.site_history_flip_signal(None) is None
         assert site_history.site_history_flip_signal({}) is None
@@ -514,7 +496,6 @@ class TestYetiFlipIntegration:
         """THE item-3 proof: 5 real-shaped rows + a small-burst direct_http
         probe win -> http_navigation + residential BOTH tiers + stealth uc +
         strategy_source site_history."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _seed_rows(YETI_HISTORY_ROWS)
         probe_result = _walk_direct_http_win(monkeypatch)
         assert probe_result["connectivity"]["method_that_worked"] == (
@@ -555,7 +536,6 @@ class TestYetiFlipIntegration:
     def test_history_flip_selects_uc_template_and_stages_uc(
         self, d_ladder_env, monkeypatch
     ):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _seed_rows(YETI_HISTORY_ROWS)
         probe_result = _walk_direct_http_win(monkeypatch)
         state = {
@@ -582,7 +562,6 @@ class TestYetiFlipIntegration:
         """History suppression: a product-analyzer 'recommend playwright'
         verdict must not trample the flip — and the wording must not carry
         the mechanism_reassessment token (T1.10) nor claim stealth-proven."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _seed_rows(YETI_HISTORY_ROWS)
         state = _base_derive_state()
         state["product_analysis"] = {
@@ -602,7 +581,6 @@ class TestYetiFlipIntegration:
     def test_completed_job_on_host_disables_flip(self, monkeypatch):
         """[decided] Any COMPLETED job on the domain forbids the flip — and
         the derivation is byte-identical to a no-history derivation."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         from scraper.models import ScrapeJob
 
         _seed_rows(YETI_HISTORY_ROWS)
@@ -621,7 +599,6 @@ class TestYetiFlipIntegration:
         """[B2] fingerprint_chrome_residential (the documented 2425/2427
         shape) + prior scraper_analysis tier residential: measured crawl-
         failure history outranks the prior tier — flip fires anyway."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _seed_rows(YETI_HISTORY_ROWS)
         state = _base_derive_state()
         state["probe_result"]["connectivity"]["method_that_worked"] = (
@@ -639,7 +616,6 @@ class TestYetiFlipIntegration:
     def test_empty_method_resume_shape_flips(self, monkeypatch):
         """[C6] Sparse resume: no probe_result, no site_analysis — method ''
         needs no live measurement for history evidence."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _seed_rows(YETI_HISTORY_ROWS)
         state = {"url": YETI_URL, "input_mode": "url_list"}
         analysis = dj_graph._derive_strategy(state)
@@ -653,7 +629,6 @@ class TestYetiFlipIntegration:
 
     def test_internal_api_pick_never_flips(self, monkeypatch):
         """[decided] The count-proven internal_api pick is NEVER flipped."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _seed_rows(YETI_HISTORY_ROWS)
         state = _base_derive_state()
         state["navigation_analysis"] = {
@@ -685,7 +660,6 @@ class TestFlipContracts:
     def test_playwright_measured_host_stays_outside_the_gate(self, monkeypatch):
         """[N12 scope] playwright_* methods are deliberately OUTSIDE the
         positive gate — no flip even with qualifying rows."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
         state = _base_derive_state()
         state["probe_result"]["connectivity"]["method_that_worked"] = (
@@ -696,7 +670,6 @@ class TestFlipContracts:
         assert "strategy_source" not in analysis
 
     def test_stealth_measured_host_stays_outside_the_gate(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
         state = _base_derive_state()
         state["probe_result"]["connectivity"]["method_that_worked"] = (
@@ -710,19 +683,14 @@ class TestFlipContracts:
 
 @pytest.mark.django_db
 class TestByteIdentity:
-    def test_kill_switch_and_no_rows_byte_identical(self, monkeypatch):
-        """Env-kill AND no-rows both return today's dict, key-for-key."""
+    def test_no_rows_byte_identical(self, monkeypatch):
+        """[wave-93.5] The FLIP env-kill arm is gone (the switch is
+        removed); the no-rows half keeps the byte-identity pin."""
         from scraper.models import ScrapeJob
-
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _seed_rows(YETI_HISTORY_ROWS)
-        monkeypatch.setenv(FLIP_ENV, "0")
-        killed = dj_graph._derive_strategy(_base_derive_state())
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         ScrapeJob.objects.all().delete()
         baseline = dj_graph._derive_strategy(_base_derive_state())
-        assert killed == baseline
-        assert "strategy_source" not in killed
+        assert "strategy_source" not in baseline
         assert baseline["strategy"] == "http_requests"
         assert baseline["proxy_tier"] == "none"
         assert baseline["method_that_worked"] == "direct_http"
@@ -732,7 +700,6 @@ class TestByteIdentity:
     def test_history_rows_change_the_dict(self, monkeypatch):
         """The negative control for the byte-identity pair above: the SAME
         state WITH qualifying rows must differ (the flip fired)."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _seed_rows(YETI_HISTORY_ROWS)
         flipped = dj_graph._derive_strategy(_base_derive_state())
         from scraper.models import ScrapeJob
@@ -749,10 +716,7 @@ class TestNoDbRuntimeErrorSwallowed:
     dict (the plan's byte-identity hardening)."""
 
     def test_no_db_derivation_is_byte_identical(self, monkeypatch):
-        state_a = copy.deepcopy(_base_derive_state())
-        monkeypatch.delenv(FLIP_ENV, raising=False)
-        a = dj_graph._derive_strategy(state_a)
-        monkeypatch.setenv(FLIP_ENV, "0")
+        a = dj_graph._derive_strategy(copy.deepcopy(_base_derive_state()))
         b = dj_graph._derive_strategy(copy.deepcopy(_base_derive_state()))
         assert a == b
         assert a["strategy"] == "http_requests"
@@ -936,7 +900,6 @@ def _aged_row(url, status, em, days_old):
 
 class TestEvidenceAgeBound:
     def test_old_class_a_rows_do_not_count(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         monkeypatch.delenv(AGE_ENV, raising=False)
         rows = [
             _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 90),
@@ -949,7 +912,6 @@ class TestEvidenceAgeBound:
         )
 
     def test_fresh_class_a_rows_still_count(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         monkeypatch.delenv(AGE_ENV, raising=False)
         rows = [
             _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 3),
@@ -961,7 +923,6 @@ class TestEvidenceAgeBound:
         assert verdict["block_jobs"] == 2
 
     def test_mixed_age_counts_only_fresh(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         monkeypatch.delenv(AGE_ENV, raising=False)
         rows = [
             _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 90),
@@ -974,7 +935,6 @@ class TestEvidenceAgeBound:
         assert verdict["block_jobs"] == 2
 
     def test_age_bound_zero_disables_the_bound(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         monkeypatch.setenv(AGE_ENV, "0")
         rows = [
             _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 400),
@@ -995,7 +955,6 @@ class TestEvidenceAgeBound:
     def test_old_completed_row_still_suppresses(self, monkeypatch):
         """[N5-3] the age bound filters EVIDENCE only — the COMPLETED guard
         is age-blind: an old success still forbids the flip."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         monkeypatch.delenv(AGE_ENV, raising=False)
         rows = [
             _aged_row("https://www.yeti.com/bags", "failed", CLASS_A_CASCADE, 3),
@@ -1008,7 +967,6 @@ class TestEvidenceAgeBound:
     def test_rows_without_timestamp_count(self, monkeypatch):
         """Legacy 3-tuple rows (no created_at) cannot be age-filtered — they
         count, so no existing evidence set silently loses its voice."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         monkeypatch.delenv(AGE_ENV, raising=False)
         _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
         verdict = site_history.site_history_flip_signal(_yeti_state())
@@ -1026,7 +984,6 @@ class TestPositiveSignalUnit:
         return [("https://www.yeti.com/bags", "completed", "", None, method)]
 
     def test_uc_method_carries_a_positive_signal(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         for method in ("uc", "uc_residential", "seleniumbase_uc"):
             _install_fake_models(monkeypatch, self._completed_rows(method))
             signal = site_history.site_history_positive_signal(_yeti_state())
@@ -1036,26 +993,18 @@ class TestPositiveSignalUnit:
             assert signal["completed_jobs"] == 1
 
     def test_non_uc_methods_carry_no_signal(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         for method in ("", "http_requests", "http_navigation", "internal_api", "playwright"):
             _install_fake_models(monkeypatch, self._completed_rows(method))
             assert site_history.site_history_positive_signal(_yeti_state()) is None, (
                 f"scraping_method={method!r} must not read as a uc completion"
             )
 
-    def test_kill_switch_kills_the_positive_arm(self, monkeypatch):
-        monkeypatch.setenv(FLIP_ENV, "0")
-        _install_fake_models(monkeypatch, self._completed_rows("uc"))
-        assert site_history.site_history_positive_signal(_yeti_state()) is None
-
     def test_netloc_filter_rejects_foreign_rows(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         rows = [("https://yeti.company.com/bags", "completed", "", None, "uc")]
         _install_fake_models(monkeypatch, rows)
         assert site_history.site_history_positive_signal(_yeti_state()) is None
 
     def test_no_completed_rows_is_none(self, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         _install_fake_models(monkeypatch, YETI_HISTORY_ROWS)
         assert site_history.site_history_positive_signal(_yeti_state()) is None
 
@@ -1075,7 +1024,6 @@ class TestPositiveFlipIntegration:
         """THE N6 proof: a prior COMPLETED job that ran uc flips a plain
         probe-derived pick to http_navigation + uc_residential, stamped
         strategy_source=site_history_positive."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         self._seed_completed("uc")
         analysis = dj_graph._derive_strategy(_base_derive_state())
         assert analysis["strategy"] == "http_navigation"
@@ -1097,7 +1045,6 @@ class TestPositiveFlipIntegration:
     def test_completed_non_uc_row_is_byte_identical(self, d_ladder_env, monkeypatch):
         """[N6] '' / 'http_requests' completions carry NO positive signal —
         the derivation is byte-identical to the no-history baseline."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         from scraper.models import ScrapeJob
 
         for method in ("", "http_requests"):
@@ -1110,7 +1057,6 @@ class TestPositiveFlipIntegration:
             assert "strategy_source" not in baseline
 
     def test_positive_arm_never_flips_internal_api(self, d_ladder_env, monkeypatch):
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         self._seed_completed("uc")
         state = _base_derive_state()
         state["navigation_analysis"] = {
@@ -1128,7 +1074,6 @@ class TestPositiveFlipIntegration:
     def test_measured_uc_rung_is_a_noop(self, d_ladder_env, monkeypatch):
         """[N6] the positive arm never overrides a MEASURED uc rung: the
         eligibility gate excludes uc_* methods entirely."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         self._seed_completed("uc")
         state = _base_derive_state()
         state["probe_result"]["connectivity"]["method_that_worked"] = "uc_chrome_datacenter"
@@ -1139,7 +1084,6 @@ class TestPositiveFlipIntegration:
     def test_positive_arm_suppresses_mechanism_reassessment(self, d_ladder_env, monkeypatch):
         """A 'recommend playwright' opinion must not trample the positive
         flip (same suppression the negative arm carries)."""
-        monkeypatch.delenv(FLIP_ENV, raising=False)
         self._seed_completed("uc")
         state = _base_derive_state()
         state["product_analysis"] = {

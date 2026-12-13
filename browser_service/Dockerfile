@@ -71,8 +71,8 @@ EXPOSE 8001 8004 8111 9222 9223
 # connections for 24h, prod jobs 1948-1976) never exited, so nothing restarted
 # it. selfheal supervises uvicorn: K consecutive refused/timeout /health probes
 # terminate it and exit nonzero → container exit → the platform's restart
-# brings the service back. BROWSER_SERVICE_SELFHEAL=0 restores the old
-# behavior (exec the command directly).
+# brings the service back. Supervision is ALWAYS-ON (wave-93.5 removed the
+# revert switch; replacement safety = git revert).
 CMD ["sh", "-c", "\
     rm -rf /tmp/.X98-lock /tmp/.X11-unix/X98 && \
     rm -rf /tmp/chrome-profiles/mcp/SingletonLock /tmp/chrome-profiles/mcp/SingletonSocket /tmp/chrome-profiles/mcp/SingletonCookie && \

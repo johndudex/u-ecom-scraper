@@ -137,7 +137,10 @@ class TestLazyAwareAnd:
         assert ns["scraper_chrome_state"](dead_proc) == "down"
 
     def test_scraper_not_required_only_when_lazy_and_unstarted(self):
-        ns = {"os": os, "SCRAPER_CHROME_LAZY": True}
+        # [wave-93.5] state-only semantics: the predicate reads ONLY the
+        # lazy_idle state (the SCRAPER_CHROME_LAZY global is an unconditional
+        # constant now, so the LAZY-off arm of this pin is gone).
+        ns = {"os": os}
         _exec_src(_grab(POOL_PATH, "scraper_chrome_state", dedent=True), ns)
         state_fn = ns["scraper_chrome_state"]
 
@@ -148,15 +151,15 @@ class TestLazyAwareAnd:
             s.scraper_chrome_state = lambda: state_fn(s)
             return s
 
-        ns2 = dict(ns)
+        ns2: dict = {"os": os}
         _exec_src(_grab(POOL_PATH, "scraper_not_required", dedent=True), ns2)
         fn = ns2["scraper_not_required"]
+        assert "SCRAPER_CHROME_LAZY" not in _grab(
+            POOL_PATH, "scraper_not_required", dedent=True
+        ), "no switch left in the predicate — state-only"
         lazy_idle = _stub(None, False)
         started = _stub(None, True)
         assert fn(lazy_idle) is True
-        ns2["SCRAPER_CHROME_LAZY"] = False
-        assert fn(lazy_idle) is False, "LAZY off → today's always-started behavior"
-        ns2["SCRAPER_CHROME_LAZY"] = True
         assert fn(started) is False, "launched once → its CDP is required again"
 
     def test_health_reports_scraper_chrome_state(self):

@@ -792,17 +792,15 @@ def job_restart(request, job_id):
             layer0_lane_for_restart,
             log_triage,
             restart_changed_vs_prior,
-            triage_mode,
             write_triage_decision,
         )
 
-        _mode = triage_mode()
         _lane_decision, _lane_why, _lane_stamp = "", "", ""
         _notes_val = _strip_scope_shortfall_notes(
             rerun_prompt or _post_or_old("notes", job.notes)
         )
         _fnotes_val = _restart_field_notes(request, job)
-        if _mode != "off" and restart_changed_vs_prior(
+        if restart_changed_vs_prior(
             job,
             notes=_notes_val,
             target_fields=_tf,
@@ -812,9 +810,7 @@ def job_restart(request, job_id):
         ):
             _cand, _cand_why = layer0_lane_for_restart(job, _tf)
             if _cand:
-                _lane_decision, _lane_why = _cand, _cand_why
-                if _mode == "on":
-                    _lane_stamp = _cand
+                _lane_decision, _lane_why, _lane_stamp = _cand, _cand_why, _cand
 
         new_job = ScrapeJob.objects.create(
             url=job.url,
@@ -854,20 +850,16 @@ def job_restart(request, job_id):
         )
 
         # [wave-78 A1] the decision artifact + the audit row land right
-        # after create (SessionLog needs the new row's id). observe logs the
-        # would-run verdict without stamping or writing an artifact.
+        # after create (SessionLog needs the new row's id).
         if _lane_decision:
-            if _mode == "on":
-                log_triage(new_job, 0, _lane_decision, _lane_why)
-                write_triage_decision(
-                    new_job,
-                    build_decision(
-                        job, new_job, _lane_decision, layer=0,
-                        rationale=_lane_why, model=None,
-                    ),
-                )
-            else:
-                log_triage(new_job, 0, _lane_decision, _lane_why, observe=True)
+            log_triage(new_job, 0, _lane_decision, _lane_why)
+            write_triage_decision(
+                new_job,
+                build_decision(
+                    job, new_job, _lane_decision, layer=0,
+                    rationale=_lane_why, model=None,
+                ),
+            )
 
         from .tasks import dispatch_scrape_job
 
@@ -2639,10 +2631,9 @@ def _fast_health_url() -> str:
     """[wave-93.3 D2] Fast-lane /health URL for the dashboard check.
 
     Shared resolver lives in browser_http (one implementation, no drift):
-    an explicit BROWSER_SERVICE_HEALTH_URL wins; otherwise BROWSER_SERVICE_URL
-    with its port swapped to the fast lane (8004). Import failure degrades to
-    today's legacy URL — the dashboard check must never break because of a
-    resolver problem.
+    BROWSER_SERVICE_URL with its port swapped to the fast lane (8004).
+    Import failure degrades to today's legacy URL — the dashboard check must
+    never break because of a resolver problem.
     """
     try:
         from agents.tools.browser_http import _health_url

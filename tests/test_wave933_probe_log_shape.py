@@ -51,7 +51,6 @@ import pytest  # noqa: E402
 from agents.tools import probe_tools as pt  # noqa: E402
 from scraper.models import ScrapeJob, SessionLog  # noqa: E402
 
-INFRA_ABORT_ENV = "SCRAPER_PROBE_INFRA_ABORT_N"
 
 _counter = [0]
 
@@ -127,8 +126,6 @@ def _rows(job_id: int) -> list[str]:
 
 
 def _walk(monkeypatch, exc: Exception, url: str, job_id: int) -> dict:
-    monkeypatch.delenv(INFRA_ABORT_ENV, raising=False)  # default = 4
-    monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
     monkeypatch.setattr(pt.httpx, "post", _exc_post(exc))
     monkeypatch.setattr(pt, "_verify_captcha_free", _no_captcha)
     return pt.run_probe_with_captcha_check(url, job_id=job_id)
@@ -186,8 +183,6 @@ def test_trying_log_has_full_url(monkeypatch):
     url = _long_url("?utm_campaign=w933")  # len(url) > 80
     assert len(url) > 80
     job = _job(url)
-    monkeypatch.delenv(INFRA_ABORT_ENV, raising=False)
-    monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
     monkeypatch.setattr(
         pt.httpx, "post",
         lambda url, json=None, timeout=None: _resp(
@@ -346,8 +341,6 @@ class TestPrefixAndCensusPins:
         url = _long_url()
         job = _job(url)
         # Main rung POST: 403 + Akamai → bypass POST: transport-refused.
-        monkeypatch.delenv(INFRA_ABORT_ENV, raising=False)
-        monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
         monkeypatch.setattr(
             pt.httpx,
             "post",

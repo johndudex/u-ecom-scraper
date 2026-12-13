@@ -178,8 +178,9 @@ class TestFastHealthSourcePins:
         assert '"0.0.0.0"' in src or "'0.0.0.0'" in src, "R14 #5 pin: bind 0.0.0.0"
         assert "FAST_HEALTH_PORT" in src
 
-    def test_kill_switch_present(self):
-        assert "BROWSER_SERVICE_FAST_HEALTH" in _fh_src()
+    def test_kill_switch_absent(self):
+        # [wave-93.5] the revert switch is deleted — the lane is always-on.
+        assert "BROWSER_SERVICE_FAST_HEALTH" not in _fh_src()
 
     def test_served_by_fast_lane(self):
         assert '"fast_lane"' in _fh_src()
@@ -376,14 +377,21 @@ class TestLiveSocket:
             raised = exc
         assert raised is not None and raised.code == 404
 
-    def test_kill_switch_skips_thread(self, monkeypatch):
+    def test_dead_switch_env0_still_starts_thread(self, monkeypatch):
+        # [wave-93.5] dead-switch regression: env=0 must NOT disable the lane.
         mod = _load_fast_health()
         monkeypatch.setenv("BROWSER_SERVICE_FAST_HEALTH", "0")
         monkeypatch.setenv("FAST_HEALTH_PORT", "0")
-        assert mod.start_fast_health(
+        handle = mod.start_fast_health(
             state_provider=_raw_healthy,
             heartbeat_reader=lambda: {"age_s": 0.0, "beat_count": 0},
-        ) is None, "kill switch read at start → no socket, no thread"
+        )
+        assert handle is not None, (
+            "the switch is gone — the lane always starts (thread + socket)"
+        )
+        thread, server = handle
+        assert thread.is_alive()
+        mod.stop_fast_health(handle)
 
 
 class TestLifespanAndServerPins:

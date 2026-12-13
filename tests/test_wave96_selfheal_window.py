@@ -367,27 +367,9 @@ class TestSuperviseA3Layers:
                 )
         assert rc == 0
 
-    def test_kill_switch_canary_disabled_never_posts(self):
-        # GREEN-pin (today there is no canary at all, so nothing POSTs — this
-        # pins that the SELFHEAL_CANARY=0 switch, once built, keeps the
-        # canary fully inert even on a permanently healthy /health lane).
-        calls = []
-
-        def _recorder(req, timeout=None):
-            calls.append(getattr(req, "method", "GET"))
-            raise AssertionError("no HTTP expected with SELFHEAL_CANARY=0")
-
-        with patch.dict(os.environ, {"SELFHEAL_CANARY": "0"}):
-            with patch.object(
-                selfheal.urllib.request, "urlopen", side_effect=_recorder
-            ):
-                rc = selfheal.supervise(
-                    _sleep_child(2),
-                    probe=lambda url, timeout: (True, False, "ok"),
-                    sleep=lambda _s: None,
-                )
-        assert rc == 0
-        assert calls == []
+    # [wave-93.5] the SELFHEAL_CANARY=0 disabled-canary test is dropped: the
+    # switch is deleted (the canary is ALWAYS-ON at DEFAULT_CANARY_URL;
+    # dead-switch pin in tests/test_wave935_bs_switch_removal.py).
 
     def test_knob_defaults(self):
         # RED (§1 row A3 knob list): defaults are the plan's numbers.

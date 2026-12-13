@@ -204,17 +204,6 @@ def _transport_on(monkeypatch):
 
 
 class TestRunnerStagingLoud:
-    def test_stage_declines_loudly_on_kill_switch(
-        self, runner, monkeypatch, caplog, _transport_on
-    ):
-        """SCRAPER_UC_TRANSPORT=0 → None AND the log names the kill switch
-        (today: a silent None the operator cannot tell from a healthy skip)."""
-        monkeypatch.setenv("SCRAPER_UC_TRANSPORT", "0")
-        with caplog.at_level(logging.INFO, logger="browser_service.scraper_runner"):
-            assert runner._stage_uc_relay_port() is None
-        assert "SCRAPER_UC_TRANSPORT" in caplog.text, (
-            "the kill-switch decline must be logged loudly"
-        )
 
     def test_stage_declines_loudly_without_creds(
         self, runner, monkeypatch, caplog, tmp_path, _transport_on

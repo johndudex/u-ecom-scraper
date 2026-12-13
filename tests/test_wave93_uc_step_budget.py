@@ -123,7 +123,7 @@ def _clean_probe_env(monkeypatch):
         UC_STEP_ENV,
     ):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv(probe.UC_TRANSPORT_ENV, raising=False)
+    monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
     probe._render_captured_html = ""
     yield
     probe._render_captured_html = ""
@@ -249,14 +249,16 @@ _D_FAIL = {"success": False, "status_code": 403, "blocked": True}
 @pytest.fixture()
 def d_ladder_env(monkeypatch):
     """Unit-pure django ladder: captcha check auto-clears, no cache IO
-    (wave-92 d_ladder_env parity)."""
+    (wave-92 d_ladder_env parity). The async floor is raised past every
+    payload this file pins so the rung WALLS (its actual subject) are
+    exercised on the sync surface — the async lane has its own suite."""
     monkeypatch.setattr(
         dj_pt, "_verify_captcha_free",
         lambda data: {"captcha_detected": False, "confidence": 1.0},
     )
     monkeypatch.setattr(dj_pt, "_get_cached_method", lambda domain: None)
     monkeypatch.setattr(dj_pt, "_save_probe_cache", lambda domain, data: None)
-    monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
+    monkeypatch.setenv("SCRAPER_PROBE_ASYNC_MIN_TIMEOUT_S", "1000")
 
 
 def _d_resp(payload: dict, status: int = 200):

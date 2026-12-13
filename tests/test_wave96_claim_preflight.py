@@ -295,33 +295,6 @@ class TestClaimPreflight:
         owner = h.lock.acquires[0][1]
         assert h.lock.releases == [(job.id, owner)], "R2-C2 release on park"
 
-    def test_kill_switch_off_is_byte_identical(self, monkeypatch):
-        """§3.5e kill switch: ``BROWSER_PREFLIGHT_AT_CLAIM=0`` → no /health
-        GET, no park, task proceeds exactly as pre-B5 (helper wired to
-        return False — if the gate leaked, this would park)."""
-        import scraper.tasks as wt
-        from scraper.models import ScrapeJob
-
-        monkeypatch.setenv(KILL_SWITCH, "0")
-        h = _harness(monkeypatch, healthy=False)
-        job = _make_pending_job()
-
-        wt.run_scrape_task(job.id)
-
-        job.refresh_from_db()
-        assert "preflight" not in h.events, "kill switch: no GET issued"
-        assert h.health_gets == []
-        assert h.park_calls == []
-        assert h.events.count("route") == 1
-        assert job.status == ScrapeJob.STATUS_RUNNING
-        src = inspect.getsource(wt.run_scrape_task)
-        assert "browser_service_healthy" in src, (
-            "the pre-flight must be wired inside the task body itself"
-        )
-        gate_src = inspect.getsource(wt._browser_preflight_at_claim_enabled)
-        assert KILL_SWITCH in gate_src, (
-            "the kill switch helper must read BROWSER_PREFLIGHT_AT_CLAIM"
-        )
 
     def test_helper_raise_fails_open(self, monkeypatch, caplog):
         """Fail-open discipline: an exception inside the pre-flight must

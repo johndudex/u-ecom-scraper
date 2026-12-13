@@ -633,15 +633,6 @@ PLAYWRIGHT_MCP_URL = config("PLAYWRIGHT_MCP_URL", default="http://browser_servic
 # underscored default ("browser_service:8001") which doesn't resolve on Railway
 # (Railway private DNS is hyphenated: "browser-service.railway.internal").
 BROWSER_SERVICE_URL = config("BROWSER_SERVICE_URL", default="http://browser_service:8001")
-# [wave-93.3 D2] Fast-lane /health override — ops rollback / deploy pinning
-# ONLY. Default EMPTY: the primary path DERIVES the health URL from
-# BROWSER_SERVICE_URL by swapping the port to the fast lane (8004; resolver
-# in agents/tools/browser_http.py:_health_url). Set it explicitly only to
-# pin the URL (e.g. roll back to http://browser-service:8001/health). Note
-# the hyphenated hostname: there is deliberately NO underscore default here
-# because Railway private DNS is hyphenated and an underscore would
-# DNS-fail — the exact trap documented on BROWSER_SERVICE_URL above.
-BROWSER_SERVICE_HEALTH_URL = config("BROWSER_SERVICE_HEALTH_URL", default="")
 # MCP token pairing (scratch/mcp/plan_django.md §4.5, W2) — DEDICATED Fernet
 # key for McpToken.paired_key_secret. NEVER MODEL_CONFIG_ENCRYPTION_KEY (no
 # shared blast radius with the LLM provider keys). Fail-closed on empty: unset
@@ -707,6 +698,12 @@ RETENTION_DAYS_MCP_PING_ROWS = config(
 # disables, same guard; rides the same purge_retention sweep.
 RETENTION_DAYS_MCP_ADMIN_AUDIT = config(
     "RETENTION_DAYS_MCP_ADMIN_AUDIT", default=365, cast=int
+)
+# TeamsDeliveryLog retention window (wave-89; R5 wiring) — the sweep in
+# scraper/retention.py reads this via getattr with the SAME 30 fallback, so
+# the wiring is byte-identical until tuned; days <= 0 disables.
+RETENTION_DAYS_TEAMS_DELIVERY_LOG = config(
+    "RETENTION_DAYS_TEAMS_DELIVERY_LOG", default=30, cast=int
 )
 # Where Django reaches the MCP service container (admin resync_catalog's
 # server-side served-catalog fetch — BROWSER_SERVICE_URL pattern: compose

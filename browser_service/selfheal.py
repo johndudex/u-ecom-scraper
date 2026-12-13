@@ -34,7 +34,7 @@ restart):
    the window; entries age out only by time; soft 503s never enter.
 3. **Probe-lane canary** (POST /probe-single for the service's own loopback
    /health via the fingerprint_chrome_none rung; SELFHEAL_CANARY_FAILS
-   consecutive hard fails; SELFHEAL_CANARY=0 disables) — probe-executor/
+   consecutive hard fails) — probe-executor/
    rung death invisible to /health. Arm-on-first-success: a canary that
    never succeeds stays LOG-ONLY. Skip-guard: a beat with
    gauges.probe_queue > 0 skips the POST (a busy lane is not a dead lane)
@@ -49,8 +49,8 @@ Honest limitation of layer 4: a wedge that CONSUMES its hung threads keeps
 the /proc count at baseline — that shape is covered by layer 2 (its
 /health flaps hard) or layer 3's hang-streak, NOT by this ceiling.
 
-Kill switch: BROWSER_SERVICE_SELFHEAL=0 execs the command directly with no
-supervision (previous behavior, byte-for-byte).
+Supervision is ALWAYS-ON (wave-93.5 removed the revert switch); replacement
+safety = git revert.
 """
 
 from __future__ import annotations
@@ -316,9 +316,7 @@ def _terminate(child: subprocess.Popen, grace_s: float, sleep) -> None:
     child.wait()
 
 
-def _build_canary() -> ProbeCanary | None:
-    if os.getenv("SELFHEAL_CANARY", "1") == "0":
-        return None
+def _build_canary() -> ProbeCanary:
     return ProbeCanary(int(os.getenv("SELFHEAL_CANARY_FAILS", DEFAULT_CANARY_FAILS)))
 
 
@@ -334,13 +332,8 @@ def supervise(
     """Run ``argv`` as a child under liveness supervision; return an exit
     code (never raises for child/supervisor outcomes). ``clock`` is injected
     so tests drive synthetic time (the window, streak timestamps and the
-    boot deadline all read it); ``canary`` defaults to env-built (or None
-    when SELFHEAL_CANARY=0) and may be injected for tests."""
-    if os.getenv("BROWSER_SERVICE_SELFHEAL", "") == "0":
-        # kill switch: previous behavior, byte-for-byte
-        os.execvp(argv[0], argv)
-        return 0  # unreachable; exec replaces the process
-
+    boot deadline all read it); ``canary`` defaults to env-built and may be
+    injected for tests."""
     interval_s = float(os.getenv("SELFHEAL_INTERVAL_S", DEFAULT_INTERVAL_S))
     fails_needed = int(os.getenv("SELFHEAL_FAILS", DEFAULT_FAILS))
     health_fails = int(os.getenv("SELFHEAL_HEALTH_FAILS", DEFAULT_HEALTH_FAILS))
@@ -362,7 +355,6 @@ def supervise(
     canary_timeout_s = float(
         os.getenv("SELFHEAL_CANARY_TIMEOUT_S", DEFAULT_CANARY_TIMEOUT_S)
     )
-    canary_url = os.getenv("SELFHEAL_CANARY_URL", DEFAULT_CANARY_URL)
     if canary is _AUTO:
         canary = _build_canary()
 
@@ -503,7 +495,7 @@ def supervise(
                     outcome = canary_attempt(
                         canary_endpoint,
                         canary_client_timeout_s,
-                        payload=canary_payload(canary_url, int(canary_timeout_s)),
+                        payload=canary_payload(DEFAULT_CANARY_URL, int(canary_timeout_s)),
                     )
                     canary_verdict = canary.observe(outcome)
                     if not canary.armed:

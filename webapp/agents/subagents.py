@@ -109,28 +109,6 @@ def _agent_llm_timeouts() -> dict[str, int]:
 _AGENT_LLM_TIMEOUTS: dict[str, int] = _agent_llm_timeouts()
 
 
-def _code_writer_streams() -> bool:
-    """[wave-58 guardian change 4] The writer lane streams its LLM calls.
-
-    RCA A7 (batch 613-616): the writer's client was built NON-streaming for
-    any non-litellp-prefixed model, so a slow generation produced ZERO bytes
-    until the whole per-call timeout — dead air the no-chunk watchdog cannot
-    see into, and the exact shape that burned 615s of a window that had less
-    than that left. Streaming surfaces a first chunk in seconds and lets
-    LLM_NO_CHUNK_TIMEOUT do its job. Writer-scoped ONLY: the analysis/tester
-    lanes keep the litellm-only default (their calls are short and their
-    prompts small). Kill-switch: ``CODE_WRITER_STREAMING=0``.
-    """
-    import os
-
-    return os.environ.get("CODE_WRITER_STREAMING", "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
-
-
 def _writer_no_chunk_timeout() -> float:
     """[wave-58 guardian change 5] The writer lane's no-chunk watchdog
     budget (env ``WRITER_LLM_NO_CHUNK_TIMEOUT``, default 300s).
@@ -1764,10 +1742,9 @@ def _build_agent(
     _install_invocation_cancellation()
     _model, _source = resolve_agent_model(prompt_stem)
     # [wave-58 guardian change 4] writer-scoped streaming (RCA A7): forced
-    # True for the writer lane (kill-switch CODE_WRITER_STREAMING=0), left
-    # None for every other agent so their clients keep the litellm-only
-    # default.
-    _writer_streams = prompt_stem == "code-writer" and _code_writer_streams()
+    # True for the writer lane, left None for every other agent so their
+    # clients keep the litellm-only default.
+    _writer_streams = prompt_stem == "code-writer"
     # [wave-68 D2] code-writer keeps its override branch whatever the source;
     # an ADMIN flip moves a non-writer onto the get_llm branch but with
     # retry_cfg=None + no per-agent timeout (behavior-preserving). The inner
@@ -3065,15 +3042,7 @@ def _field_guidance_section(state: dict) -> str:
         return ""
     # [wave-36 M7] Declaring ``field_notes`` in ScrapeState ACTIVATES this
     # section fleet-wide (undeclared keys were stripped before — the section
-    # was behavior-dead in real runs). Gate it behind the wave-36 kill-switch
-    # so FIELD_MAPPING_ENABLED=0 restores the exact pre-wave-36 behavior.
-    try:
-        from src.field_mapping import mapping_enabled
-
-        if not mapping_enabled():
-            return ""
-    except Exception:
-        pass
+    # was behavior-dead in real runs).
     lines = [
         f"- {name}: {notes[name]}"
         for name in list(notes)[:100]
@@ -3923,21 +3892,13 @@ def _summarize_test_report(state: dict) -> str:
     issues = report.get("issues", [])
     # [wave-93.4 P1 §3a] NOT-YOURS partition: proven non-code complaints
     # (wall/infra/harness) are stripped from the writer's fixable lists into
-    # an explicit NOT-YOURS section. Gated on the kill-switch HELPER, not
-    # stamp presence (master ADV-1 B4: a stamped report with the switch off
-    # renders legacy); partition by INDEX (master §3.1: duplicate issue
-    # dicts must not double-strip). Unstamped reports: the index set stays
-    # empty → the lists render ``issues`` verbatim → byte-identical output.
-    _cc_active = False
-    if isinstance(report, dict):
-        try:
-            from .nodes.route_after_testing import complaint_routing_enabled
-
-            _cc_active = complaint_routing_enabled() and isinstance(
-                report.get("complaint_classes"), dict
-            )
-        except Exception:
-            _cc_active = False
+    # an explicit NOT-YOURS section. Partition by INDEX (master §3.1:
+    # duplicate issue dicts must not double-strip). Unstamped reports: the
+    # index set stays empty → the lists render ``issues`` verbatim →
+    # byte-identical output.
+    _cc_active = isinstance(report, dict) and isinstance(
+        report.get("complaint_classes"), dict
+    )
     _not_yours_idx: set = set()
     if _cc_active:
         _not_yours_idx = {
@@ -5007,25 +4968,14 @@ def build_code_writer_message(state: dict) -> list:
     retry_section = ""
     test_report_path = f"workspace/{slug}/test_report.json"
     if state.get("test_report"):
-        # [wave-93.4 P1 §3b] Class-aware retry directive, gated on the
-        # kill-switch HELPER (lazy import — the house style here). The
-        # no-fixable branch is a hedge: the wall lane should have kept the
-        # writer out; if a legacy arm routes anyway, the brief hedges
-        # instead of silently pointing at unfixable issues.
+        # [wave-93.4 P1 §3b] Class-aware retry directive. The no-fixable
+        # branch is a hedge: the wall lane should have kept the writer out;
+        # if a legacy arm routes anyway, the brief hedges instead of silently
+        # pointing at unfixable issues.
         _cc_brief = None
-        try:
-            from .nodes.route_after_testing import (
-                complaint_routing_enabled as _cc_enabled,
-            )
-
-            if _cc_enabled():
-                _cc_candidate = (state.get("test_report") or {}).get(
-                    "complaint_classes"
-                )
-                if isinstance(_cc_candidate, dict):
-                    _cc_brief = _cc_candidate
-        except Exception:
-            _cc_brief = None
+        _cc_candidate = (state.get("test_report") or {}).get("complaint_classes")
+        if isinstance(_cc_candidate, dict):
+            _cc_brief = _cc_candidate
         if isinstance(_cc_brief, dict) and _cc_brief.get("primary_class"):
             if _cc_brief.get("has_fixable_issues"):
                 retry_section = (

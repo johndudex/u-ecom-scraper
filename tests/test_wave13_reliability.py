@@ -144,7 +144,6 @@ from src.field_verification import (  # noqa: E402
     _resolve_via_render,
     _strip_jsonld_selector,
     _walk_path,
-    verify_enabled,
 )
 
 
@@ -255,16 +254,6 @@ class TestResolveViaRender:
         assert sample == "$9"
 
 
-class TestVerifyEnabled:
-    def test_default_on(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SCRAPER_MAPPING_VERIFY", None)
-            assert verify_enabled() is True
-
-    def test_explicit_off(self):
-        for v in ("0", "false", "no", "off", "OFF"):
-            with mock.patch.dict(os.environ, {"SCRAPER_MAPPING_VERIFY": v}):
-                assert verify_enabled() is False, v
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

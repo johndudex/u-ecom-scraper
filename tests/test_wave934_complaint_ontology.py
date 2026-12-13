@@ -387,30 +387,7 @@ WALL_FIXTURE = {
 
 
 class TestKillSwitchAndPurity:
-    def test_kill_switch_off_skips_stamp(self, tmp_path, monkeypatch):
-        """1.10 — SCRAPER_COMPLAINT_ROUTING=off → stamp returns the report
-        unchanged, no key written, workspace file byte-identical."""
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        ws = tmp_path / "workspace" / "example-com"
-        ws.mkdir(parents=True)
-        report_bytes = json.dumps(WALL_FIXTURE)
-        (ws / "test_report.json").write_text(report_bytes)
-        report = json.loads(report_bytes)
-        out = rat.stamp_complaint_classes(
-            report, workspace_dir=str(ws), checkpoint_urls=128
-        )
-        assert "complaint_classes" not in out
-        assert (ws / "test_report.json").read_text() == report_bytes
 
-    def test_kill_switch_off_case_insensitive_and_default_on(self, monkeypatch):
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "  OFF ")
-        assert rat.complaint_routing_enabled() is False
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        assert rat.complaint_routing_enabled() is False
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "on")
-        assert rat.complaint_routing_enabled() is True
-        monkeypatch.delenv("SCRAPER_COMPLAINT_ROUTING", raising=False)
-        assert rat.complaint_routing_enabled() is True, "unset = default ON"
 
     def test_purity_source_scan(self):
         """1.11 — derive_complaint_classes performs zero I/O and zero LLM
@@ -422,9 +399,8 @@ class TestKillSwitchAndPurity:
         b = rat.derive_complaint_classes(dict(WALL_FIXTURE), checkpoint_urls=128)
         assert a == b
 
-    def test_complaint_verdict_gates(self, monkeypatch):
-        """_complaint_verdict: None when not dict / switch off / version!=1."""
-        monkeypatch.delenv("SCRAPER_COMPLAINT_ROUTING", raising=False)
+    def test_complaint_verdict_gates(self):
+        """_complaint_verdict: None when not a dict / version != 1."""
         assert rat._complaint_verdict(None) is None
         assert rat._complaint_verdict("nope") is None
         stamped = dict(WALL_FIXTURE)
@@ -432,15 +408,7 @@ class TestKillSwitchAndPurity:
         assert rat._complaint_verdict(stamped) == stamped["complaint_classes"]
         stamped["complaint_classes"]["version"] = 2
         assert rat._complaint_verdict(stamped) is None
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        stamped["complaint_classes"]["version"] = 1
-        assert rat._complaint_verdict(stamped) is None, (
-            "switch off → verdict None even for a STAMPED report (master "
-            "OFF-state contract: gate on the helper, not stamp presence)"
-        )
 
-    def test_env_constant_name(self):
-        assert rat.COMPLAINT_ROUTING_ENV == "SCRAPER_COMPLAINT_ROUTING"
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -503,12 +471,12 @@ class TestStampSeamWriteBack:
         assert calls["n"] == 1
 
     def test_graph_seam_sits_between_kyg_and_report_update(self):
-        """[ADV-1 note 8 + base §2d] The graph seam stamps AFTER the kyg
-        block and BEFORE ``update["test_report"] = report`` (which precedes
-        ``_preserve_test_report``), and is gated on the kill-switch helper —
-        checkpoint evidence is CURRENT-JOB (H3 does not protect across runs;
-        run_execution deletes it), and within-job banked>0 proves against the
-        CURRENT draft only up to the 2-retest bound."""
+        """[ADV-1 note 8 + base §2d] The graph seam stamps UNCONDITIONALLY
+        AFTER the kyg block and BEFORE ``update["test_report"] = report``
+        (which precedes ``_preserve_test_report``) — checkpoint evidence is
+        CURRENT-JOB (H3 does not protect across runs; run_execution deletes
+        it), and within-job banked>0 proves against the CURRENT draft only
+        up to the 2-retest bound."""
         gpath = os.path.join(ROOT, "webapp", "agents", "graph.py")
         with open(gpath, encoding="utf-8") as fh:
             src = fh.read()
@@ -523,8 +491,6 @@ class TestStampSeamWriteBack:
             "report update (which precedes _preserve_test_report) so the "
             "archived copy carries the class"
         )
-        i_gate = block.rindex("complaint_routing_enabled()", 0, i_stamp)
-        assert i_gate > i_kyg, "the stamp seam must be gated on complaint_routing_enabled()"
         assert "_read_discovery_checkpoint" in block[i_stamp:i_update], (
             "checkpoint_urls must come from _checkpoint_url_count("
             "_read_discovery_checkpoint(ws))"

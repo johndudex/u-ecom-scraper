@@ -124,9 +124,8 @@ def upstream():
 
 
 @pytest.fixture(autouse=True)
-def _relay_reset(monkeypatch):
-    """Isolate the process-level singleton + kill switch for every test."""
-    monkeypatch.delenv(uc_relay.UC_TRANSPORT_ENV, raising=False)
+def _relay_reset():
+    """Isolate the process-level singleton for every test."""
     uc_relay.stop_relay()
     uc_relay.set_credential_loader(None)
     yield
@@ -235,12 +234,6 @@ class TestRelayLifecycle:
         assert uc_relay.get_relay() is None
         assert uc_relay.get_relay_port() is None
 
-    def test_kill_switch_disables_relay(self, monkeypatch, upstream):
-        """SCRAPER_UC_TRANSPORT=0 → no relay, nothing binds (D8)."""
-        uc_relay.set_credential_loader(_creds(upstream.port))
-        monkeypatch.setenv(uc_relay.UC_TRANSPORT_ENV, "0")
-        assert uc_relay.get_relay() is None
-        assert uc_relay.get_relay_port() is None
 
     def test_singleton_and_shutdown(self, upstream):
         """Two get_relay() calls → one relay, one port; stop() then restart
@@ -287,6 +280,3 @@ class TestRelayLifecycle:
 
         assert uc_relay.resolve_residential_upstream(_boom) is None
 
-    def test_kill_switch_shape_default_is_on(self):
-        """D8: canonical probe.py:85 env shape — unset (default) is ON."""
-        assert uc_relay.uc_transport_enabled() is True

@@ -14,14 +14,13 @@ Layers (resolve_chain):
 3. abstaining fuzzy fallback (threshold 0.78; abstain on near-ties)
 4. verbatim passthrough == today's behavior
 
-Kill-switch: ``FIELD_MAPPING_ENABLED=0`` → identity (verbatim chips).
+Always-on since wave-93.5 (the FIELD_MAPPING_ENABLED kill switch is gone).
 """
 
 from __future__ import annotations
 
 import difflib
 import hashlib
-import os
 import re
 
 # ── Alias table (measured from prod failures + registry vocabulary) ─────────
@@ -62,7 +61,6 @@ ALIAS_FIELDS: dict[str, str] = {
     "currency code": "currency",
 }
 
-FIELD_MAPPING_ENABLED_ENV = "FIELD_MAPPING_ENABLED"
 # Bump when the alias table or the registry field vocabulary changes in a way
 # that must invalidate persisted blobs and Site caches.
 REGISTRY_VERSION = "wave36-1"
@@ -234,12 +232,6 @@ def rename_map_from_mapping(blob: dict | None) -> dict[str, str]:
 # ── Resolver (plan §1b): alias → LLM leg → abstaining fuzzy → verbatim ──────
 # Pure orchestration here; the LLM adapter is injected by the caller (tasks.py
 # wiring) so this module stays import-light and testable without Django.
-
-
-def mapping_enabled() -> bool:
-    """Kill-switch: FIELD_MAPPING_ENABLED=0 → identity everywhere."""
-    return str(os.environ.get(FIELD_MAPPING_ENABLED_ENV, "1")).strip().lower() \
-        not in ("0", "false", "no", "off")
 
 
 def content_hash_for(chips: list[str], page_type: str) -> str:

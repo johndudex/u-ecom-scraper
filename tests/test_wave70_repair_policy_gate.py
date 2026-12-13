@@ -65,13 +65,6 @@ class TestDeriveRepairPolicy:
         assert self._derive(True, True, "scraper") == "legacy"  # not a dict
         assert self._derive(True, True, {"target": "nonsense"}) == "legacy"
 
-    def test_kill_switch_forces_legacy(self, monkeypatch):
-        monkeypatch.setenv("WRITER_REPAIR_POLICY", "off")
-        assert self._derive(True, True, {"target": "scraper"}) == "legacy"
-        monkeypatch.setenv("WRITER_REPAIR_POLICY", "OFF")  # case-insensitive
-        assert self._derive(True, True, {"target": "scraper"}) == "legacy"
-        monkeypatch.setenv("WRITER_REPAIR_POLICY", "")
-        assert self._derive(True, True, {"target": "scraper"}) == "patch"
 
     def test_target_matching_is_case_insensitive_and_trimmed(self):
         assert self._derive(True, True, {"target": " Scraper "}) == "patch"

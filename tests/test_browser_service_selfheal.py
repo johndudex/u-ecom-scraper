@@ -35,8 +35,6 @@ django.setup()
 # test_w9_lazy_scraper_chrome.py).
 import importlib.util  # noqa: E402
 
-import pytest  # noqa: E402
-
 _SELFHEAL_PATH = os.path.join(ROOT, "browser_service", "selfheal.py")
 _spec = importlib.util.spec_from_file_location("browser_service_selfheal", _SELFHEAL_PATH)
 selfheal = importlib.util.module_from_spec(_spec)
@@ -167,16 +165,6 @@ class TestSupervise:
             sleep=lambda _s: None,
         )
         assert rc == 0
-    def test_kill_switch_execs_the_command_directly(self):
-        recorded = {}
-
-        def _fake_execvp(cmd, argv):
-            recorded["cmd"] = cmd
-            recorded["argv"] = argv
-            raise SystemExit(99)
-
-        with patch.object(selfheal.os, "execvp", side_effect=_fake_execvp):
-            with patch.dict(os.environ, {"BROWSER_SERVICE_SELFHEAL": "0"}):
-                with pytest.raises(SystemExit):
-                    selfheal.supervise(["uvicorn", "x:app"])
-        assert recorded["argv"][0] == "uvicorn"
+    # [wave-93.5] the BROWSER_SERVICE_SELFHEAL=0 execvp test is dropped: the
+    # revert switch is deleted (supervision is ALWAYS-ON; dead-switch pin in
+    # tests/test_wave935_bs_switch_removal.py).

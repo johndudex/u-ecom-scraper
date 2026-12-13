@@ -76,17 +76,6 @@ class TestTopRungBounce:
         )
         assert out is None, "exhausted ladder: strike 2 owns the exit"
 
-    def test_disabled_two_dim_ladder_declines(self, monkeypatch):
-        from agents.graph import _noop_strike1_ladder_bounce
-
-        monkeypatch.setattr(
-            "os.environ", {**os.environ, "SCRAPER_TWO_DIM_LADDER": "0"}
-        )
-        out = _noop_strike1_ladder_bounce(
-            _state("playwright", [{"strategy": "http_navigation"}]),
-            {"noop_fix_cycles": 1},
-        )
-        assert out is None
 
     def test_lower_rungs_still_move_strategy_not_tier(self, tiers_configured):
         from agents.graph import _noop_strike1_ladder_bounce

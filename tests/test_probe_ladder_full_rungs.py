@@ -172,34 +172,6 @@ class TestLadderWiring:
         assert result.get("success") is True
         assert result.get("method") == "cloak_none"
 
-    @pytest.mark.django_db
-    def test_kill_switch_off_keeps_the_walk_uc_free(self, monkeypatch):
-        """[wave-91 F5] SCRAPER_UC_TRANSPORT=0 in the django container: the
-        accessibility walk never SENDS the uc rung and the census is the
-        pre-wave ladder — the rollback is ladder-identical. Counterfactual:
-        with the switch unset the rung IS sent (the httpx.post here is faked,
-        so no browser ever launches)."""
-        from agents.tools import probe_tools
-
-        def fake_post(url, json=None, timeout=None):
-            return _resp({"success": False, "status_code": 403})
-
-        monkeypatch.setattr(probe_tools.httpx, "post", fake_post)
-        monkeypatch.setattr(probe_tools, "_verify_captcha_free",
-                            lambda data: {"captcha_detected": False})
-
-        monkeypatch.setenv("SCRAPER_UC_TRANSPORT", "0")
-        result = probe_tools.run_probe_with_captcha_check(
-            "https://example.com/p/9", job_id=0
-        )
-        assert "uc_residential" not in result.get("methods_tried", [])
-        assert set(result.get("methods_tried", [])) == set(_NAMES) - {"uc_residential"}
-
-        monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
-        result = probe_tools.run_probe_with_captcha_check(
-            "https://example.com/p/10", job_id=0
-        )
-        assert "uc_residential" in result.get("methods_tried", [])
 
     @pytest.mark.django_db
     def test_all_blocked_declares_probe_failed_with_full_census(self, monkeypatch):

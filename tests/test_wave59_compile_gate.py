@@ -112,10 +112,6 @@ class TestFallOpenAndKillSwitch:
         out = fs._syntax_gate_rejection(object())  # compile() raises TypeError
         assert out == "", "a checker malfunction must never block a write"
 
-    def test_kill_switch_disarms_gate0_only(self, monkeypatch):
-        monkeypatch.setenv("SCRAPER_DRAFT_SYNTAX_GATE", "0")
-        assert fs._syntax_gate_rejection(BAD_RE_LINE + "\n") == ""
-        assert fs._syntax_reject_streak["n"] == 0, "disarmed gate must not count"
 
     def test_gate0_wired_first_in_the_f821_seam(self):
         """Gate 0 runs before the ruff subprocess — cheapest first, and the
@@ -131,7 +127,6 @@ class TestFallOpenAndKillSwitch:
         i_ruff = src.index("subprocess.run(", i_outcome)
         i_gate0 = src.index("_syntax_gate_outcome(content)", i_outcome)
         assert i_outcome < i_gate0 < i_ruff
-        assert 'os.getenv("SCRAPER_DRAFT_SYNTAX_GATE", "1")' in src
 
 
 if __name__ == "__main__":

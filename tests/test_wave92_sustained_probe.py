@@ -173,7 +173,7 @@ def _clean_sustain_env(monkeypatch):
     around each test."""
     for name in (SUSTAIN_ENV, SUSTAIN_N_ENV, SUSTAIN_DELAY_ENV, SUSTAIN_BUDGET_ENV):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv(probe.UC_TRANSPORT_ENV, raising=False)
+    monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
     probe._render_captured_html = ""
     yield
     probe._render_captured_html = ""
@@ -406,61 +406,12 @@ def _arm_uc_rung(monkeypatch, html):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# S3 — kill switch off = byte-identical single-shot (GUARD PIN; passes
-# against today's code; its RED pairing is delivered by S1/S2's impl).
+# S3 — [wave-93.5] the SCRAPER_PROBE_SUSTAIN master toggle is DELETED, so the
+# kill-switch byte-identity class (5 single-shot pins) is dropped. Sustain is
+# ALWAYS-ON: the dead-switch pin (env=0 still sustains on single-shot fakes)
+# lives in tests/test_wave935_bs_switch_removal.py, and the S1/S2 default-on
+# matrix below now pins the only behavior there is.
 # ═══════════════════════════════════════════════════════════════════════════
-
-
-class TestS3KillSwitchByteIdentity:
-    def test_direct_http_single_shot_untouched(self, monkeypatch, sleep_recorder):
-        monkeypatch.setenv(SUSTAIN_ENV, "0")
-        calls = _arm_direct_http(monkeypatch, [(200, CLEAN_HTML)])
-        out = probe._try_direct_http(URL, timeout=10)
-        assert out is not None and out["success"] is True
-        assert calls == [200], "kill switch off → exactly ONE fetch"
-        assert set(out.keys()) == set(_DIRECT_SUCCESS_KEYS)
-        assert sleep_recorder == [], "no sleep on the single-shot path"
-
-    def test_fingerprint_single_shot_untouched(self, monkeypatch, sleep_recorder):
-        monkeypatch.setenv(SUSTAIN_ENV, "0")
-        calls = _arm_fingerprint(monkeypatch, [(200, CLEAN_HTML)])
-        out = probe._try_fingerprint(URL, "none", profile="chrome", timeout=10)
-        assert out is not None and out["success"] is True
-        assert calls == [200], "kill switch off → exactly ONE fetch"
-        assert set(out.keys()) == set(_FP_SUCCESS_KEYS)
-        assert sleep_recorder == []
-
-    def test_playwright_single_shot_untouched(self, monkeypatch, sleep_recorder):
-        monkeypatch.setenv(SUSTAIN_ENV, "0")
-        launches, gotos = _arm_browser_rung(
-            monkeypatch, [(200, CLEAN_HTML)], method="playwright"
-        )
-        out = probe._try_playwright(URL, "none", timeout=10)
-        assert out is not None and out["success"] is True
-        assert len(launches) == 1 and gotos == [URL], "ONE launch, ONE goto"
-        assert set(out.keys()) == set(_PW_SUCCESS_KEYS)
-        assert sleep_recorder == []
-
-    def test_cloak_single_shot_untouched(self, monkeypatch, sleep_recorder):
-        monkeypatch.setenv(SUSTAIN_ENV, "0")
-        launches, gotos = _arm_browser_rung(
-            monkeypatch, [(200, CLEAN_HTML)], method="cloak"
-        )
-        out = probe._try_cloak(URL, "none", timeout=10)
-        assert out is not None and out["success"] is True
-        assert len(launches) == 1 and gotos == [URL]
-        assert set(out.keys()) == set(_CLOAK_SUCCESS_KEYS)
-        assert sleep_recorder == []
-
-    def test_uc_single_shot_untouched(self, monkeypatch, sleep_recorder):
-        monkeypatch.setenv(SUSTAIN_ENV, "0")
-        _arm_uc_rung(monkeypatch, CLEAN_HTML)
-        out = probe._try_uc_residential(URL, "residential", timeout=10)
-        assert out is not None and out["success"] is True
-        assert len(_FakeSB.instances) == 1, "kill switch off → ONE SB session"
-        assert _FakeSB.instances[0].opens == [URL]
-        assert set(out.keys()) == set(_UC_SUCCESS_KEYS)
-        assert sleep_recorder == []
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1193,17 +1144,14 @@ class TestS7ObservabilityFields:
         )
 
     def test_unengaged_dicts_carry_no_sustained_keys(self, monkeypatch):
-        # kill-switch off AND initial-fail paths: zero new keys anywhere.
+        # initial-fail path (the verify-on-success-only contract): zero new
+        # keys anywhere. [wave-93.5] the env-flip half of this pin died with
+        # the SCRAPER_PROBE_SUSTAIN toggle — a success dict now ALWAYS
+        # carries the sustained_* observability keys (S7 below pins them).
         calls = _arm_fingerprint(monkeypatch, [(403, NOT_FOUND_HTML)])
         out = probe._try_fingerprint(URL, "none", profile="chrome", timeout=20)
         assert not any(k.startswith("sustained_") for k in out), (
             "initial-fail dict stays byte-identical"
-        )
-        monkeypatch.setenv(SUSTAIN_ENV, "0")
-        calls = _arm_fingerprint(monkeypatch, [(200, CLEAN_HTML)])
-        out = probe._try_fingerprint(URL, "none", profile="chrome", timeout=20)
-        assert not any(k.startswith("sustained_") for k in out), (
-            "kill-switch-off success dict stays byte-identical"
         )
 
 

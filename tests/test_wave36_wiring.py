@@ -72,15 +72,6 @@ class TestResolveFieldMapping:
         assert notes == {"product name": "include brand"}
         assert save_calls == []
 
-    def test_kill_switch_identity(self, monkeypatch):
-        from scraper.tasks import _resolve_field_mapping
-
-        monkeypatch.setenv("FIELD_MAPPING_ENABLED", "0")
-        job, save_calls = _job()
-        blob, resolved, _ = _resolve_field_mapping(job)
-        assert blob == {}
-        assert resolved == ["product name", "rrp"]
-        assert save_calls == []
 
     def test_no_chips_identity(self):
         from scraper.tasks import _resolve_field_mapping

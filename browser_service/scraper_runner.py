@@ -598,7 +598,7 @@ def _stage_uc_relay_port() -> int | None:
     never a silent None), and a staged port must pass an upstream
     preflight: a TCP-alive relay whose residential upstream is dead
     produced prod's ERR_SSL_PROTOCOL_ERROR scraper-lane death. Returns None
-    when the transport is off / unconfigured / unhealthy — the template
+    when the relay is unconfigured / unhealthy — the template
     then fails loudly rather than silently scraping proxyless. Proxy values
     are never logged.
     """
@@ -615,13 +615,6 @@ def _stage_uc_relay_port() -> int | None:
     # SAME creds source as probe.py's uc rung (it injects this loader family
     # at module import) — wave-93.2 recon verified the two paths identical.
     uc_relay.set_credential_loader(residential_upstream_loader)
-    if not uc_relay.uc_transport_enabled():
-        logger.warning(
-            "uc relay staging declined: %s=0 (kill switch) — the uc draft "
-            "will fail loudly unless it runs with --no-proxy",
-            uc_relay.UC_TRANSPORT_ENV,
-        )
-        return None
     port = uc_relay.get_relay_port()
     if not port:
         logger.warning(

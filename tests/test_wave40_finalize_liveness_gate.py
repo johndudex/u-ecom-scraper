@@ -189,20 +189,6 @@ def test_own_registration_does_not_block_own_delete(db, tmp_path, monkeypatch):
     reg.unregister("papier-com", mine.id, tok)
 
 
-@pytest.mark.django_db
-def test_kill_switch_always_tombstones(db, tmp_path, monkeypatch):
-    from django.conf import settings
-    from scraper import tasks as t
-    from scraper.models import ScrapeJob
-
-    _reg()
-    monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
-    mine = ScrapeJob.objects.create(url=PAPIER, status=ScrapeJob.STATUS_RUNNING)
-    ws = _workspace(tmp_path)
-    monkeypatch.setenv("FINALIZE_WORKSPACE_DELETE", "0")
-    assert t._maybe_delete_workspace(mine, ws) == "tombstoned"
-    assert not ws.exists()
-    assert (tmp_path / "workspace" / "_trash").exists()
 
 
 @pytest.mark.django_db

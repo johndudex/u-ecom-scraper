@@ -91,7 +91,8 @@ class TestDriverConnectClassifier:
     def test_relay_staging_decline_not_matched(self):
         """Relay staging declines are PRE-LAUNCH returns, not subprocess
         deaths — already loud via wave-93.2 D1; the relay arms are
-        deliberately excluded from this helper."""
+        deliberately excluded from this helper. (historical producer
+        removed w93.5 — the string stays as an inert classifier fixture)"""
         for stderr in (
             "uc relay staging declined: SCRAPER_UC_TRANSPORT=0 (kill switch)",
             "uc relay preflight FAILED (port 9): upstream dead",

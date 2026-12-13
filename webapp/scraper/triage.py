@@ -8,12 +8,8 @@ the row is created. Anything else (added field, unresolvable chip,
 identical schema, no prior) is left untriaged for Layer 1 (wave 79, one
 cheap small-model call in the celery task) or for today's path.
 
-Kill switch (A3): ``RERUN_TRIAGE`` ∈ {off, observe, on}, default **on**
-at merge, read AT CALL TIME (never cached — ops flips it without a
-redeploy; unknown values degrade to the default). ``off`` = every triage
-entry point is inert — byte-identical pipeline. ``observe`` = decisions
-are logged (``[TRIAGE-OBSERVE] would run ...``) but never stamped.
-``on`` = stamp + route.
+Rerun triage is PERMANENTLY ON (wave-93.5 removed the ``RERUN_TRIAGE``
+off/observe master): every triage entry point stamps + routes.
 
 The honest-reply short-circuit (user directive, A13): a chip the prior
 run DECLARED unavailable is excluded from the lane math — it is an honest
@@ -30,7 +26,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from datetime import datetime, timezone
 
@@ -40,21 +35,6 @@ LANE_REEXTRACT = "2_reextract"
 LANE_PATCH = "3_patch"
 LANE_SELECTIVE = "4_selective"
 LANE_FULL = "5_full"
-
-RERUN_TRIAGE_ENV = "RERUN_TRIAGE"
-
-
-def triage_mode() -> str:
-    """'off' | 'observe' | 'on' — read at CALL time, default 'on' (A3).
-
-    Any unknown value degrades to the default: a typo in the env must
-    never silently disable (or silently enable something unexpected).
-    """
-    raw = (os.environ.get(RERUN_TRIAGE_ENV) or "").strip().lower()
-    if raw in ("off", "observe", "on"):
-        return raw
-    return "on"
-
 
 # ─────────────────────── pure classifier (Layer 0) ──────────────────────────
 
@@ -274,12 +254,11 @@ def _slug_for_job(job) -> str:
         return ""
 
 
-def log_triage(job, layer, lane, rationale, *, observe=False) -> None:
+def log_triage(job, layer, lane, rationale) -> None:
     """One SessionLog audit row via lazy ``agents.graph._log_event_row``.
     Never raises."""
     try:
-        prefix = "[TRIAGE-OBSERVE] would run" if observe else "[TRIAGE]"
-        content = f"{prefix} layer={layer} lane={lane} rationale={rationale}"
+        content = f"[TRIAGE] layer={layer} lane={lane} rationale={rationale}"
         from agents.graph import _log_event_row
 
         _log_event_row(getattr(job, "id", 0) or 0, "triage", content)
@@ -605,12 +584,6 @@ def run_layer1_triage(job) -> str:
     is audited with one [TRIAGE] row. Never raises; NEVER finalizes the row
     (the caller owns the job's lifecycle)."""
     prior = _source_job(job)
-    # [A3 observe, live-caught on job 759] observe = the decision is AUDITED
-    # (one [TRIAGE-OBSERVE] would-run row) but NEVER stamped, never
-    # artifacted, and the caller takes today's path ("" lane). The router
-    # below already treats mode "off" separately; observe just needs the
-    # stamp side inert.
-    _observe = triage_mode() == "observe"
     lane, rationale, model = LANE_SELECTIVE, "", "small"
     try:
         from agents.llm import get_small_llm
@@ -631,12 +604,6 @@ def run_layer1_triage(job) -> str:
     except Exception as exc:
         lane, rationale = LANE_SELECTIVE, f"layer-1 triage degraded: {exc}"
         model = None
-    if _observe:
-        log_triage(
-            job, 1, lane,
-            f"would run lane={lane}: {rationale}", observe=True,
-        )
-        return ""
     try:
         job.triage_lane = lane
         job.save(update_fields=["triage_lane"])

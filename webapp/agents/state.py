@@ -46,9 +46,8 @@ class ScrapeState(TypedDict, total=False):
     # enforces; == target_fields verbatim when no mapping exists (byte-identical
     # legacy behavior). field_mapping = the chip→canonical resolution dict.
     # field_notes is written at tasks.py:_build_initial_state and read by the
-    # writer guidance builder — declared so it survives graph passes instead of
-    # being stripped (it has been behavior-dead until wave-36; gated behind
-    # FIELD_MAPPING_ENABLED).
+    # writer guidance builder — declared so it survives graph passes instead
+    # of being stripped (it has been behavior-live since wave-36).
     # TWO-VOCABULARY RULE: drafts emit BOTH canonical AND chip-verbatim keys, so
     # every consumer that runs BEFORE the record-key rename admits
     # resolved ∪ raw ∪ custom; resolved-only is correct only at the finalize
@@ -95,8 +94,8 @@ class ScrapeState(TypedDict, total=False):
     # [wave-82 G3] Stamped by check_tracker's selective rescrape — True when
     # the rerun's input_mode/search_criteria changed vs the prior completed
     # job (check_tracker._compute_rescrape_skip_flags 4th flag). The
-    # check_accessibility ladder re-walks navigation (browser_traverse) on it
-    # (gated by triage_mode(), A12). Declared per the wave-36 M7 rule —
+    # check_accessibility ladder re-walks navigation (browser_traverse) on
+    # it. Declared per the wave-36 M7 rule —
     # undeclared keys are silently stripped from node updates.
     nav_changed: bool
     # [wave-34 T34-2] check_accessibility proved the list_page seed is itself

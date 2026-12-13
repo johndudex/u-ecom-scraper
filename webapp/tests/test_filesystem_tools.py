@@ -16,7 +16,25 @@ Two related tool defects burned 2 of that job's 3 codegen cycles:
 from __future__ import annotations
 
 import pytest
-from agents.tools.filesystem_tools import get_filesystem_tools
+from agents.tools.filesystem_tools import (
+    get_filesystem_tools,
+    reset_writer_loop_breakers,
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_loop_breakers():
+    """[w93.5 suite hygiene] The wave-71 template-read guard is module-global
+    state (``template_read_gate``) that other suite files arm (wave-71 guard
+    tests; any test building a code-writer agent for embed_kind "file") and
+    historically never un-armed. In the combined gate (root tests/ +
+    webapp/tests/ in one process) the armed state reached this file and
+    TestReadFilePaging's workspace reads of templates/*.py got the REDIRECT
+    pointer instead of SNIPPED paging content. Reset before each test here so
+    this file's asserts pin the DEFAULT breaker state regardless of polluter."""
+    reset_writer_loop_breakers()
+    yield
+    reset_writer_loop_breakers()
 
 
 @pytest.fixture()

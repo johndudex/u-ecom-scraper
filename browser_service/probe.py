@@ -22,10 +22,8 @@ from src.page_analysis import (
     is_blocked,
 )
 from src.uc_relay import (
-    UC_TRANSPORT_ENV,
     get_relay_port,
     set_credential_loader,
-    uc_transport_enabled,
 )
 
 from .capacity import (
@@ -103,15 +101,8 @@ ESCALATION_STEPS = [
 # would silently change the TLS fingerprint this rung depends on).
 FINGERPRINT_PROFILES = ("chrome", "safari184")
 FINGERPRINT_METHOD_PREFIX = "fingerprint_"
-
-# "0" removes the rungs entirely and restores the pre-T3.8 ladder byte for
-# byte; anything else (including unset) keeps them. Fail-escalating: the
-# rungs only execute when every step above them already failed.
-FINGERPRINT_STEP_ENV = "SCRAPER_PROBE_FINGERPRINT_STEP"
-
-
-def fingerprint_step_enabled() -> bool:
-    return os.environ.get(FINGERPRINT_STEP_ENV, "1").strip().lower() != "0"
+# The rungs are ALWAYS-ON (wave-93.5 removed the SCRAPER_PROBE_FINGERPRINT_
+# STEP revert switch; they shipped as default rungs in wave-13).
 
 
 # ── [wave-92] sustained-fetch verification (verify-on-success-only) ────────
@@ -128,9 +119,8 @@ def fingerprint_step_enabled() -> bool:
 #
 # Cost discipline: verify-on-success-only — a rung failing its initial gate
 # pays ZERO extra fetches (most rungs 403 immediately; the loop is entered
-# only after the rung's own gate PASSED). Kill switch
-# ``SCRAPER_PROBE_SUSTAIN=0`` restores single-shot behavior byte for byte:
-# no extra fetches, no sleeps, no new dict keys anywhere.
+# only after the rung's own gate PASSED). Sustain is ALWAYS-ON (wave-93.5
+# removed the master toggle; there is no single-shot behavior anymore).
 #
 # The verdict's strength is bounded by its session model (stated, not
 # oversold): direct_http/fingerprint proxy tiers fetch from N independent
@@ -141,7 +131,6 @@ def fingerprint_step_enabled() -> bool:
 # session gets N pages (documented, owner-accepted residual risk). Same-URL
 # tolerance is necessary-not-sufficient for crawl tolerance, and CDN edge
 # caches can serve refetches without touching origin.
-SUSTAIN_ENV = "SCRAPER_PROBE_SUSTAIN"
 SUSTAIN_N_ENV = "SCRAPER_PROBE_SUSTAIN_N"
 SUSTAIN_DELAY_ENV = "SCRAPER_PROBE_SUSTAIN_DELAY_S"
 SUSTAIN_BUDGET_ENV = "SCRAPER_PROBE_SUSTAIN_BUDGET_S"
@@ -185,13 +174,6 @@ SUSTAIN_FAIL_REASONS = (
 sustain_caller_budget_s: contextvars.ContextVar = contextvars.ContextVar(
     "sustain_caller_budget_s", default=0.0
 )
-
-
-def sustained_probe_enabled() -> bool:
-    """Kill switch for the whole sustain phase. Mirrors
-    ``fingerprint_step_enabled()`` — call-time read, flip in Railway env
-    without redeploy. "0" → single-shot behavior byte-identical to today."""
-    return os.environ.get(SUSTAIN_ENV, "1").strip().lower() != "0"
 
 
 def _sustain_count() -> int:
@@ -527,22 +509,13 @@ def _fingerprint_steps_for_tier(proxy_tier: str) -> list[tuple[str, str]]:
 
 def active_escalation_steps() -> list[tuple[str, str]]:
     """The escalation ladder actually run: ``ESCALATION_STEPS`` with the
-    fingerprint rungs spliced in after each tier's plain-HTTP step (or the
-    unmodified base ladder when ``SCRAPER_PROBE_FINGERPRINT_STEP=0``).
+    fingerprint rungs spliced in after each tier's plain-HTTP step (always —
+    the rungs shipped as default in wave-13 and have no revert switch).
 
-    [wave-91 D8] the uc rung is additionally filtered out entirely while
-    ``SCRAPER_UC_TRANSPORT=0`` — with the switch on (default) the ladder is
-    the pre-wave behavior plus one last rung."""
-    if not uc_transport_enabled():
-        base = [
-            (name, tier)
-            for name, tier in ESCALATION_STEPS
-            if not name.startswith(UC_METHOD_PREFIX)
-        ]
-    else:
-        base = list(ESCALATION_STEPS)
-    if not fingerprint_step_enabled():
-        return base
+    [wave-91 D8, rung unconditional since wave-93.5] the uc rung rides the
+    same ladder — availability = residential tier configured + capacity +
+    relay creds, checked at rung time."""
+    base = list(ESCALATION_STEPS)
     steps: list[tuple[str, str]] = []
     for step_name, proxy_tier in base:
         steps.append((step_name, proxy_tier))
@@ -567,9 +540,9 @@ def parse_fingerprint_method(method_name: str) -> Optional[tuple[str, str]]:
 
 
 # ── [wave-91 D4/D8] uc_residential rung (UC mode + residential relay) ─────
-# ONE kill switch for the whole transport (D8), defined ONCE in
-# src/uc_relay.py and consumed here (imported as UC_TRANSPORT_ENV /
-# uc_transport_enabled); exactly "0" turns the rung off at call time.
+# The rung is UNCONDITIONAL (wave-93.5 removed the transport kill switch):
+# availability = residential tier configured + capacity + relay
+# creds, all checked at rung time.
 UC_METHOD_PREFIX = "uc_"
 # Residential-only (D4): the transport exists for PX-class blocks and
 # politeness says don't spend residential-class launches on lower tiers.
@@ -684,8 +657,8 @@ def run_probe(
 
     _log_step(
         f"Starting probe: render_js={render_js}, timeout={timeout}, "
-        f"start_method={start_method}, proxy_tier={proxy_tier}, "
-        f"fingerprint_step={fingerprint_step_enabled()}"
+        f"start_method={start_method}, proxy_tier={proxy_tier} "
+        "(fingerprint rungs always spliced — wave-93.5)"
     )
 
     if country is None:
@@ -1879,15 +1852,14 @@ def _try_direct_http(url: str, timeout: int = 15, proxy_tier: str = "none", coun
     3 incl. the initial), each re-applying this rung's own single-shot gate
     verbatim (2xx + >2000 bytes + not ``is_blocked(html[:5000])`` — no new
     detector). Verify-on-success-only: a rung failing its initial gate pays
-    ZERO extra fetches. ``SCRAPER_PROBE_SUSTAIN=0`` → single-shot, byte for
-    byte today's behavior.
+    ZERO extra fetches. (Sustain is unconditional — wave-93.5 removed the
+    master toggle.)
     """
     started = time.monotonic()
     result = _direct_http_fetch_once(url, timeout=timeout, proxy_tier=proxy_tier, country=country)
     if (
         result is not None
         and result.get("success")
-        and sustained_probe_enabled()
         and _sustain_count() >= 2
     ):
         return _sustained_verify(
@@ -2065,8 +2037,9 @@ def _try_fingerprint(
     fetches (default 3 incl. the initial), each re-applying this rung's own
     structured classifier verbatim (``_classify_block`` + the 2000-byte
     floor — the defect rungs fingerprint_chrome_none/residential are
-    precisely this class, jobs 2425/2427). Verify-on-success-only; the kill
-    switch restores single-shot byte for byte. The rung's single-shot dicts
+    precisely this class, jobs 2425/2427). Verify-on-success-only; sustain
+    is unconditional (wave-93.5 removed the toggle). The rung's single-shot
+    dicts
     deliberately carry NO ``needs_akamai_bypass``; the one exception is a
     mid-sustain measured block, where the driver copies
     ``_detect_akamai(failing fetch)`` per plan §3c.
@@ -2078,7 +2051,6 @@ def _try_fingerprint(
     if (
         result is not None
         and result.get("success")
-        and sustained_probe_enabled()
         and _sustain_count() >= 2
     ):
         return _sustained_verify(
@@ -2314,7 +2286,7 @@ def _try_playwright(
     once, paginate) — "one session gets N pages" is exactly the operational
     pattern PX rate-limits, so it is the strongest end-to-end claim. A ctx
     death mid-sequence IS a sustained failure and fails the tier honestly
-    (transport). Verify-on-success-only; kill switch → single-shot.
+    (transport). Verify-on-success-only.
     """
     ctx = None
     started = time.monotonic()
@@ -2331,7 +2303,6 @@ def _try_playwright(
         )
         if (
             result.get("success")
-            and sustained_probe_enabled()
             and _sustain_count() >= 2
         ):
             return _sustained_verify(
@@ -2390,7 +2361,6 @@ def _try_cloak(
         )
         if (
             result.get("success")
-            and sustained_probe_enabled()
             and _sustain_count() >= 2
         ):
             return _sustained_verify(
@@ -2485,7 +2455,7 @@ def _uc_fetch_once(
     fetch is its OWN complete SB session + relay (W91-11 forbids a 2nd
     ``uc_open`` in-session — a second open in one session dies after an
     error page), with the availability gates re-checked per fetch. Returns
-    None only when the rung is unavailable (kill switch, unconfigured tier,
+    None only when the rung is unavailable (unconfigured tier,
     capacity, no relay — classified ``capacity`` by the sustain driver);
     raises on session/transport death (classified ``transport``), with the
     orphan-kill hygiene running BEFORE the raise.
@@ -2502,16 +2472,13 @@ def _uc_fetch_once(
     geo-suffixed.
     """
     method_name = f"uc_{proxy_tier}"
-    if not uc_transport_enabled():
-        logger.info("UC rung: disabled (%s=0)", UC_TRANSPORT_ENV)
-        return None
     if not _proxy_tier_configured("residential"):
         return None
     if not _uc_capacity_available():
         return None
     relay_port = get_relay_port()
     if not relay_port:
-        logger.info("UC rung: relay unavailable (no creds/kill switch) — skipped")
+        logger.info("UC rung: relay unavailable (no creds) — skipped")
         return None
 
     proxy_arg = f"127.0.0.1:{relay_port}"
@@ -2656,7 +2623,8 @@ def _try_uc_residential(
     five rungs ("N cold sessions each got one page" does not prove one
     session gets N pages; documented, owner-accepted residual risk). The
     availability gates re-check per fetch (no hammering on refusal).
-    Verify-on-success-only; kill switch → single-shot byte for byte. A
+    Verify-on-success-only; sustain is unconditional (wave-93.5 removed the
+    toggle). A
     mid-sustain measured block keeps the uc D12 contract
     (``needs_akamai_bypass`` always False); session death is transport
     (never a block); capacity refusal is its own honest class.
@@ -2674,7 +2642,6 @@ def _try_uc_residential(
     if (
         result is not None
         and result.get("success")
-        and sustained_probe_enabled()
         and _sustain_count() >= 2
     ):
         return _sustained_verify(
@@ -2738,9 +2705,6 @@ def _navigate_uc_fetch(url: str, proxy_tier: str = "residential", timeout: int =
         "errors": [],
         "error": "",
     }
-    if not uc_transport_enabled():
-        failure["error"] = "uc transport disabled (SCRAPER_UC_TRANSPORT=0)"
-        return failure
     if not get_relay_port():
         failure["error"] = "uc relay unavailable (residential creds not configured?)"
         return failure

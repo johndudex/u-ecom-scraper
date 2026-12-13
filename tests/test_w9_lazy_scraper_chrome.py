@@ -42,12 +42,16 @@ def _read(path: str) -> str:
         return fh.read()
 
 
-def _load(monkeypatch, lazy="1", headless="0", display=":99"):
-    """Fresh browser_pool module with pinned env (module reads env at import)."""
-    monkeypatch.setenv("SCRAPER_CHROME_LAZY", lazy)
+def _load(monkeypatch, headless="0", display=":99"):
+    """Fresh browser_pool module with pinned env (module reads env at import).
+
+    [w93.5 A3] The SCRAPER_CHROME_LAZY setenv is gone: the env read was
+    removed in wave-93.5 (constant True, unconditional lazy). The live
+    CHROME_HEADLESS / DISPLAY setenv plumbing stays (browser_pool reads both
+    at import)."""
     monkeypatch.setenv("CHROME_HEADLESS", headless)
     monkeypatch.setenv("DISPLAY", display)
-    name = f"_bp_w9_{lazy}_{headless}_{display}"
+    name = f"_bp_w9_{headless}_{display}"
     spec = importlib.util.spec_from_file_location(name, POOL_PATH)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -67,7 +71,7 @@ def _stub_starters(bp, launches):
 
 class TestLazyBoot:
     def test_lazy_boot_never_starts_the_scraper_chrome(self, monkeypatch):
-        mod = _load(monkeypatch, lazy="1")
+        mod = _load(monkeypatch)
         assert mod.SCRAPER_CHROME_LAZY is True, "W9 default: lazy ON"
         bp = mod.BrowserPool()
         launches: list = []
@@ -79,21 +83,17 @@ class TestLazyBoot:
         assert bp.scraper_chrome_state() == "lazy_idle"
         assert bp.scraper_chrome_required() is False
 
-    def test_eager_boot_opt_out_still_works(self, monkeypatch):
-        mod = _load(monkeypatch, lazy="0")
-        assert mod.SCRAPER_CHROME_LAZY is False
-        bp = mod.BrowserPool()
-        launches: list = []
-        _stub_starters(bp, launches)
-        bp.startup()
-        assert launches == [1], "SCRAPER_CHROME_LAZY=0 restores eager start"
-        assert bp.scraper_chrome_state() == "up"
+    # [wave-93.5] the SCRAPER_CHROME_LAZY=0 eager-start opt-out test is
+    # dropped: the env read is deleted (lazy is unconditional; the dead-switch
+    # pin lives in tests/test_wave935_bs_switch_removal.py).
 
-    def test_default_flag_is_lazy_on(self):
+    def test_lazy_flag_is_unconditional(self):
         src = _read(POOL_PATH)
-        assert 'os.environ.get("SCRAPER_CHROME_LAZY", "1")' in src, (
-            "default ON is acceptable ONLY because the F1/F2-class guards are "
-            "test-locked in the same commit"
+        assert 'os.environ.get("SCRAPER_CHROME_LAZY"' not in src, (
+            "the env read is deleted — no env value restores eager start"
+        )
+        assert "SCRAPER_CHROME_LAZY = True" in src, (
+            "unconditional constant; name kept for health-state semantics"
         )
 
 

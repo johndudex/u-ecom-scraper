@@ -218,41 +218,6 @@ class TestWorkerLostRescue:
         assert job.redispatch_count == 0
         assert dispatched == []
 
-    def test_env_off_is_byte_identical(self, monkeypatch):
-        import scraper.tasks as wt
-        from scraper.models import ScrapeJob
-
-        monkeypatch.setenv("WORKER_LOST_RESCUE", "0")
-        dispatched = []
-        monkeypatch.setattr(
-            wt,
-            "dispatch_scrape_job",
-            lambda jid, **kw: dispatched.append((jid, kw)),
-        )
-
-        job = _make_running_job()
-        exc = _BilliardWorkerLost(-9)
-        _fire_death(job, exc)
-
-        job.refresh_from_db()
-        detail = _death_detail(exc)
-        expected = (
-            f"Worker child process died mid-job ({detail}). This class means "
-            f"the celery worker's child was SIGKILLed — almost always "
-            f"container memory pressure (OOM) or the "
-            f"{wt._RUN_TASK_TIME_LIMIT}s hard time limit. No Python ran "
-            f"after the kill, so no phase could finalize. Failed by the "
-            f"task-failure handler; acks_late=False means no redelivery — "
-            f"re-drive manually."
-        )
-        assert job.status == ScrapeJob.STATUS_FAILED
-        assert job.error_message == expected, (
-            "C6: kill switch must restore the wave-14 message byte-for-byte"
-        )
-        assert "[WORKER-LOST-OOM]" not in (job.error_message or "")
-        assert "failure_class" not in (job.error_message or "")
-        assert job.redispatch_count == 0
-        assert dispatched == []
 
     def test_poison_cap_blocks_second_rescue(self, monkeypatch):
         import scraper.tasks as wt

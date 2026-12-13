@@ -137,8 +137,11 @@ def _flagship_report() -> dict:
 
 
 @pytest.fixture()
-def killswitch_on(monkeypatch):
-    monkeypatch.delenv("SCRAPER_COMPLAINT_ROUTING", raising=False)
+def killswitch_on():
+    """[wave-93.5] was: pin SCRAPER_COMPLAINT_ROUTING on. The switch is
+    removed — routing is always on; the fixture stays so the requesters
+    need no edit."""
+    return None
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -622,19 +625,6 @@ class TestWave931RouterLevelPin:
         assert dest3 == "cleanup"
         assert "wall-terminal" in actions3
 
-    def test_kill_switch_off_replays_legacy_destinations(
-        self, tmp_path, monkeypatch
-    ):
-        """The OFF-state contract at the router seams: with the switch off a
-        STAMPED wall fixture routes byte-identically to legacy (the wall
-        lane and the conversion override are both inert)."""
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        rep = _flagship_report()
-        _stamp(rep, 128, tmp_path)
-        assert "complaint_classes" not in rep, "off → stamp is a no-op"
-        dest, actions = _drive(_state(rep), monkeypatch)
-        assert dest in ("scraper_analyzer", "code_writer")
-        assert "wall-retest" not in actions and "wall-terminal" not in actions
 
 
 if __name__ == "__main__":

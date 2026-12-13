@@ -26,22 +26,14 @@ import pytest  # noqa: E402
 from src.field_mapping import (  # noqa: E402
     _fuzzy_lookup,
     content_hash_for,
-    mapping_enabled,
     registry_field_names,
     rekey_field_notes,
     resolve_mapping,
 )
 
 
-class TestKillSwitchAndHash:
-    def test_enabled_by_default(self, monkeypatch):
-        monkeypatch.delenv("FIELD_MAPPING_ENABLED", raising=False)
-        assert mapping_enabled() is True
+class TestHashContract:
 
-    def test_disabled_by_env(self, monkeypatch):
-        for val in ("0", "false", "no", "off"):
-            monkeypatch.setenv("FIELD_MAPPING_ENABLED", val)
-            assert mapping_enabled() is False, val
 
     def test_hash_stable_and_sensitive(self):
         a1 = content_hash_for(["product name", "rrp"], "product")

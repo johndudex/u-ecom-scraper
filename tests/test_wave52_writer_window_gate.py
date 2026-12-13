@@ -143,11 +143,6 @@ class TestWriterWindowGate:
         assert _gate(canary, sleep=sleep) is True
         assert sleep.call_count == 1
 
-    def test_disabled_gate_is_invisible(self):
-        def canary(payload):
-            raise AssertionError("canary must not run when the gate is off")
-
-        assert _gate(canary, env={"WRITER_WINDOW_GATE": "0"}) is True
 
     def test_max_cycles_env_knob(self):
         def canary(payload):

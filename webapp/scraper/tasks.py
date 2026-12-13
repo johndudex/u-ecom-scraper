@@ -1476,22 +1476,13 @@ _WORKER_LOST_RESCUE_SENDER = "scraper.tasks.run_scrape_task"
 # [wave-96 C6] Machine-grepable tokens — message-only (no failure_class DB
 # column); they compose with site_history._OUTAGE_TOKENS ("workerlost" hits
 # the lowercased "WorkerLostError" in the detail). They are written ONLY
-# when the rescue is enabled and the death matched the shape (rescued OR
-# poison-cap-refused); WORKER_LOST_RESCUE=0 writes today's message without
-# any token.
+# when the death matched the shape (rescued OR poison-cap-refused).
 _WORKER_LOST_RESCUE_TOKEN = "[WORKER-LOST-OOM]"
 _WORKER_LOST_FAILURE_CLASS_TOKEN = "failure_class=worker_oom"
 # C2 floor = JOB_EXEC_LOCK_TTL_S (300, defined below) + 60: strictly above
 # the exec-lock TTL so the dead child's SETNX key has expired before the
 # re-entry attempts acquire (run_scrape_task refuses while held).
 _WORKER_LOST_RESCUE_FLOOR_S = 360
-
-
-def _worker_lost_rescue_enabled() -> bool:
-    """[wave-96 C6] Kill switch: ``WORKER_LOST_RESCUE=0`` restores the
-    wave-14 behavior byte-for-byte (no rescue, no tokens anywhere). Read at
-    call time so operators can flip it without a redeploy."""
-    return os.environ.get("WORKER_LOST_RESCUE", "1") != "0"
 
 
 def _worker_lost_rescue_max() -> int:
@@ -1634,12 +1625,11 @@ def _on_task_process_death(
         if exitcode is not None:
             detail += f" (exitcode={exitcode})"
         if (
-            _worker_lost_rescue_enabled()
-            and isinstance(exception, _BilliardWorkerLostError)
+            isinstance(exception, _BilliardWorkerLostError)
             and getattr(sender, "name", None) == _WORKER_LOST_RESCUE_SENDER
         ):
             # [wave-96 B1] Shape gate (C1) passed: a WorkerLost death of the
-            # MAIN scrape task with the kill switch off. The RUNNING-only
+            # MAIN scrape task. The RUNNING-only
             # guard above is what makes this race-safe with cancel/watchdog
             # (both stamp terminal BEFORE revoke) — kept strictly as-is.
             _rescue_or_refuse_worker_lost(job, detail)
@@ -2112,13 +2102,6 @@ def _log_silent_gap(job: ScrapeJob) -> None:
     )
 
 
-def _browser_preflight_at_claim_enabled() -> bool:
-    """[wave-96 B5] Kill switch: ``BROWSER_PREFLIGHT_AT_CLAIM=0`` restores
-    the pre-B5 claim path byte-for-byte (no /health GET, no claim-time
-    park). Read at call time so operators can flip it without a redeploy."""
-    return os.environ.get("BROWSER_PREFLIGHT_AT_CLAIM", "1") != "0"
-
-
 @shared_task(
     bind=True,
     max_retries=1,
@@ -2218,43 +2201,43 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
     #   the lock, and a missed release means the resumer's re-dispatch
     #   refuses at acquire and the row strands forever — invisible to the
     #   wave-15 sweep AND cleanup_stuck_jobs.
-    if _browser_preflight_at_claim_enabled():
-        from agents.tools.browser_http import (  # function-level like cancel_scrape
-            browser_service_healthy,
-            park_job_for_browser_service,
-        )
+    # Claim-time browser preflight — unconditional [wave-96 B5].
+    from agents.tools.browser_http import (  # function-level like cancel_scrape
+        browser_service_healthy,
+        park_job_for_browser_service,
+    )
 
-        try:
-            _gw_healthy = browser_service_healthy()
-        except Exception as exc:
-            # Fail-open. The helper's own contract swallows Exception today
-            # (verified-R1: every path returns a bool), so this arm is
-            # defense-in-depth against a future contract change — a
-            # pre-flight bug must never take down healthy-job starts. Park
-            # decisions happen ONLY on a definitive False verdict.
-            logger.warning(
-                "Job %d: [BROWSER-PREFLIGHT] /health probe errored (%s) — "
-                "proceeding (fail-open)",
-                job_id,
-                exc,
-            )
-            _gw_healthy = True
-        if not _gw_healthy:
-            park_job_for_browser_service(
-                job_id,
-                "[BROWSER-PREFLIGHT] browser_service /health unhealthy at "
-                "claim time (refused/timeout/503/degraded-not-browsable) — "
-                "parked for the beat resumer",
-            )
-            # [R2-C2] Same owner token the claim minted above.
-            _exec_lock.release(job_id, owner=_exec_token)
-            logger.warning(
-                "Job %d: [BROWSER-PREFLIGHT] browser_service dead at claim — "
-                "parked (browser_unavailable), exec lock released; the beat "
-                "resumer re-drives it when /health recovers",
-                job_id,
-            )
-            return
+    try:
+        _gw_healthy = browser_service_healthy()
+    except Exception as exc:
+        # Fail-open. The helper's own contract swallows Exception today
+        # (verified-R1: every path returns a bool), so this arm is
+        # defense-in-depth against a future contract change — a
+        # pre-flight bug must never take down healthy-job starts. Park
+        # decisions happen ONLY on a definitive False verdict.
+        logger.warning(
+            "Job %d: [BROWSER-PREFLIGHT] /health probe errored (%s) — "
+            "proceeding (fail-open)",
+            job_id,
+            exc,
+        )
+        _gw_healthy = True
+    if not _gw_healthy:
+        park_job_for_browser_service(
+            job_id,
+            "[BROWSER-PREFLIGHT] browser_service /health unhealthy at "
+            "claim time (refused/timeout/503/degraded-not-browsable) — "
+            "parked for the beat resumer",
+        )
+        # [R2-C2] Same owner token the claim minted above.
+        _exec_lock.release(job_id, owner=_exec_token)
+        logger.warning(
+            "Job %d: [BROWSER-PREFLIGHT] browser_service dead at claim — "
+            "parked (browser_unavailable), exec lock released; the beat "
+            "resumer re-drives it when /health recovers",
+            job_id,
+        )
+        return
 
     # Same-site serialization, slug-scoped [wave-74 T3, jobs 1827/1828]:
     # workspace/{slug}/ is shared by every job of the same host (_generate_slug
@@ -2388,8 +2371,8 @@ def run_scrape_task(self, job_id: int, rescrape: bool = False, force_full: bool 
         with _invocation_scope(job):
             # [wave-79] The lane router replaces the direct graph call: lane
             # 1/2 executors run pre-graph (no writer, no tester); everything
-            # else — and every RERUN_TRIAGE=off row — takes today's graph
-            # path. The Layer-1 LLM call rides the usage-recording scope.
+            # else takes today's graph path. The Layer-1 LLM call rides the
+            # usage-recording scope.
             _route_job_lane(job, rescrape=rescrape, force_full=force_full)
     except SoftTimeLimitExceeded:
         # [wave-37 W37-3a] The soft-limit kill lands mid-graph; finalize from
@@ -2986,7 +2969,6 @@ def _resolve_field_mapping(
     try:
         from src.field_mapping import (
             content_hash_for,
-            mapping_enabled,
             rekey_field_notes,
             rename_map_from_mapping,
             resolve_mapping,
@@ -2998,7 +2980,7 @@ def _resolve_field_mapping(
 
     if (getattr(job, "created_via", "") or "") == "api":
         return _identity()
-    if not mapping_enabled() or not raw_chips:
+    if not raw_chips:
         return _identity()
 
     try:
@@ -3533,37 +3515,23 @@ def _diagnose_no_execution(site_slug: str, job_id: int) -> str:
             )
             # [wave-93.4 P1 §2e] Complaint class BEFORE the issue sentence
             # (master BUILDER NOTES item 6 — the BETWEEN placement): a
-            # 2000-char truncation can never cut the class. Gated on the
-            # kill-switch HELPER (lazy import — house style :353/:437), not
-            # stamp presence: a stamped report with the switch off renders
-            # the legacy text byte-identically. The clause vocabulary
-            # (wall/infra/harness/code/mapping, writer-fixable, checkpoint
-            # banked, digits) contains no site_history non-wall/outage token
-            # and sits OUTSIDE the discriminator's issue-text window, so
-            # Class A wall-evidence classification is unchanged.
-            try:
-                from agents.nodes.route_after_testing import (
-                    complaint_routing_enabled,
+            # 2000-char truncation can never cut the class. The clause
+            # vocabulary (wall/infra/harness/code/mapping, writer-fixable,
+            # checkpoint banked, digits) contains no site_history
+            # non-wall/outage token and sits OUTSIDE the discriminator's
+            # issue-text window, so Class A wall-evidence classification is
+            # unchanged.
+            _cc_term = (
+                report.get("complaint_classes") if isinstance(report, dict) else None
+            )
+            if isinstance(_cc_term, dict) and _cc_term.get("primary_class"):
+                _verdict += (
+                    f" Complaint class: {_cc_term['primary_class']}"
+                    f" (writer-fixable: "
+                    f"{'yes' if _cc_term.get('has_fixable_issues') else 'no'};"
+                    f" checkpoint banked: "
+                    f"{_cc_term.get('checkpoint_urls', 'n/a')} URLs)"
                 )
-
-                if complaint_routing_enabled():
-                    _cc_term = (
-                        report.get("complaint_classes")
-                        if isinstance(report, dict)
-                        else None
-                    )
-                    if isinstance(_cc_term, dict) and _cc_term.get(
-                        "primary_class"
-                    ):
-                        _verdict += (
-                            f" Complaint class: {_cc_term['primary_class']}"
-                            f" (writer-fixable: "
-                            f"{'yes' if _cc_term.get('has_fixable_issues') else 'no'};"
-                            f" checkpoint banked: "
-                            f"{_cc_term.get('checkpoint_urls', 'n/a')} URLs)"
-                        )
-            except Exception:
-                pass
             if _first_high:
                 _verdict += f" First high-severity issue: {_first_high}"
             return _verdict[:2000]
@@ -4310,10 +4278,8 @@ def _real_items_evidence(
     (c) exist. Every read error degrades to ``(0, "")`` — a rescue must never
     fail a job on OUR OWN read error.
 
-    Kill switch: ``REAL_ITEMS_RESCUE_ENABLED=0`` (default on).
+    Kill switch: removed in wave-93.5 — the evidence read is unconditional.
     """
-    if os.getenv("REAL_ITEMS_RESCUE_ENABLED", "1") == "0":
-        return 0, ""
     state = final_state or {}
     started = getattr(job, "started_at", None)
     if not slug or started is None:
@@ -4769,8 +4735,8 @@ def _maybe_delete_workspace(job: ScrapeJob, ws) -> str:
     3. Blocked → tombstone (same-filesystem rename into
        ``workspace/_trash/{slug}-{job_id}-{ns}/``, no data loss — the zombie's
        ``os.makedirs`` then recreates a fresh empty workspace harmlessly).
-       Unblocked → delete, unless ``FINALIZE_WORKSPACE_DELETE=0`` forces the
-       tombstone everywhere (there is no old-behaviour mode; rollback = revert).
+       Unblocked → delete (the tombstone-everywhere kill mode was removed
+       in wave-93.5; rollback = revert).
 
     Returns ``"deleted"``, ``"tombstoned"`` or ``"kept"`` (blocked but the
     rename failed, or there was nothing to dispose of).
@@ -4780,8 +4746,6 @@ def _maybe_delete_workspace(job: ScrapeJob, ws) -> str:
         slug, job.id, invocation_registry.current_token()
     )
     blocked = invocation_registry.delete_blocked_reason(slug, exclude_job_id=job.id)
-    if not blocked and os.environ.get("FINALIZE_WORKSPACE_DELETE", "1") == "0":
-        blocked = "FINALIZE_WORKSPACE_DELETE=0 (always tombstone)"
     if blocked:
         logger.warning(
             "Job %d: NOT deleting workspace/%s — %s", job.id, slug, blocked
@@ -5712,14 +5676,6 @@ def _project_rows(rows: list, mapping: dict, resolved_fields: list) -> list:
 _LANE1_INCONCLUSIVE_MARKERS = ("timeout", "503", "connection", "refused")
 
 
-def _lane1_code_patch_enabled() -> bool:
-    """[wave-85] The lane-1 patch kill switch. Default ON ("1");
-    "0"/"false"/"no"/"off" → lane 1 is byte-identical to today (no Step
-    rows, no FM writes beyond today's, no decision ``extra``)."""
-    raw = (os.getenv("LANE1_CODE_PATCH", "1") or "").strip().lower()
-    return raw not in ("0", "false", "no", "off")
-
-
 def _lane1_test_budget(job: ScrapeJob) -> float:
     """[wave-85 fold #11] Bounded wall for the patched-scraper test run.
 
@@ -5760,8 +5716,8 @@ def _run_project_only_job(job: ScrapeJob) -> None:
     (sole delta = a declared-unavailable chip) stamps the field and runs
     NOTHING.
 
-    [wave-85] When ``LANE1_CODE_PATCH`` is on (default) and the production
-    ``scrapers/{slug}/scraper.py`` exists, lane 1 additionally PATCHES it to
+    [wave-85] When the production ``scrapers/{slug}/scraper.py`` exists,
+    lane 1 additionally PATCHES it to
     the new schema (``scraper_patch.apply_schema_patch`` — pure, no LLM) and
     gates promotion behind a DETERMINISTIC bounded test run of the patched
     bytes via ``run_existing_scraper`` (fold #7 gate: error / zero rows / a
@@ -5770,8 +5726,7 @@ def _run_project_only_job(job: ScrapeJob) -> None:
     test failure → lane 3 escalation with NOTHING published (md5 invariant).
     A production scraper that is ABSENT skips patch+test with an honest
     decision record and keeps today's fast COMPLETED path (fold #8 — NOT an
-    escalation). Under the kill switch lane 1 is byte-identical to today
-    (no Step rows, no extra decision block)."""
+    escalation)."""
     import scraper.triage as triage_mod
 
     slug = _generate_slug(job.url or "")
@@ -5871,8 +5826,7 @@ def _run_project_only_job(job: ScrapeJob) -> None:
     # ── [wave-85] Mechanical scraper patch + deterministic test gate. ─────
     # All job-row writes sit AFTER the last failure point (critique-B
     # discipline): nothing below mutates job fields until the promote has
-    # succeeded. The whole add-on gates on LANE1_CODE_PATCH (off → the code
-    # below never runs and lane 1 stays byte-identical to today).
+    # succeeded.
     patch_block: dict = {
         "attempted": False,
         "applied": False,
@@ -5882,275 +5836,274 @@ def _run_project_only_job(job: ScrapeJob) -> None:
         "no_production_scraper": False,
         "promoted": False,
     }
-    if _lane1_code_patch_enabled():
-        import hashlib
+    import hashlib
 
-        import scraper.scraper_patch as scraper_patch
-        from scraper.site_match import find_site
+    import scraper.scraper_patch as scraper_patch
+    from scraper.site_match import find_site
 
-        _triage_exec_heartbeat(
-            job, "lane 1 patch: resolving site + reading production scraper.py"
+    _triage_exec_heartbeat(
+        job, "lane 1 patch: resolving site + reading production scraper.py"
+    )
+    # Fold #2: the tester is unbounded without a slug (scraper_exec
+    # silently drops the payload) — never run it without a Site row.
+    site = find_site(job.url)
+    if site is None:
+        _lane_fail_and_escalate(
+            job, site_slug=slug,
+            reason="lane 1 patch: no Site row — tester unbounded",
+            next_lane=ScrapeJob.LANE_PATCH,
         )
-        # Fold #2: the tester is unbounded without a slug (scraper_exec
-        # silently drops the payload) — never run it without a Site row.
-        site = find_site(job.url)
-        if site is None:
+        return
+    import src.artifacts as artifacts
+
+    prod_key = artifacts.scrapers_key(slug, "scraper.py")
+    try:
+        prod_bytes = artifacts.read(prod_key)
+    except Exception:
+        prod_bytes = None
+    if prod_bytes is None:
+        # Fold #8: escalation is for patch-REFUSAL classes, not absent
+        # files — honest record, skip patch+test, keep the fast path.
+        patch_block["attempted"] = True
+        patch_block["no_production_scraper"] = True
+    else:
+        patch_block["scraper_md5_before"] = hashlib.md5(prod_bytes).hexdigest()
+        patched, reason = scraper_patch.apply_schema_patch(
+            prod_bytes.decode("utf-8"), mapping, resolved_fields
+        )
+        if reason.startswith("already-applied:"):
+            # §0.4 / fold #9: a matching stamp + byte identity
+            # certifies a prior PASSING test — skip the test run, md5
+            # unchanged.
+            patch_block["attempted"] = True
+            patch_block["already_applied"] = True
+            patch_block["stamp"] = reason.split(":", 1)[1]
+            patch_block["scraper_md5_after"] = patch_block[
+                "scraper_md5_before"
+            ]
+            patch_block["note_concurrency"] = (
+                "same-site concurrent patch is last-writer-wins "
+                "(accepted; wave-74 arbitration covers the scrape slot "
+                "only)"
+            )
+        elif patched is None:
+            # Patch refusal → lane 3 (bypass lane 2). NOTHING published,
+            # md5 untouched, no candidate.
+            from agents.graph import _notify_phase
+
+            _notify_phase(job.id, "testing", "failed")
             _lane_fail_and_escalate(
                 job, site_slug=slug,
-                reason="lane 1 patch: no Site row — tester unbounded",
+                reason=f"lane 1 patch refusal: {reason}",
                 next_lane=ScrapeJob.LANE_PATCH,
             )
             return
-        import src.artifacts as artifacts
-
-        prod_key = artifacts.scrapers_key(slug, "scraper.py")
-        try:
-            prod_bytes = artifacts.read(prod_key)
-        except Exception:
-            prod_bytes = None
-        if prod_bytes is None:
-            # Fold #8: escalation is for patch-REFUSAL classes, not absent
-            # files — honest record, skip patch+test, keep the fast path.
-            patch_block["attempted"] = True
-            patch_block["no_production_scraper"] = True
         else:
-            patch_block["scraper_md5_before"] = hashlib.md5(prod_bytes).hexdigest()
-            patched, reason = scraper_patch.apply_schema_patch(
-                prod_bytes.decode("utf-8"), mapping, resolved_fields
-            )
-            if reason.startswith("already-applied:"):
-                # §0.4 / fold #9: a matching stamp + byte identity
-                # certifies a prior PASSING test — skip the test run, md5
-                # unchanged.
+            # Fold #11: the budget gate comes BEFORE the candidate write
+            # — a non-positive wall means feature-off: skip patch+test,
+            # keep today's fast path with the OLD scraper bytes.
+            budget = _lane1_test_budget(job)
+            if budget <= 0:
                 patch_block["attempted"] = True
-                patch_block["already_applied"] = True
-                patch_block["stamp"] = reason.split(":", 1)[1]
-                patch_block["scraper_md5_after"] = patch_block[
-                    "scraper_md5_before"
-                ]
+                patch_block["refusal_reason"] = "budget-off"
                 patch_block["note_concurrency"] = (
                     "same-site concurrent patch is last-writer-wins "
-                    "(accepted; wave-74 arbitration covers the scrape slot "
-                    "only)"
+                    "(accepted; wave-74 arbitration covers the scrape "
+                    "slot only)"
                 )
-            elif patched is None:
-                # Patch refusal → lane 3 (bypass lane 2). NOTHING published,
-                # md5 untouched, no candidate.
-                from agents.graph import _notify_phase
-
-                _notify_phase(job.id, "testing", "failed")
-                _lane_fail_and_escalate(
-                    job, site_slug=slug,
-                    reason=f"lane 1 patch refusal: {reason}",
-                    next_lane=ScrapeJob.LANE_PATCH,
-                )
-                return
             else:
-                # Fold #11: the budget gate comes BEFORE the candidate write
-                # — a non-positive wall means feature-off: skip patch+test,
-                # keep today's fast path with the OLD scraper bytes.
-                budget = _lane1_test_budget(job)
-                if budget <= 0:
-                    patch_block["attempted"] = True
-                    patch_block["refusal_reason"] = "budget-off"
-                    patch_block["note_concurrency"] = (
-                        "same-site concurrent patch is last-writer-wins "
-                        "(accepted; wave-74 arbitration covers the scrape "
-                        "slot only)"
-                    )
-                else:
-                    from src.field_mapping import rename_map_from_mapping
+                from src.field_mapping import rename_map_from_mapping
 
-                    patch_block["attempted"] = True
-                    stamp = scraper_patch.schema_patch_stamp(
-                        resolved_fields,
-                        rename_map_from_mapping({"mapping": mapping}),
+                patch_block["attempted"] = True
+                stamp = scraper_patch.schema_patch_stamp(
+                    resolved_fields,
+                    rename_map_from_mapping({"mapping": mapping}),
+                )
+                candidate_key = (
+                    f"scrapers/{slug}/jobs/scraper-{job.id}"
+                    ".w85candidate.py"
+                )
+                try:
+                    artifacts.write(
+                        candidate_key, patched.encode("utf-8")
                     )
-                    candidate_key = (
-                        f"scrapers/{slug}/jobs/scraper-{job.id}"
-                        ".w85candidate.py"
-                    )
-                    try:
-                        artifacts.write(
-                            candidate_key, patched.encode("utf-8")
-                        )
-                    except Exception as exc:
-                        from agents.graph import _notify_phase
-
-                        _notify_phase(job.id, "testing", "failed")
-                        _lane_fail_and_escalate(
-                            job, site_slug=slug,
-                            reason=(
-                                "lane 1 patch: candidate write failed: "
-                                f"{exc}"
-                            ),
-                            next_lane=ScrapeJob.LANE_PATCH,
-                        )
-                        return
+                except Exception as exc:
                     from agents.graph import _notify_phase
 
-                    _notify_phase(job.id, "testing", "running")
-                    # Fold #3: sample scoping — string-check the patched
-                    # source for --sample argparse support; a full run only
-                    # when the scraper can't scope itself.
-                    cli_args = ["--sample"] if "--sample" in patched else []
-                    _triage_exec_heartbeat(
-                        job,
-                        f"testing patched scraper {candidate_key} "
-                        f"(budget={budget:.0f}s, args={cli_args})",
+                    _notify_phase(job.id, "testing", "failed")
+                    _lane_fail_and_escalate(
+                        job, site_slug=slug,
+                        reason=(
+                            "lane 1 patch: candidate write failed: "
+                            f"{exc}"
+                        ),
+                        next_lane=ScrapeJob.LANE_PATCH,
                     )
-                    _t0 = time.time()
-                    try:
-                        import scraper.scraper_exec as scraper_exec
+                    return
+                from agents.graph import _notify_phase
 
-                        payload, _tcount, terror = scraper_exec.run_existing_scraper(
-                            site,
-                            scraper_key=candidate_key,
-                            timeout_seconds=budget,
-                            cli_args=cli_args,
-                        )
-                    except Exception as exc:
-                        payload, terror = None, str(exc)
-                    elapsed_s = time.time() - _t0
-                    fresh_rows = _payload_rows(payload)
-                    # Fold #7 gate: terror OR zero fresh rows OR a chip
-                    # substantively present in the PROJECTED rows but
-                    # absent in ALL fresh rows (patch-regression signal —
-                    # NOT every-chip-in-fresh-rows, which would regress
-                    # today-COMPLETED data-dependent shapes to FAILED).
-                    _unavail = set(unavailable)
-                    missing = [
-                        c for c in resolved_fields
-                        if c not in _unavail
-                        and any(
-                            _substantive_row_value(r, c)
-                            for r in projected if isinstance(r, dict)
-                        )
-                        and all(
-                            not _substantive_row_value(r, c)
-                            for r in fresh_rows if isinstance(r, dict)
-                        )
-                    ]
-                    _t_err = (terror or "").lower()
-                    inconclusive = any(
-                        m in _t_err for m in _LANE1_INCONCLUSIVE_MARKERS
-                    )
-                    if terror or not fresh_rows or missing:
-                        verdict = (
-                            "inconclusive" if terror and inconclusive
-                            else "fail"
-                        )
-                    else:
-                        verdict = "pass"
-                    report_key = (
-                        f"scrapers/{slug}/jobs/scraper-{job.id}"
-                        ".w85test.json"
-                    )
-                    report = {
-                        "verdict": verdict,
-                        "rows": len(fresh_rows),
-                        "elapsed_s": elapsed_s,
-                        "budget_s": budget,
-                        "terror": terror or None,
-                        "missing": missing,
-                        "test_mode": "sample" if cli_args else "full",
-                        "cli_args": cli_args,
-                        "candidate_key": candidate_key,
-                        "report_key": report_key,
-                        "stamp": stamp,
-                    }
-                    try:
-                        artifacts.write_json(report_key, report)
-                    except Exception as exc:
-                        logger.warning(
-                            "Job %d: lane-1 test report write failed: %s",
-                            job.id, exc,
-                        )
-                    _triage_exec_heartbeat(
-                        job,
-                        f"tester verdict={verdict} rows={len(fresh_rows)} "
-                        f"missing={','.join(missing) or 'none'} "
-                        f"terror={terror or 'none'}",
-                    )
-                    patch_block["tester"] = {
-                        "mode": "sample" if cli_args else "full",
-                        "verdict": verdict,
-                        "rows": len(fresh_rows),
-                        "elapsed_s": elapsed_s,
-                        "budget_s": budget,
-                        "cli_args": cli_args,
-                        "candidate_key": candidate_key,
-                        "report_key": report_key,
-                        "inconclusive": bool(terror) and inconclusive,
-                    }
-                    patch_block["stamp"] = stamp
-                    patch_block["note_concurrency"] = (
-                        "same-site concurrent patch is last-writer-wins "
-                        "(accepted; wave-74 arbitration covers the scrape "
-                        "slot only)"
-                    )
-                    patch_block["note_rename_asymmetry"] = (
-                        "raw-vocabulary scrapers that fail the tester are "
-                        "an expected lane-3 source"
-                    )
-                    if verdict != "pass":
-                        from agents.graph import _notify_phase
+                _notify_phase(job.id, "testing", "running")
+                # Fold #3: sample scoping — string-check the patched
+                # source for --sample argparse support; a full run only
+                # when the scraper can't scope itself.
+                cli_args = ["--sample"] if "--sample" in patched else []
+                _triage_exec_heartbeat(
+                    job,
+                    f"testing patched scraper {candidate_key} "
+                    f"(budget={budget:.0f}s, args={cli_args})",
+                )
+                _t0 = time.time()
+                try:
+                    import scraper.scraper_exec as scraper_exec
 
-                        _notify_phase(job.id, "testing", "failed")
-                        # Fold #13: best-effort candidate cleanup — the
-                        # failed bytes are evidence in the report, not a
-                        # live artifact.
-                        try:
-                            artifacts.delete(candidate_key)
-                        except Exception:
-                            pass
-                        _lane_fail_and_escalate(
-                            job, site_slug=slug,
-                            reason=(
-                                "lane 1 patched-scraper test failed: "
-                                f"verdict={verdict} "
-                                f"rows={len(fresh_rows)} "
-                                f"missing={','.join(missing) or 'none'}"
-                                + (f" error={terror}" if terror else "")
-                            ),
-                            next_lane=ScrapeJob.LANE_PATCH,
-                        )
-                        return
-                    # Pass: restore the pre-patch bytes FIRST, then promote
-                    # the patched bytes. A promote failure leaves nothing
-                    # published and escalates to lane 3 (which can re-mint
-                    # a scraper via the graph).
-                    restore_key = (
-                        f"scrapers/{slug}/jobs/scraper-{job.id}"
-                        ".w85prepatch.py"
+                    payload, _tcount, terror = scraper_exec.run_existing_scraper(
+                        site,
+                        scraper_key=candidate_key,
+                        timeout_seconds=budget,
+                        cli_args=cli_args,
                     )
-                    try:
-                        artifacts.write(restore_key, prod_bytes)
-                        artifacts.write(
-                            prod_key, patched.encode("utf-8")
-                        )
-                    except Exception as exc:
-                        from agents.graph import _notify_phase
+                except Exception as exc:
+                    payload, terror = None, str(exc)
+                elapsed_s = time.time() - _t0
+                fresh_rows = _payload_rows(payload)
+                # Fold #7 gate: terror OR zero fresh rows OR a chip
+                # substantively present in the PROJECTED rows but
+                # absent in ALL fresh rows (patch-regression signal —
+                # NOT every-chip-in-fresh-rows, which would regress
+                # today-COMPLETED data-dependent shapes to FAILED).
+                _unavail = set(unavailable)
+                missing = [
+                    c for c in resolved_fields
+                    if c not in _unavail
+                    and any(
+                        _substantive_row_value(r, c)
+                        for r in projected if isinstance(r, dict)
+                    )
+                    and all(
+                        not _substantive_row_value(r, c)
+                        for r in fresh_rows if isinstance(r, dict)
+                    )
+                ]
+                _t_err = (terror or "").lower()
+                inconclusive = any(
+                    m in _t_err for m in _LANE1_INCONCLUSIVE_MARKERS
+                )
+                if terror or not fresh_rows or missing:
+                    verdict = (
+                        "inconclusive" if terror and inconclusive
+                        else "fail"
+                    )
+                else:
+                    verdict = "pass"
+                report_key = (
+                    f"scrapers/{slug}/jobs/scraper-{job.id}"
+                    ".w85test.json"
+                )
+                report = {
+                    "verdict": verdict,
+                    "rows": len(fresh_rows),
+                    "elapsed_s": elapsed_s,
+                    "budget_s": budget,
+                    "terror": terror or None,
+                    "missing": missing,
+                    "test_mode": "sample" if cli_args else "full",
+                    "cli_args": cli_args,
+                    "candidate_key": candidate_key,
+                    "report_key": report_key,
+                    "stamp": stamp,
+                }
+                try:
+                    artifacts.write_json(report_key, report)
+                except Exception as exc:
+                    logger.warning(
+                        "Job %d: lane-1 test report write failed: %s",
+                        job.id, exc,
+                    )
+                _triage_exec_heartbeat(
+                    job,
+                    f"tester verdict={verdict} rows={len(fresh_rows)} "
+                    f"missing={','.join(missing) or 'none'} "
+                    f"terror={terror or 'none'}",
+                )
+                patch_block["tester"] = {
+                    "mode": "sample" if cli_args else "full",
+                    "verdict": verdict,
+                    "rows": len(fresh_rows),
+                    "elapsed_s": elapsed_s,
+                    "budget_s": budget,
+                    "cli_args": cli_args,
+                    "candidate_key": candidate_key,
+                    "report_key": report_key,
+                    "inconclusive": bool(terror) and inconclusive,
+                }
+                patch_block["stamp"] = stamp
+                patch_block["note_concurrency"] = (
+                    "same-site concurrent patch is last-writer-wins "
+                    "(accepted; wave-74 arbitration covers the scrape "
+                    "slot only)"
+                )
+                patch_block["note_rename_asymmetry"] = (
+                    "raw-vocabulary scrapers that fail the tester are "
+                    "an expected lane-3 source"
+                )
+                if verdict != "pass":
+                    from agents.graph import _notify_phase
 
-                        _notify_phase(job.id, "testing", "failed")
-                        _lane_fail_and_escalate(
-                            job, site_slug=slug,
-                            reason=f"lane 1 patch promote failed: {exc}",
-                            next_lane=ScrapeJob.LANE_PATCH,
-                        )
-                        return
-                    patch_block["applied"] = True
-                    patch_block["promoted"] = True
-                    patch_block["restore_key"] = restore_key
-                    patch_block["scraper_md5_after"] = hashlib.md5(
-                        patched.encode("utf-8")
-                    ).hexdigest()
-                    _notify_phase(job.id, "testing", "done")
-                    _triage_exec_heartbeat(
-                        job,
-                        "lane 1 patched scraper promoted to production "
-                        f"{prod_key}",
+                    _notify_phase(job.id, "testing", "failed")
+                    # Fold #13: best-effort candidate cleanup — the
+                    # failed bytes are evidence in the report, not a
+                    # live artifact.
+                    try:
+                        artifacts.delete(candidate_key)
+                    except Exception:
+                        pass
+                    _lane_fail_and_escalate(
+                        job, site_slug=slug,
+                        reason=(
+                            "lane 1 patched-scraper test failed: "
+                            f"verdict={verdict} "
+                            f"rows={len(fresh_rows)} "
+                            f"missing={','.join(missing) or 'none'}"
+                            + (f" error={terror}" if terror else "")
+                        ),
+                        next_lane=ScrapeJob.LANE_PATCH,
                     )
+                    return
+                # Pass: restore the pre-patch bytes FIRST, then promote
+                # the patched bytes. A promote failure leaves nothing
+                # published and escalates to lane 3 (which can re-mint
+                # a scraper via the graph).
+                restore_key = (
+                    f"scrapers/{slug}/jobs/scraper-{job.id}"
+                    ".w85prepatch.py"
+                )
+                try:
+                    artifacts.write(restore_key, prod_bytes)
+                    artifacts.write(
+                        prod_key, patched.encode("utf-8")
+                    )
+                except Exception as exc:
+                    from agents.graph import _notify_phase
+
+                    _notify_phase(job.id, "testing", "failed")
+                    _lane_fail_and_escalate(
+                        job, site_slug=slug,
+                        reason=f"lane 1 patch promote failed: {exc}",
+                        next_lane=ScrapeJob.LANE_PATCH,
+                    )
+                    return
+                patch_block["applied"] = True
+                patch_block["promoted"] = True
+                patch_block["restore_key"] = restore_key
+                patch_block["scraper_md5_after"] = hashlib.md5(
+                    patched.encode("utf-8")
+                ).hexdigest()
+                _notify_phase(job.id, "testing", "done")
+                _triage_exec_heartbeat(
+                    job,
+                    "lane 1 patched scraper promoted to production "
+                    f"{prod_key}",
+                )
 
     _out_key_label, _ = get_output_key_label(job.page_type or "product")
     _now = datetime.now()
@@ -6179,10 +6132,7 @@ def _run_project_only_job(job: ScrapeJob) -> None:
     decision = triage_mod.build_decision(
         source or job, job, triage_mod.LANE_PROJECT, layer=0, rationale=why,
         coverage=triage_mod.coverage_scan(projected),
-        extra=(
-            {"wave85_patch": patch_block}
-            if _lane1_code_patch_enabled() else None
-        ),
+        extra={"wave85_patch": patch_block},
     )
     triage_mod.write_triage_decision(job, decision)
     triage_mod.publish_triage_decision_fm(job, decision)
@@ -6467,8 +6417,7 @@ def _maybe_escalate_lane(job: ScrapeJob, next_lane_override: str | None = None):
     dispatch call (B-F9). Lanes 3→4 and 4→5 are APPROVAL gates (A4) — no
     new job until a human approves; lane 4→5 fires ONLY on
     artifact-integrity failures (the job-12 poison class). Lane 5 or an
-    unknown lane → None (chain cap). Re-checks ``triage_mode() != "off"``
-    at EXECUTION time (A12/F11). Returns the new row, or None.
+    unknown lane → None (chain cap). Returns the new row, or None.
 
     [wave-85] ``next_lane_override`` (default ``None`` = today exactly):
     when the map lookup produced a SILENT next lane, use the override as
@@ -6477,8 +6426,6 @@ def _maybe_escalate_lane(job: ScrapeJob, next_lane_override: str | None = None):
     when the map lookup yields no silent target."""
     import scraper.triage as triage_mod
 
-    if triage_mod.triage_mode() == "off":
-        return None
     try:
         job.refresh_from_db(
             fields=["status", "triage_lane", "error_message", "origin_job_id"]
@@ -6572,7 +6519,6 @@ def _route_job_lane(job: ScrapeJob, rescrape: bool = False,
     FAILED."""
     import scraper.triage as triage_mod
 
-    mode = triage_mod.triage_mode()
     lane = (getattr(job, "triage_lane", "") or "").strip()
     # [A3] the DETERMINISTIC fix-shaped gate runs before ANY triage: a
     # plain no-change rerun (the job-736 shape) pays no Layer-1 LLM call,
@@ -6580,7 +6526,6 @@ def _route_job_lane(job: ScrapeJob, rescrape: bool = False,
     if (
         not lane
         and rescrape
-        and mode != "off"
         and triage_mod.is_fix_shaped_rerun(job)
     ):
         lane = triage_mod.run_layer1_triage(job) or ""
@@ -6593,9 +6538,6 @@ def _route_job_lane(job: ScrapeJob, rescrape: bool = False,
             triage_mod.log_triage(
                 job, 1, lane, "layer-1 verdict stamped; dispatching by lane"
             )
-    if mode == "off":
-        _run_graph_job(job, rescrape=rescrape, force_full=force_full)
-        return
     if lane == ScrapeJob.LANE_PROJECT:
         _run_project_only_job(job)
         return
@@ -6698,21 +6640,20 @@ def _try_finalize_rearm(
 
     Gates (each refusal is a durable SessionLog admission row — wave-61
     ``_admit`` pattern via ``agents.graph._log_event_row``):
-      1. ``FINALIZE_REARM_ENABLED != "0"`` (default ON) — else ``skip_disabled``.
-      2. ``[REARM]`` not already in ``job.error_message``/``job.notes`` — the
+      1. ``[REARM]`` not already in ``job.error_message``/``job.notes`` — the
          one-shot bound (``skip_already_rearmed``). The durable half lives in
          ``notes``: the wave-19 stale-error scrub empties ``error_message`` on
          every COMPLETED-ladder pass BEFORE the bar block, so ``notes`` (the
          [SCOPE-SHORTFALL] precedent surface) carries the bound across passes.
-      3. ``_execution_started_epoch(job)`` is not None — a real final
+      2. ``_execution_started_epoch(job)`` is not None — a real final
          execution ran; artifact-finalize kills excluded
          (``skip_no_execution``).
-      4. No same-slug RUNNING/WAITING_APPROVAL sibling (``skip_sibling_running``)
+      3. No same-slug RUNNING/WAITING_APPROVAL sibling (``skip_sibling_running``)
          — composed T3xT4 gap: Task 3's serializer gates on the row's status
          and cannot hold for a job mid-re-arm, so this helper re-checks the
          slug itself or `_maybe_delete_workspace` could tombstone a sibling's
          live workspace (the 1827/1828 collision window re-opened).
-      5. Tester evidence passes TODAY's bar, judged as a UNION over a
+      4. Tester evidence passes TODAY's bar, judged as a UNION over a
          two-sided window: FM ``scrapers/{slug}/output_*.json`` with
          ``job.started_at - 5 <= _output_name_epoch(name) <
          _execution_started_epoch(job)`` — the lower bound mirrors
@@ -6725,7 +6666,7 @@ def _try_finalize_rearm(
          degraded self-output cannot poison the set, and a tester artifact
          carrying wave-72 declared-field notes is valid evidence — the BAR is
          the single judge (``skip_test_rows_fail_bar``).
-      6. Budget: a ``deepcopy`` of ``config`` stamped with
+      5. Budget: a ``deepcopy`` of ``config`` stamped with
          ``task_deadline = now + _rearm_budget(job)`` (see that helper).
 
     Body: LAZY function-level import of ``run_execution`` +
@@ -6775,10 +6716,6 @@ def _try_finalize_rearm(
             pass
         logger.warning("Job %d: FINALIZE_REARM %s", job.id, rec)
 
-    # ── Gate 1: kill switch ─────────────────────────────────────────────
-    if os.getenv("FINALIZE_REARM_ENABLED", "1") == "0":
-        _admit("skip_disabled")
-        return False
     # ── Gate 2: the one-shot bound. The marker is checked in BOTH the
     #    operator surface (error_message) and the durable surface (notes):
     #    the wave-19 stale-error scrub (COMPLETED + error_message → "") runs
@@ -7397,10 +7334,6 @@ def _admission_gate(job: ScrapeJob, rescrape: bool = False) -> bool:
     re-drive). Degrades to False (proceed exactly as today) on every
     ambiguity — the gate never blocks a submission on a guess."""
     try:
-        import os as _os
-
-        if _os.environ.get("ADMISSION_PROBE_ENABLED", "1") != "1":
-            return False
         if rescrape or job.admission_override:
             return False
         if job.status != ScrapeJob.STATUS_PENDING or job.redispatch_count:
@@ -7482,8 +7415,6 @@ def resume_parked_jobs() -> None:
     host judged by the SAME conviction rule — the measured false-positive
     rate the pass-rate scoreboard needs.
     """
-    if os.environ.get("ADMISSION_RESUME_ENABLED", "1") != "1":
-        return
     now = time.time()
     promoted = 0
     failed_ttl = 0

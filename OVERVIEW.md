@@ -28,7 +28,7 @@ User submits URL via web UI
 | **Celery Worker** | Executes LangGraph graph nodes. Each node is a Python function — some invoke LLM agents, some are pure logic. |
 | **Celery Beat** | Periodic scheduler — runs stuck-job watchdog and auto-retry. |
 | **Flower** | Celery task monitoring UI at port 5555. |
-| **Browser Service** | FastAPI service managing two Chrome instances: one for Playwright MCP (agent browsing) and one for scraper execution. Exposes `/probe` (auto-escalating page fetch), `/render` (HTML rendering), `/scrape` (run scraper subprocess), and `/health`. |
+| **Browser Service** | FastAPI service managing two Chrome instances: one for Playwright MCP (agent browsing) and one for scraper execution. Exposes `/probe` (auto-escalating page fetch), `/render` (HTML rendering), `/scrape` (run scraper subprocess; STAGED FOR REMOVAL — see docs/browser-service-rework-plan.md Step 5), and `/health`. |
 
 Browser Service communicates with agents over HTTP — agents never touch Chrome directly. The Playwright MCP endpoint (`/sse`) allows agents to navigate, click, and evaluate JS in a shared browser session.
 
@@ -114,7 +114,7 @@ u-ecom-scraper/
 │   └── config/
 │       └── settings.py            # Django settings, feature flags, API config
 ├── browser_service/
-│   ├── server.py                 # FastAPI: /probe, /render, /scrape, /health
+│   ├── server.py                 # FastAPI: /probe, /render, /scrape (STAGED FOR REMOVAL), /health
 │   ├── probe.py                  # 7-step auto-escalating page probe
 │   ├── browser_pool.py           # Chrome instance lifecycle
 │   └── scraper_runner.py         # Run generated scrapers in Chrome subprocess

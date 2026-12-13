@@ -54,6 +54,18 @@ import pytest  # noqa: E402
 fs = importlib.import_module("agents.tools.filesystem_tools")  # noqa: E402
 subagents = importlib.import_module("agents.subagents")  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _reset_loop_breakers_after_test():
+    """[w93.5 suite hygiene] _arm() leaves ``template_read_gate`` armed in the
+    module-global breaker dict; with the root suite + webapp/tests now sharing
+    one gate process, the leak reached webapp/tests/test_filesystem_tools.py
+    ::TestReadFilePaging (its workspace read of a templates/ file got the
+    wave-71 REDIRECT instead of SNIPPED paging). Reset after every test here
+    so the armed state never escapes this file."""
+    yield
+    fs.reset_writer_loop_breakers()
+
 NUDGE_ENV = "WRITER_TEMPLATE_READ_NUDGE"
 CAP_ENV = "WRITER_TEMPLATE_READ_CAP"
 

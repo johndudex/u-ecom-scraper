@@ -236,12 +236,6 @@ class TestReverifyScope:
             "strategy"
         ) == "http_navigation"
 
-    def test_kill_switch_disables_the_reverify(self, s1_env, monkeypatch):
-        monkeypatch.setenv("SCRAPER_TRANSPORT_REVERIFY", "0")
-        s1_env["probe"].responses = [BLOCK_403]
-        out = graph._decide_strategy(_reentry_state())
-        assert s1_env["probe"].calls == [], "kill-switch restores today's behavior"
-        assert getattr(out, "goto", None) == "code_writer"
 
     def test_exhausted_pick_skips_the_reverify(self, s1_env):
         """When the ladder already routed out (all rungs tried), the pick is
@@ -468,7 +462,6 @@ class TestSourcePins:
             "_reverify_transport",
             "_reverify_probe_rung",
             "_is_block_signature",
-            "_transport_reverify_enabled",
             "_TRANSPORT_REVERIFY_MAX_PROBES",
         ):
             assert hasattr(graph, name), f"missing S1 helper: {name}"

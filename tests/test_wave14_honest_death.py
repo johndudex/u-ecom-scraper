@@ -85,11 +85,11 @@ class TestProcessDeathHandler:
         # so neutralize it here; the handler's finalization logic is what's
         # under test, not Django's connection hygiene.
         monkeypatch.setattr("django.db.close_old_connections", lambda: None)
-        # [wave-96 B1] this test pins the LEGACY finalize-FAILED path of the
-        # death handler (the pre-rescue contract, kept byte-identical under
-        # WORKER_LOST_RESCUE=0). The default-ON auto-rescue path has its own
-        # pins in tests/test_wave96_worker_rescue.py.
-        monkeypatch.setenv("WORKER_LOST_RESCUE", "0")
+        # [wave-93.5] WORKER_LOST_RESCUE=0 no longer exists — a WorkerLost
+        # death of run_scrape_task ALWAYS rescues (see
+        # tests/test_wave96_worker_rescue.py). The legacy finalize-FAILED
+        # message-shape pin rides a NON-rescued death instead: a WorkerLost
+        # of the RESUME task keeps the watchdog-owned finalize semantics.
         from scraper.models import ScrapeJob
 
         job = self._make_running_job()
@@ -98,7 +98,7 @@ class TestProcessDeathHandler:
 
         exc = WorkerLostError("process exited with signal 9")
         wt._on_task_process_death(
-            sender=SimpleNamespace(name="scraper.tasks.run_scrape_task"),
+            sender=SimpleNamespace(name="scraper.tasks.resume_scrape_task"),
             task_id="dead-beef",
             args=[job.id],
             exception=exc,

@@ -158,7 +158,9 @@ def _arm_uc_rung(monkeypatch, html):
 
 @pytest.fixture(autouse=True)
 def _kill_switch_default_on(monkeypatch):
-    monkeypatch.delenv(probe.UC_TRANSPORT_ENV, raising=False)
+    # [wave-93.5] the SCRAPER_UC_TRANSPORT switch is deleted; the env name
+    # stays a delenv'd no-op so stray values cannot leak between tests.
+    monkeypatch.delenv("SCRAPER_UC_TRANSPORT", raising=False)
 
 
 # ── Surface B: ladder + rung ───────────────────────────────────────────────
@@ -171,13 +173,14 @@ class TestUcRungLadder:
         uc_entries = [s for s in probe.ESCALATION_STEPS if s[0].startswith("uc_")]
         assert uc_entries == [("uc_residential", "residential")]
 
-    def test_active_steps_drop_uc_when_kill_switch_off(self, monkeypatch):
-        monkeypatch.setenv(probe.UC_TRANSPORT_ENV, "0")
-        names = [name for name, _tier in probe.active_escalation_steps()]
-        assert "uc_residential" not in names
-        monkeypatch.delenv(probe.UC_TRANSPORT_ENV, raising=False)
+    def test_active_steps_keep_uc_with_switch_off(self, monkeypatch):
+        # [wave-93.5] dead-switch regression: env=0 must NOT filter the rung —
+        # uc_residential stays LAST (availability is checked at rung time).
+        monkeypatch.setenv("SCRAPER_UC_TRANSPORT", "0")
         names = [name for name, _tier in probe.active_escalation_steps()]
         assert names[-1] == "uc_residential"
+        uc_entries = [n for n in names if n.startswith("uc_")]
+        assert uc_entries == ["uc_residential"]
 
     def test_dispatch_routes_uc_residential(self, monkeypatch):
         calls: list = []
@@ -224,13 +227,15 @@ class TestUcRungLadder:
 
 class TestTryUcResidential:
     def test_try_uc_returns_cloak_shaped_result(self, monkeypatch):
-        # [wave-92] Belt-and-braces kill switch (plan §5.1): the CLEAN_HTML
-        # success half below stays a 1-session key-shape pin instead of
-        # sustaining to 3 SB sessions. The PX_HTML half in this same method
-        # (and test_try_uc_single_session's session pin) fail the initial
-        # gate, so sustain never engages there either way; the new
-        # session-per-fetch model is wave-92's S5 surface.
-        monkeypatch.setenv(probe.SUSTAIN_ENV, "0")
+        # [wave-92→93.5] the sustain switch is gone; the CLEAN_HTML success
+        # half now sustains (session-per-fetch), so the knobs are pinned to
+        # the cheapest honest sequence (N=2, no delay) and the pin stays a
+        # KEY-SHAPE pin. The PX_HTML half in this same method (and
+        # test_try_uc_single_session's session pin) fail the initial gate,
+        # so sustain never engages there; the session-per-fetch model is
+        # wave-92's S5 surface.
+        monkeypatch.setenv(probe.SUSTAIN_N_ENV, "2")
+        monkeypatch.setenv(probe.SUSTAIN_DELAY_ENV, "0")
         _arm_uc_rung(monkeypatch, CLEAN_HTML)
         result = probe._try_uc_residential(
             "https://example.com/p/1", "residential", timeout=60
@@ -259,13 +264,11 @@ class TestTryUcResidential:
         assert blocked["blocked"] is True
         assert blocked.get("needs_akamai_bypass") is False
 
-    def test_try_uc_kill_switch_returns_none(self, monkeypatch):
-        _arm_uc_rung(monkeypatch, CLEAN_HTML)
-        monkeypatch.setenv(probe.UC_TRANSPORT_ENV, "0")
-        assert probe._try_uc_residential(
-            "https://example.com/p/1", "residential", timeout=10
-        ) is None
-        assert _FakeSB.instances == [], "kill switch must prevent any launch"
+    # [wave-93.5] test_try_uc_kill_switch_returns_none is dropped: the
+    # SCRAPER_UC_TRANSPORT switch is deleted — the rung's unavailability is
+    # now only tier/capacity/relay (pinned by test_try_uc_admission_gate and
+    # the tier-guard test); dead-switch pin lives in
+    # tests/test_wave935_bs_switch_removal.py.
 
     def test_try_uc_single_session(self, monkeypatch):
         """ONE uc_open_with_reconnect per SB session (W91-11); a blocked page
@@ -328,16 +331,18 @@ class TestNavigateUcArm:
         i_tier = nav.index('if request.proxy_tier != "residential":')
         assert "400" in nav[i_tier:i_tier + 600]
 
-    def test_navigate_uc_uses_relay_and_switch(self):
-        """_navigate_uc_fetch (probe.py) guards on the kill switch and gets
-        its proxy via the relay port — never inline creds."""
+    def test_navigate_uc_uses_relay(self):
+        """_navigate_uc_fetch (probe.py) gets its proxy via the relay port —
+        never inline creds. [wave-93.5] the kill-switch guard source pin is
+        deleted (the switch is gone); the relay-port guard STAYS."""
         with open(PROBE_PATH, encoding="utf-8") as fh:
             psrc = fh.read()
         i = psrc.index("def _navigate_uc_fetch")
         j = psrc.index("\ndef ", i + 10)
         fn = psrc[i:j]
-        assert "uc_transport_enabled" in fn
         assert "get_relay_port" in fn
+        assert "SCRAPER_UC_TRANSPORT" not in fn
+        assert "uc relay unavailable" in fn
         assert "_try_uc_residential" in fn
 
     def test_navigate_uc_after_gates(self):

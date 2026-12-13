@@ -75,8 +75,11 @@ FINAL_RETRY_SENTINEL = constants.FINAL_RETRY_SENTINEL
 
 
 @pytest.fixture()
-def killswitch_on(monkeypatch):
-    monkeypatch.delenv("SCRAPER_COMPLAINT_ROUTING", raising=False)
+def killswitch_on():
+    """[wave-93.5] was: pin SCRAPER_COMPLAINT_ROUTING on. The switch is
+    removed — routing is always on; the fixture stays so the requesters
+    need no edit."""
+    return None
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -408,64 +411,6 @@ class TestWallNeverClears:
 
 
 # ═════════════════════════════════════════════════════════════════════════
-# 5.3 — kill switch OFF: the §4 pre-fix table, byte-identical (A/B proof)
-# ═════════════════════════════════════════════════════════════════════════
-
-
-class TestLegacyReplay:
-    def test_kill_switch_off_replays_legacy_byte_identical(
-        self, tmp_path, monkeypatch
-    ):
-        """§4 pre-fix table with SCRAPER_COMPLAINT_ROUTING=off on the SAME
-        fixtures: code_writer → code_writer → grace code_writer → cleanup
-        (the FAILED-equivalent cascade). 3 writer windows, retry 3, the
-        remediation grace spent — exactly the prod-2665 arithmetic (recon §3).
-
-        Scope (master OFF-deltas block): this replay pins the two GATED
-        routing seams inert when off. The two ungated ROUTING deltas that
-        remain when off (transport-death classify arm, gateway-5xx park
-        family) and the ungated behavior families (seed heal, runner twin)
-        do not appear in these fixtures — pinned by their own files."""
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        dests, actions, state = _drive_sequence(
-            monkeypatch, tmp_path, stamped=False, cycles=4
-        )
-        assert dests == ["code_writer", "code_writer", "code_writer", "cleanup"], (
-            f"the §4 pre-fix table (got {dests})"
-        )
-        assert state["test_retry_count"] == 3, "3 writer windows under the cap 2 + grace 1"
-        assert state.get("remediation_grace_used") == 1, "the grace allowance is spent"
-        assert "remediation-grace" in actions, "c3's never-attempted fix earns one grace cycle"
-        assert actions.count("cascade-exhausted-cleanup") == 2, (
-            "both exhausted cycles log the honest-failure row that becomes "
-            "the FAILED terminal text"
-        )
-        assert "wall-retest" not in actions and "wall-terminal" not in actions, (
-            "off → the wall lane is inert"
-        )
-        assert "retest-exhausted-unfixable" not in actions, (
-            "off → the conversion override is inert"
-        )
-
-    def test_stamp_is_a_noop_when_off(self, tmp_path, monkeypatch):
-        """Off → stamp_complaint_classes returns the report unchanged: no
-        complaint_classes key, no per-issue classes, no write-back."""
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        ws = tmp_path / "off-ws"
-        ws.mkdir()
-        report = _wall_only_report()
-        (ws / "test_report.json").write_text(json.dumps(report))
-        out = rat.stamp_complaint_classes(
-            report, workspace_dir=str(ws), checkpoint_urls=128
-        )
-        assert "complaint_classes" not in out
-        assert all("complaint_class" not in i for i in out["issues"])
-        assert "complaint_classes" not in json.loads(
-            (ws / "test_report.json").read_text()
-        ), "no workspace write-back when off"
-
-
-# ═════════════════════════════════════════════════════════════════════════
 # 5.4 — test_timing_contract_pinned (plan §7, all four assertions)
 # ═════════════════════════════════════════════════════════════════════════
 
@@ -510,7 +455,6 @@ class TestTimingContractPinned:
         ONLY on the mixed cycle (zero writer/strategy destinations on
         wall-only cycles); the legacy replay spends 3. post <= legacy —
         strictly fewer on this shape."""
-        monkeypatch.delenv("SCRAPER_COMPLAINT_ROUTING", raising=False)
         post_dests, _post_actions, _post_state = _drive_sequence(
             monkeypatch, tmp_path, stamped=True, cycles=4
         )
@@ -520,7 +464,8 @@ class TestTimingContractPinned:
         )
         post_writers = post_dests.count("code_writer")
         assert post_writers == 1
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
+        # [wave-93.5] the switch is gone: the UNSTAMPED replay IS the legacy
+        # side (an unstamped report renders legacy routing verbatim).
         legacy_dests, _legacy_actions, _legacy_state = _drive_sequence(
             monkeypatch, tmp_path, stamped=False, cycles=4
         )

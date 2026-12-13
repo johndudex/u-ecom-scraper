@@ -46,16 +46,11 @@ from .probe import (
     sustain_caller_budget_s,
 )
 from .recycle_policy import (
-    BROWSER_PROACTIVE_RECYCLE,
-    BROWSER_RECYCLE_RATIO,
-    BROWSER_RECYCLE_SUSTAINED_S,
     MCP_IDLE_RECYCLE,
     MCP_IDLE_RECYCLE_COOLDOWN_S,
-    SustainedPressureTracker,
     mcp_recycle_due,
 )
 from .render_gate import render_gate_arm, render_gate_note, render_gate_satisfied as _render_gate_satisfied
-from .scraper_runner import run_scraper_script
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(
@@ -155,11 +150,9 @@ PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="probe")
 PROBE_ASYNC_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="probe_async")
 
 # [wave-93.3 D1] async lane knobs (call-time reads — flip without a redeploy).
-# ACCEPT off → 501 async_unsupported (the worker latches to the legacy sync
-# path on 501). MAX_PENDING caps the in-flight registry (429 async_full).
-_ASYNC_ACCEPT_ENV = "SCRAPER_PROBE_ASYNC_ACCEPT"
+# The accept lane is ALWAYS-ON (wave-93.5 deleted the 501 kill switch).
+# MAX_PENDING caps the in-flight registry (429 async_full).
 _ASYNC_MAX_PENDING_ENV = "SCRAPER_PROBE_ASYNC_MAX_PENDING"
-_ASYNC_OFF_VOCAB = {"0", "false", "no", "off"}
 _ASYNC_MAX_PENDING_DEFAULT = 16
 # The legacy deadline arm's slack: asyncio.wait_for(..., request.timeout + 30)
 # in probe_single. Named so the exec-harness tests can shrink it; the value is
@@ -168,11 +161,6 @@ _PROBE_ASYNC_DEADLINE_SLACK_S = 30.0
 # The 202/pending hint the worker clamps to [1, 10].
 _PROBE_ASYNC_POLL_AFTER_S = 3
 _ASYNC_REAP_INTERVAL_S = 15.0
-
-
-def _probe_async_accept_enabled() -> bool:
-    raw = (os.environ.get(_ASYNC_ACCEPT_ENV) or "").strip().lower()
-    return raw not in _ASYNC_OFF_VOCAB
 
 
 def _probe_async_max_pending() -> int:
@@ -1048,17 +1036,11 @@ def _ephemeral_protected_pids() -> set[int]:
 SCRAPE_IN_FLIGHT: dict[str, float] = {}
 SCRAPE_PROTECTION_GRACE_S = 600.0
 
-# [wave-93.3 D5] Kill switch for the ensure-skip guard in _run_scrape_guarded.
-# RCA (memory, wave-93.3): uc/cloak drafts SELF-LAUNCH their own browser —
-# they never touch the shared Scraper Chrome (scraper_runner pops
-# BROWSER_CDP_ENDPOINT for exactly those flavors) — yet the unconditional
-# ensure re-promoted a ~250-400MB idle Chrome floor after every uc run.
-# Read at CALL time (no redeploy to flip): unset/"1"/anything-not-listed =
-# skip enabled (default); "0"/"false"/"no"/"off" restores the legacy
-# always-ensure behavior. NOTE: _run_scrape_guarded inlines the literal
-# (f1 exec-harness self-containment) — the source pin in
-# tests/test_wave933_d5_scraper_ensure_skip.py keeps the two in lockstep.
-_SCRAPER_ENSURE_SKIP_STEALTH_ENV = "SCRAPER_ENSURE_SKIP_STEALTH"
+# [wave-93.3 D5; unconditional since wave-93.5] uc/cloak drafts SELF-LAUNCH
+# their own browser — they never touch the shared Scraper Chrome
+# (scraper_runner pops BROWSER_CDP_ENDPOINT for exactly those flavors) — so
+# _run_scrape_guarded ALWAYS skips the ensure for them. The call-time env
+# knob was deleted (wave-93.5); the skip has no revert switch.
 
 
 def _scrape_protection_active() -> bool:
@@ -1088,14 +1070,10 @@ def _run_scrape_guarded(rid: str, **kwargs):
         # [wave-93.3 D5] uc/cloak drafts self-launch their own browser and
         # never touch the shared Scraper Chrome — ensuring it here was pure
         # waste that re-promoted a ~250-400MB idle floor after every uc run.
-        # Call-time env read, inlined (f1 exec-harness self-containment).
+        # Unconditional since wave-93.5 (the revert knob is deleted).
         _eo = kwargs.get("env_overrides") or {}
         _stealth = (_eo.get("STEALTH_BROWSER", "") or "").strip().lower()
-        _ensure_skip = os.environ.get("SCRAPER_ENSURE_SKIP_STEALTH", "1")
-        if (
-            _stealth in STEALTH_SELF_LAUNCH_FLAVORS
-            and _ensure_skip.strip().lower() not in ("0", "false", "no", "off")
-        ):
+        if _stealth in STEALTH_SELF_LAUNCH_FLAVORS:
             logger.info(
                 "D5: STEALTH_BROWSER=%s draft self-launches — Scraper Chrome ensure skipped",
                 _stealth,
@@ -1332,17 +1310,6 @@ async def _periodic_cleanup():
 # mutation from both the endpoint thread and the guarded runner).
 _SCRAPER_LAST_BUSY: list[float] = [time.monotonic()]
 
-# [wave-37 W37-OPS] Opt-in sustained-pressure recycle (Task 10, flag-off by
-# default): memory re-saturates within ~24h under batch load and the reactive
-# gate sheds 429s at 0.90 — this recycles the SCRAPER Chrome between
-# navigations once pressure has been SUSTAINED, buying headroom before the
-# gate trips. MCP Chrome is never touched here (analyzer/tester sessions ride
-# it). Track the dwell in module state (the tracker), armed/consumed by the
-# maintenance cycle.
-_PRESSURE_TRACKER = SustainedPressureTracker(
-    BROWSER_RECYCLE_RATIO, BROWSER_RECYCLE_SUSTAINED_S, BROWSER_PROACTIVE_RECYCLE,
-)
-
 
 def _maybe_recycle_scraper_chrome() -> None:
     """Stop the resident Scraper Chrome after a long idle period (B1-6).
@@ -1354,12 +1321,9 @@ def _maybe_recycle_scraper_chrome() -> None:
     /scrape, so recycling is invisible to callers. Runs on RESTART_EXECUTOR
     (it holds the restart lock for the teardown).
 
-    [wave-37 W37-OPS] Same teardown, second trigger: when
-    ``BROWSER_PROACTIVE_RECYCLE`` is enabled and the cgroup ratio has stayed
-    >= ``BROWSER_RECYCLE_RATIO`` for ``BROWSER_RECYCLE_SUSTAINED_S``, stop
-    the Scraper Chrome even WITHOUT idle — behind the same scrape guard (a
-    run in flight postpones, and the dwell keeps accumulating so the recycle
-    fires as soon as the guard lifts). Flag-off keeps this a no-op.
+    (The wave-37 sustained-pressure second trigger is removed — wave-93.5
+    deleted the never-enabled dormant feature; the reactive memory gate
+    remains the pressure lever.)
     """
     from .browser_pool import SCRAPER_RECYCLE_IDLE_S
 
@@ -1367,16 +1331,6 @@ def _maybe_recycle_scraper_chrome() -> None:
         return
     if _scrape_protection_active():
         _SCRAPER_LAST_BUSY[0] = time.monotonic()  # busy now — reset the idle clock
-        return
-    if _PRESSURE_TRACKER.observe(_cgroup_memory_ratio(), time.monotonic()):
-        logger.warning(
-            "recycle: cgroup memory >= %.2f sustained %.0fs — proactive "
-            "Scraper Chrome recycle (W37-OPS; lazy relaunch on next /scrape; "
-            "MCP Chrome untouched)",
-            BROWSER_RECYCLE_RATIO, BROWSER_RECYCLE_SUSTAINED_S,
-        )
-        browser_pool.stop_scraper_chrome()
-        _SCRAPER_LAST_BUSY[0] = time.monotonic()
         return
     idle_s = time.monotonic() - _SCRAPER_LAST_BUSY[0]
     if idle_s < SCRAPER_RECYCLE_IDLE_S:
@@ -2205,7 +2159,8 @@ async def _start_cdp_proxy(public_port: int, internal_port: int, label: str):
 # a wedged loop stops stamping and the lane degrades/dead ON ITS OWN. The
 # lane owns a SEPARATE degraded-since cell inside fast_health (_FAST_DEGRADED_SINCE)
 # — the main _HEALTH_DEGRADED_SINCE cell below is never touched from the lane.
-# Kill switch BROWSER_SERVICE_FAST_HEALTH=0. Selfheal stays on :8001.
+# The lane is always-on (wave-93.5 removed the revert switch). Selfheal stays
+# on :8001.
 _LOOP_HEARTBEAT: float = time.monotonic()
 _LOOP_BEAT_N: int = 0
 _FAST_HEALTH_LANE_INTERVAL_S = 1.0
@@ -2258,9 +2213,9 @@ def _fast_health_state_provider() -> dict:
 
 
 def _start_fast_health_lane():
-    """Start the lane thread; None on kill switch. Lazy import (stdlib-only
-    module, no import cycle). Any failure logs loud and leaves :8001 the only
-    /health — the lane is additive, never load-bearing for the main handler."""
+    """Start the lane thread. Lazy import (stdlib-only module, no import
+    cycle). Any failure logs loud and leaves :8001 the only /health — the
+    lane is additive, never load-bearing for the main handler."""
     try:
         from . import fast_health
 
@@ -2268,13 +2223,10 @@ def _start_fast_health_lane():
             state_provider=_fast_health_state_provider,
             heartbeat_reader=_fast_health_heartbeat,
         )
-        if handle is None:
-            logger.info("fast health lane disabled (BROWSER_SERVICE_FAST_HEALTH=0)")
-        else:
-            logger.warning(
-                "fast health lane listening: fast_lane=%d",
-                handle[1].server_address[1],
-            )
+        logger.warning(
+            "fast health lane listening: fast_lane=%d",
+            handle[1].server_address[1],
+        )
         return handle
     except Exception:
         logger.error(
@@ -2330,12 +2282,11 @@ async def lifespan(app: FastAPI):
     # the log stream unless something stamps the process identity at startup;
     # Railway injects the commit/deployment env into every service.
     logger.warning(
-        "[BROWSER-BOOT] commit=%s deployment=%s service=%s health_strict=%s "
+        "[BROWSER-BOOT] commit=%s deployment=%s service=%s "
         "boot=%s pid=%d",
         os.environ.get("RAILWAY_GIT_COMMIT_SHA", "") or "local",
         os.environ.get("RAILWAY_DEPLOYMENT_ID", "") or "-",
         os.environ.get("RAILWAY_SERVICE_NAME", "") or "-",
-        os.environ.get("HEALTH_STRICT", "") or "unset",
         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         os.getpid(),
     )
@@ -3180,10 +3131,9 @@ async def probe_single_async(request: SingleProbeRequest):
     terminal poll REPLAYS the original status (B1) so raise_for_status()
     classifies byte-identically to the sync path.
 
-    Gate order mirrors the legacy handler: 400 unknown method → 501 kill
-    switch → memory gate → slot acquire → registry cap. SCRAPER_PROBE_ASYNC_ACCEPT=0
-    answers 501 async_unsupported (the worker latches to the legacy sync path
-    on 501 — nothing was launched)."""
+    Gate order mirrors the legacy handler: 400 unknown method → memory gate
+    → slot acquire → registry cap. (The accept kill switch is deleted —
+    wave-93.5; the lane always accepts.)"""
     method = request.method
 
     # 400 FIRST — validity via the shared hoisted map (call_id=None: the
@@ -3195,21 +3145,6 @@ async def probe_single_async(request: SingleProbeRequest):
             content={
                 "success": False,
                 "error": f"Unknown method: {method}. Valid: {list(method_map.keys())}",
-            },
-        )
-
-    # kill switch (call-time read): the lane can be turned off without a
-    # redeploy; the worker reads the 501 and falls back to the sync POST.
-    if not _probe_async_accept_enabled():
-        return JSONResponse(
-            status_code=501,
-            content={
-                "success": False,
-                "async_unsupported": True,
-                "error": (
-                    "async probe lane disabled (SCRAPER_PROBE_ASYNC_ACCEPT=0) "
-                    "— use POST /probe-single"
-                ),
             },
         )
 

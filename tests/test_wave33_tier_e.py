@@ -206,6 +206,8 @@ class TestLaunchWindowByPool:
 
 class TestBootLine:
     def test_lifespan_logs_identity(self):
+        # [wave-93.5] the HEALTH_STRICT token is gone from the boot line
+        # (django-side gate; bs only echoed it).
         src = _server_src()
         i = src.index("async def lifespan")
         head = src[i: i + 2500]
@@ -213,9 +215,9 @@ class TestBootLine:
         for token in (
             "RAILWAY_GIT_COMMIT_SHA",
             "RAILWAY_DEPLOYMENT_ID",
-            "HEALTH_STRICT",
         ):
             assert token in head, f"boot line must stamp {token}"
+        assert "HEALTH_STRICT" not in head
 
 
 # ── 5. webapp-side tester-skip counter ──────────────────────────────────────

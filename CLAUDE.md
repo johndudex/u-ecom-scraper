@@ -61,7 +61,7 @@ docker compose exec django python manage.py createsuperuser
 | **Redis** | Celery message broker, Django cache backend |
 | **Celery Worker** | Executes LangGraph graph nodes (LLM agents + deterministic logic) |
 | **Celery Beat** | Periodic scheduler — stuck-job watchdog, auto-retry |
-| **Browser Service** | FastAPI managing two Chrome instances: Playwright MCP (agent browsing) + scraper execution. Exposes `/probe`, `/render`, `/scrape`, `/health` |
+| **Browser Service** | FastAPI managing two Chrome instances: Playwright MCP (agent browsing) + scraper execution. Exposes `/probe`, `/render`, `/scrape` (STAGED FOR REMOVAL — see docs/browser-service-rework-plan.md Step 5), `/health` |
 
 Browser Service decouples agents from Chrome — communication via HTTP/JSON only.
 
@@ -179,7 +179,7 @@ FastAPI container with Chrome + Xvfb + SeleniumBase + Playwright:
 - `probe.py` — 7-step escalation: direct HTTP → browser (no proxy) → browser (datacenter) → browser (residential)
 - `browser_pool.py` — Chrome lifecycle, CDP endpoint management
 - `scraper_runner.py` — Runs generated scrapers as subprocesses with fresh CDP
-- `server.py` — `/probe`, `/render`, `/scrape`, `/health` endpoints
+- `server.py` — `/probe`, `/render`, `/scrape` (STAGED FOR REMOVAL — see docs/browser-service-rework-plan.md Step 5), `/health` endpoints
 
 Generated scrapers run here via `run_scraper` tool (NOT in Celery container). `/scrape` dispatches to appropriate subprocess based on strategy.
 

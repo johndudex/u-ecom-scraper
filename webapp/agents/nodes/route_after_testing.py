@@ -2627,19 +2627,7 @@ def known_yield_gap_issue(state: ScrapeState, report: dict) -> dict | None:
 # checkpoint count). Zero new probes, zero LLM calls, zero new STATE keys —
 # the class rides the report dict (report keys are free; wave-40 contract).
 # Consumers: the router wall lane (§2a), the writer brief (§3), and the
-# finalize diagnosis (§2e). Kill switch: SCRAPER_COMPLAINT_ROUTING (default
-# on, call-time read — house style: WRITER_REPAIR_POLICY, SCRAPER_PROBE_ASYNC).
-
-COMPLAINT_ROUTING_ENV = "SCRAPER_COMPLAINT_ROUTING"
-
-
-def complaint_routing_enabled() -> bool:
-    """Call-time kill-switch read: anything except ``off`` (case-insensitive,
-    stripped) is ON; unset = ON. Flip without redeploy."""
-    import os as _os
-
-    return _os.environ.get(COMPLAINT_ROUTING_ENV, "").strip().lower() != "off"
-
+# finalize diagnosis (§2e).
 
 def _issue_text(i: dict) -> str:
     """The three-vocabulary read (message + description + details) — the
@@ -2846,9 +2834,7 @@ def stamp_complaint_classes(
     is a raw FILE copy (_preserve_test_report), so without the write-back the
     terminal diagnosis would never see the class. Every other on-disk key
     stays byte-identical. Missing file → skip the write (nothing to enrich).
-    Kill switch off → no derivation, no key, no write at all."""
-    if not complaint_routing_enabled():
-        return report
+    """
     summary = derive_complaint_classes(report, checkpoint_urls=checkpoint_urls)
     report["complaint_classes"] = summary
     issue_classes = summary.get("issue_classes") or []
@@ -2881,11 +2867,9 @@ def stamp_complaint_classes(
 
 
 def _complaint_verdict(report) -> dict | None:
-    """Router-side read: None when the report is unstamped, the kill switch
-    is off, or the stamp is a foreign version. [master OFF-state contract]
-    gates on the HELPER, not stamp presence — a stamped report with the
-    switch off renders legacy routing."""
-    if not isinstance(report, dict) or not complaint_routing_enabled():
+    """Router-side read: None when the report is unstamped or the stamp is
+    a foreign version."""
+    if not isinstance(report, dict):
         return None
     cc = report.get("complaint_classes")
     return cc if isinstance(cc, dict) and cc.get("version") == 1 else None

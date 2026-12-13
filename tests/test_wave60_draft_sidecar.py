@@ -56,8 +56,6 @@ def _pad_draft(n_lines: int) -> str:
 def _fresh_gate(tmp_path, monkeypatch):
     """Streak is module state; the kill switch must start disengaged."""
     fs._syntax_reject_streak["n"] = 0
-    monkeypatch.delenv("SCRAPER_DRAFT_SYNTAX_GATE", raising=False)
-    monkeypatch.delenv("SCRAPER_DRAFT_CALL_GATE", raising=False)
     yield tmp_path
     fs._syntax_reject_streak["n"] = 0
 
@@ -275,17 +273,6 @@ class TestLiftHygiene:
         assert draft.read_text(encoding="utf-8") == BAD_SYNTAX
         assert not (root / SIDECAR_NAME).exists()
 
-    def test_kill_switch_no_divert(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("SCRAPER_DRAFT_SYNTAX_GATE", "0")
-        root = _slug_dir(tmp_path)
-        write = _tools(tmp_path)["write_file"]
-        draft = root / "scraper_draft.py"
-        draft.write_text(_pad_draft(250), encoding="utf-8")
-
-        out = write(path=str(draft), content=BAD_SYNTAX)
-        assert out.startswith("Successfully wrote"), out[:200]
-        assert not (root / SIDECAR_NAME).exists()
-        assert fs._syntax_reject_streak["n"] == 0, "disarmed gate must not count"
 
 
 class TestWiringPins:

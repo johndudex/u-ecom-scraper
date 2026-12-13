@@ -355,65 +355,9 @@ class TestLayer0Classifier:
 
 
 class TestKillSwitch:
-    def test_triage_mode_defaults_on(self, monkeypatch):
-        """A3: default 'on' at merge (supersedes the plan body's §1.6
-        default-off). Unset env → 'on'; unknown values degrade to 'on'."""
-        triage_mod = _triage_mode(monkeypatch, None)
-        assert triage_mod.triage_mode() == "on"
-        triage_mod = _triage_mode(monkeypatch, "bogus")
-        assert triage_mod.triage_mode() == "on", "unknown value → the default"
 
-    def test_triage_mode_reads_env_live(self, monkeypatch):
-        """No caching: ops flips RERUN_TRIAGE without a redeploy."""
-        triage_mod = _triage_mode(monkeypatch, "off")
-        assert triage_mod.triage_mode() == "off"
-        monkeypatch.setenv("RERUN_TRIAGE", "observe")
-        assert triage_mod.triage_mode() == "observe"
 
-    def test_off_mode_restart_writes_no_lane_and_no_log(
-        self, client_factory, monkeypatch, tmp_path
-    ):
-        """The byte-identical guarantee: env off + a lane-1-shaped schema
-        drop → lane stays '' and ZERO SessionLog rows exist for the new job
-        (no LLM, no log, no stamp)."""
-        from django.test.utils import override_settings
 
-        from scraper import models
-
-        _triage_mode(monkeypatch, "off")
-        client, user = client_factory
-        old = _completed_job(user)
-
-        with override_settings(PROJECT_ROOT=str(tmp_path)):
-            new_id = _restart(client, old, {"target_fields": "title,price"})
-        new = models.ScrapeJob.objects.get(pk=new_id)
-
-        assert new.triage_lane == "", "off mode must never stamp a lane"
-        assert _session_rows(new_id) == [], "off mode must write no [TRIAGE] rows"
-
-    def test_observe_mode_logs_but_does_not_stamp(
-        self, client_factory, monkeypatch, tmp_path
-    ):
-        """observe: the decision is VISIBLE in the audit model ([TRIAGE-
-        OBSERVE] would-run row) but the lane stays '' and execution is
-        today's path."""
-        from django.test.utils import override_settings
-
-        from scraper import models
-
-        _triage_mode(monkeypatch, "observe")
-        client, user = client_factory
-        old = _completed_job(user)
-
-        with override_settings(PROJECT_ROOT=str(tmp_path)):
-            new_id = _restart(client, old, {"target_fields": "title,price"})
-        new = models.ScrapeJob.objects.get(pk=new_id)
-
-        assert new.triage_lane == "", "observe never stamps"
-        rows = _session_rows(new_id)
-        assert len(rows) == 1, "observe writes exactly one audit row"
-        assert "[TRIAGE-OBSERVE]" in rows[0].content
-        assert LANE_PROJECT in rows[0].content, "the row names the lane it would run"
 
     def test_fix_shaped_gate_plain_no_change_rerun(
         self, client_factory, monkeypatch, tmp_path

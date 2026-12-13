@@ -24,11 +24,6 @@ import os
 from typing import Any
 from urllib.parse import urlparse
 
-# Kill switch (plan §3g): default ON; 0/false/no disables the signal at call
-# time WITHOUT touching the ORM — rollback needs no redeploy.
-FLIP_ENV = "SCRAPER_SITE_HISTORY_FLIP"
-_KILL_VALUES = frozenset({"0", "false", "no"})
-
 # Distinct measured-block rows required before history outranks a measured
 # probe rung (one unlucky row is noise; two is a record).
 MIN_BLOCK_JOBS: int = 2
@@ -242,12 +237,10 @@ def site_history_flip_signal(state: dict | None) -> dict[str, Any] | None:
     Returns ``{"block_jobs": n, "sample_errors": [...max 3...],
     "source": "site_history"}`` when the domain has >= MIN_BLOCK_JOBS
     distinct measured-block rows and ZERO completed jobs (both guards read
-    bounded windows). Everything hostile — the kill switch, a missing host,
+    bounded windows). Everything hostile — a missing host,
     no models module, a blocked test DB (pytest-django's RuntimeError), any
     query error — returns None so callers stay byte-identical [N3].
     """
-    if str(os.environ.get(FLIP_ENV, "")).strip().lower() in _KILL_VALUES:
-        return None
     try:
         from scraper.models import ScrapeJob
 
@@ -317,14 +310,12 @@ def site_history_positive_signal(state: dict | None) -> dict[str, Any] | None:
 
     Returns ``{"source": "site_history_positive", "positive_method": "uc",
     "completed_jobs": n}`` when a bounded completed-window row for the
-    domain carries a uc-flavored ``scraping_method``; None otherwise (kill
-    switch, missing host, no completions, non-uc methods, any query error —
+    domain carries a uc-flavored ``scraping_method``; None otherwise (missing
+    host, no completions, non-uc methods, any query error —
     callers stay byte-identical). The ELIGIBILITY gate (plain/HTTP-or-empty
     measured method, never internal_api, never a measured uc rung) is owned
     by ``_derive_strategy``, exactly like the negative signal. The values
     read is bounded to the completed-check query only (cheap)."""
-    if str(os.environ.get(FLIP_ENV, "")).strip().lower() in _KILL_VALUES:
-        return None
     try:
         from scraper.models import ScrapeJob
 

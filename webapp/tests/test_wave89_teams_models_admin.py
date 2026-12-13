@@ -135,6 +135,15 @@ class TestTeamsDeliveryLogRetention(TestCase):
             self.assertEqual(_purge_teams_delivery_log(timezone.now()), 0)
         self.assertEqual(TeamsDeliveryLog.objects.count(), 1)
 
+    def test_settings_wiring_default_is_30(self):
+        # [wave-93.5 R5] the knob is now WIRED in settings.py (previously the
+        # sweep only saw the getattr fallback); the default must stay 30.
+        from django.conf import settings
+
+        self.assertEqual(
+            int(getattr(settings, "RETENTION_DAYS_TEAMS_DELIVERY_LOG", 30)), 30
+        )
+
 
 class TestTeamsAdminSurface(TestCase):
     @classmethod

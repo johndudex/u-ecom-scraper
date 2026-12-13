@@ -157,20 +157,6 @@ class TestNotYoursPartition:
         }
         assert subagents._summarize_test_report(state) == GOLDEN_LEGACY
 
-    def test_kill_switch_off_with_stamped_report_renders_legacy(
-        self, tmp_path, monkeypatch
-    ):
-        """R2 GAP 4 / ADV-1 B4 — seam 3 keys on the HELPER: a STAMPED report
-        with SCRAPER_COMPLAINT_ROUTING=off renders the legacy brief."""
-        st = _mixed_state(tmp_path, stamp=True)  # stamp while the switch is on
-        assert "complaint_classes" in st["test_report"]
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        out = subagents._summarize_test_report(st)
-        assert "NOT YOURS" not in out
-        legacy_state = _mixed_state(tmp_path, stamp=False)
-        assert subagents._summarize_test_report(legacy_state) == (
-            subagents._summarize_test_report(st)
-        )
 
     def test_duplicate_issue_dicts_partition_by_index(
         self, tmp_path
@@ -366,19 +352,6 @@ class TestRetryDirective:
         )
         assert "NOT YOURS" not in text
 
-    def test_kill_switch_off_directive_legacy_with_stamped_report(
-        self, tmp_path, monkeypatch
-    ):
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        st = _mixed_state(tmp_path, stamp=True)
-        st["url"] = "https://example.com/"
-        st["search_criteria"] = "widget"
-        text = _retry_section(st)
-        assert (
-            "Focus on the HIGH severity issues above. Do NOT change parts "
-            "that work." in text
-        )
-        assert "NOT YOURS" not in text
 
 
 if __name__ == "__main__":

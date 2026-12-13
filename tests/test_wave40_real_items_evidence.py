@@ -148,12 +148,6 @@ def test_corrupt_json_degrades_to_zero(tmp_path, monkeypatch):
     assert n == 0 and loc == ""
 
 
-def test_kill_switch_disables(monkeypatch, tmp_path):
-    monkeypatch.setenv("REAL_ITEMS_RESCUE_ENABLED", "0")
-    _root(monkeypatch, tmp_path)
-    n, _ = tasks._real_items_evidence(
-        "k", _job(timezone.now()), final_state={"tested_draft_sha256": "a"})
-    assert n == 0
 
 
 def test_min_count_is_1_for_url_list_and_3_otherwise():

@@ -20,8 +20,8 @@ Contract notes:
   logged. browser_service passes a loader built on browser_service/config.py
   ``get_proxy_config()`` (the same loader family as the probe tier guard);
   the template-side fallback passes a ``src.proxy``-based one.
-- ONE kill switch guards the whole transport: ``SCRAPER_UC_TRANSPORT`` (D8),
-  read at call time, canonical probe.py env shape (exactly "0" = off).
+- The transport is PERMANENTLY ON (wave-93.5 removed the
+  ``SCRAPER_UC_TRANSPORT`` kill switch; rollback = git revert).
 - ``stop()`` cancels live handler tasks — a polite wait hangs forever while
   tunnels are open (W91-13).
 """
@@ -30,19 +30,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-import os
 import threading
 from collections import deque
 
 logger = logging.getLogger(__name__)
-
-UC_TRANSPORT_ENV = "SCRAPER_UC_TRANSPORT"
-
-
-def uc_transport_enabled() -> bool:
-    """True unless ``SCRAPER_UC_TRANSPORT`` is exactly "0" (kill switch, D8)."""
-    return os.environ.get(UC_TRANSPORT_ENV, "1").strip().lower() != "0"
-
 
 def resolve_residential_upstream(
     loader,
@@ -269,13 +260,11 @@ def set_credential_loader(loader) -> None:
 
 
 def get_relay() -> ResidentialAuthRelay | None:
-    """The started process-level relay, or None (kill switch / no creds /
-    bind failure). Idempotent: the first successful start is reused."""
+    """The started process-level relay, or None (no creds / bind failure).
+    Idempotent: the first successful start is reused."""
     global _relay
     if _relay is not None:
         return _relay
-    if not uc_transport_enabled():
-        return None
     creds = resolve_residential_upstream(_cred_loader)
     if creds is None:
         return None

@@ -14,7 +14,7 @@ first thing that discovers a dead selector.
 Constraints (deliberate):
 - ONE ``/render`` call total: ``/render`` holds browser_service's GLOBAL
   PROBE_LOCK, so every call serializes all jobs site-wide. Never loop.
-- Env-gated: ``SCRAPER_MAPPING_VERIFY`` (default on; "0"/"false" disables).
+- Always-on: the verification pass runs unconditionally.
 - Never during the tester window: this runs from ``normalize_fields``,
   which sits before code_writer; the graph never reaches it concurrently
   with code_tester (remap cycles re-enter at product_analyzer).
@@ -58,12 +58,6 @@ def _executable_jsonld_path(path: str) -> bool:
 def _selector_is_prose(selector: str) -> bool:
     """True when the selector is analyzer prose, not a CSS selector."""
     return bool(_PROSE_SELECTOR_RE.search(selector or ""))
-
-
-def verify_enabled() -> bool:
-    """SCRAPER_MAPPING_VERIFY gate (default on; "0"/"false"/"no" disables)."""
-    raw = (os.environ.get("SCRAPER_MAPPING_VERIFY") or "").strip().lower()
-    return raw not in ("0", "false", "no", "off")
 
 
 def _walk_path(data: Any, path: str) -> Any:

@@ -82,7 +82,8 @@ _TRANSPORT_CRASHES = [
     # runner/template preflight declines
     "uc relay preflight FAILED (port 9): upstream answered 'HTTP/1.1 502 "
     "Bad Gateway' — declining to stage",
-    # runner staging declines
+    # runner staging declines (historical producer removed w93.5 — the
+    # decline-arm string stays as an inert classifier fixture)
     "uc relay staging declined: SCRAPER_UC_TRANSPORT=0 (kill switch) — the "
     "uc draft cannot run",
     "uc relay staging unavailable: import failed ModuleNotFoundError: No "

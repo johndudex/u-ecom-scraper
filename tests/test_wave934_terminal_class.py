@@ -155,14 +155,6 @@ class TestClassSuffix:
         assert "testing cascade exhausted" in msg
         assert "First high-severity issue: price extraction returns empty" in msg
 
-    def test_kill_switch_off_suffix_suppressed(self, report_env, monkeypatch):
-        """Seam 4 keys on the HELPER: a STAMPED report with the switch off
-        renders the legacy terminal text."""
-        _stamped_wall_report(report_env)
-        monkeypatch.setenv("SCRAPER_COMPLAINT_ROUTING", "off")
-        msg = tasks._diagnose_no_execution("example-com", 2665)
-        assert "Complaint class" not in msg
-        assert "First high-severity issue:" in msg
 
     def test_finalize_completed_conversion(self, report_env, tmp_path):
         """4.4 — the level-(b) ladder assertion (base §6b): a final_state

@@ -174,13 +174,6 @@ class TestCallGateWiring:
         assert not (tmp_path / "workspace" / "example-com"
                     / "scraper_draft.py").exists()
 
-    def test_kill_switch_disables_the_call_gate(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("SCRAPER_DRAFT_CALL_GATE", "0")
-        out = _tools(tmp_path)["write_file"](
-            path="workspace/example-com/scraper_draft.py", content=FETCHER_BAD)
-        assert "HELPER CALL SIGNATURE VIOLATION" not in str(out)
-        assert (tmp_path / "workspace" / "example-com"
-                / "scraper_draft.py").exists()
 
     def test_f821_rejections_carries_the_call_gate(self, monkeypatch):
         from agents.tools import filesystem_tools as ft
@@ -294,8 +287,12 @@ class TestFenceSalvageFence:
             "crashes at execution (the 760/791/762 class)"
         )
 
-    def test_fence_honours_the_kill_switch(self):
-        assert "SCRAPER_DRAFT_CALL_GATE" in self._fence_block()
+    def test_fence_guards_unconditionally(self):
+        # [wave-93.5] the SCRAPER_DRAFT_CALL_GATE switch is gone — the fence
+        # recovery runs the call gate unconditionally.
+        block = self._fence_block()
+        assert "draft_call_violation(" in block
+        assert "SCRAPER_DRAFT_CALL_GATE" not in block
 
     def test_fence_guards_before_the_disk_write(self):
         block = self._fence_block()

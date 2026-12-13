@@ -181,13 +181,15 @@ class TestCountItemLinks:
 class TestRungsReportItemLinkCount:
     @pytest.fixture(autouse=True)
     def _single_shot_only(self, monkeypatch):
-        """[wave-92] Belt-and-braces kill switch (plan §5.2): these pins
-        assert the item_link_count VERDICT, not the sustain seam — no
-        assertion here counts transport-seam calls (verified), so keep them
-        single-shot instead of paying the real inter-fetch sleeps and to
-        stay a pin for the single-shot dict shape. Sustain behavior itself
-        is wave-92's S1/S9 surface."""
-        monkeypatch.setenv(probe.SUSTAIN_ENV, "0")
+        """[wave-92→93.5] these pins assert the item_link_count VERDICT, not
+        the sustain seam — no assertion here counts transport-seam calls
+        (verified). The SCRAPER_PROBE_SUSTAIN single-shot switch is deleted
+        (sustain is always-on), so this helper now pins the cheapest honest
+        sustain sequence instead: N=2, no inter-fetch delay — the verdict
+        keys survive the sustained dict (it merges the initial fetch's
+        fields), which is exactly what these shape pins assert."""
+        monkeypatch.setenv(probe.SUSTAIN_N_ENV, "2")
+        monkeypatch.setenv(probe.SUSTAIN_DELAY_ENV, "0")
 
     def test_direct_http_success_carries_count(self, monkeypatch):
         monkeypatch.setattr(
