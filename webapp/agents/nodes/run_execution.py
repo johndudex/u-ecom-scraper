@@ -598,6 +598,15 @@ def _scope_target(state: ScrapeState) -> int:
     return 1
 
 
+def _reuse_listing_baseline(state) -> bool:
+    """[wave-94] True when this run rides the same-site listing-reuse
+    baseline: the chains must carry ONLY the NEW listing — the stale
+    navigator promotion (and any candidate that would let the probe retry
+    re-inject the old listing) is suppressed while the stamp reads
+    ``stage == "baseline"``. ``"fell_back"`` is inert everywhere by design."""
+    return (state.get("reuse_listing") or {}).get("stage") == "baseline"
+
+
 def listing_primary_chain(state) -> list[tuple[str, str]]:
     """[wave-61] The unified SCRAPER_LISTING_URL injection order for
     navigation/list_page jobs: URL-shaped search_criteria (job-72, the
@@ -613,6 +622,10 @@ def listing_primary_chain(state) -> list[tuple[str, str]]:
     target is hoisted over the proven-dead candidate and its note gains
     ``(demoted)``. Absent a verdict this is byte-for-byte the job-310 order
     that job 310 shipped with.
+
+    [wave-94] On the listing-reuse baseline (``_reuse_listing_baseline``) the
+    navigator promotion is suppressed — the chain carries ONLY the NEW
+    listing (the stale promotion describes the PRIOR job's listing).
 
     Returns ``[(url, source_note), ...]``; empty for other input modes (the
     search_term/url_list branches keep their own arms).
@@ -631,6 +644,17 @@ def listing_primary_chain(state) -> list[tuple[str, str]]:
     _nav = state.get("navigation_analysis") or {}
     _disc = (_nav.get("discovery") if isinstance(_nav, dict) else None) or {}
     _promo = (_disc.get("listing_url") if isinstance(_disc, dict) else "") or ""
+    # [wave-94] Reuse-lane neutralization: the promotion candidate describes
+    # the PRIOR job's listing — on a baseline run the listing IS the user's
+    # explicit new ask, so the stale promotion never joins the chain (the
+    # demotion splice below is naturally inert: no verdict arms on reuse).
+    if _promo and _reuse_listing_baseline(state):
+        logger.info(
+            "listing_primary_chain: [LISTING-REUSE] promotion candidate "
+            "suppressed (reuse lane) — %s",
+            str(_promo)[:80],
+        )
+        _promo = ""
     if _promo:
         entries.append((_promo, "promotion"))
     _verdict = state.get("listing_probe_verdict")
@@ -672,6 +696,10 @@ def listing_fallback_chain(state) -> list[str]:
     skips the chain head, ``_distinct_same_domain_listing`` skips the URL
     execution actually used).
 
+    [wave-94] On the listing-reuse baseline the promotion entry joins only
+    when NOT suppressed — alt then becomes '' (criteria == job URL dedup), so
+    ``_probe_retry_warranted`` is False with no edit of its own.
+
     Returns ``[url, ...]``; empty for other input modes.
     """
     mode = str(state.get("input_mode") or "")
@@ -684,8 +712,19 @@ def listing_fallback_chain(state) -> list[str]:
         _jl_raw = (state.get("url") or "").strip()
         if _jl_raw.startswith(("http://", "https://")):
             _jl = _jl_raw
+    # [wave-94] The promotion entry joins only when NOT on the reuse baseline:
+    # alt then becomes '' (criteria == job URL dedup) → _probe_retry_warranted
+    # is False with no edit — no retry can re-inject the stale listing.
+    _promo_fb = (_disc.get("listing_url") if isinstance(_disc, dict) else "") or ""
+    if _promo_fb and _reuse_listing_baseline(state):
+        logger.info(
+            "listing_fallback_chain: [LISTING-REUSE] promotion candidate "
+            "suppressed (reuse lane) — %s",
+            str(_promo_fb)[:80],
+        )
+        _promo_fb = ""
     entries = [
-        (_disc.get("listing_url") if isinstance(_disc, dict) else "") or "",
+        _promo_fb,
         _url_shaped_criteria(state),
         _jl,
     ]
@@ -739,7 +778,8 @@ def _distinct_same_domain_listing(state: ScrapeState, primary_listing: str) -> s
     navigator promotion → URL-shaped criteria → job URL — the job-85
     promotion-first order preserved, the job URL added last — the 3-deep
     chain), F17-guarded and verdict-dead-filtered, skipping the URL that
-    just failed. Returns "" when there is nothing better to try.
+    just failed. Returns "" when there is nothing better to try (the reuse
+    baseline's chain suppression propagates here through the shared chain).
     """
     primary = str(primary_listing or "").strip()
     try:

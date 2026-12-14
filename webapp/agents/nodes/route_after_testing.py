@@ -1039,6 +1039,138 @@ def classify_test_failure(
 MIN_CONFIDENCE_PASS = 0.85
 MIN_CONFIDENCE_PARTIAL = 0.5
 
+# [wave-94 M7] Baseline yield floor: the B0 discovery count of the reuse run
+# must be at least this fraction of the source generation's discovery count.
+# A code constant (documented row in docs/env_knobs.md — NOT an env kill
+# switch, wave-93.5 doctrine). Absent source count = SKIPPED + logged.
+_REUSE_M7_YIELD_FLOOR = 0.5
+
+
+def _reuse_baseline_stage(state) -> bool:
+    """[wave-94] True while this run rides the reuse baseline — the guard,
+    the no-report override and the belts compare the stage EXACTLY (so
+    ``"fell_back"`` is inert everywhere)."""
+    return (state.get("reuse_listing") or {}).get("stage") == "baseline"
+
+
+def _reuse_baseline_spent(state) -> bool:
+    """[wave-94 D10] The one-shot gate: any non-zero ``baseline_attempts``
+    makes the fallback unreachable — the human_approval resume path (an
+    approved re-test re-enters routing with stage still ``baseline``) can
+    fire the fallback at most ONCE per invocation."""
+    return (state.get("reuse_listing") or {}).get("baseline_attempts", 0) != 0
+
+
+def _reuse_phase1_tested(report, state) -> bool:
+    """[wave-94] Phase-coverage leg of the reuse guard — the :3674-3682 gate's
+    condition, shared so the guard and the arm's internal gate stay one
+    definition. Non-phase-1 modes are trivially ok."""
+    _input_mode = (state.get("input_mode") or "").strip()
+    if _input_mode not in ("navigation", "list_page", "search_term"):
+        return True
+    _phases = report.get("phases_tested") if isinstance(report, dict) else None
+    return bool(
+        _phases.get("phase1_discovery") if isinstance(_phases, dict) else False
+    )
+
+
+def _m7_source_regression(report, state) -> tuple[bool, str]:
+    """[wave-94 M7 / R19 #4] Yield regression against the SOURCE generation.
+
+    Current-run count: ``report["discovery_coverage"]["discovered_urls"]``
+    (probe-stamped INT by the tester node — zero-yield arm stamps 0, positive
+    arm stamps the probe count; list form → len, the ``_volume_gap``
+    precedent). Source count: ``state["reuse_listing"]["evidence"]
+    ["source_discovered"]`` (fed by ``_source_discovery_count`` — the
+    prior.product_count rung first, then the archive report's discovery
+    fields).
+
+    SKIPPED (False, "skipped: ...") — never a fail and never a silent pass —
+    when either side is absent: a source-count-unavailable or an inconclusive
+    probe (NO discovery_coverage key, [D9a]) leaves the verdict standing.
+    Deliberately NOT consulted: ``results.successful_extractions`` /
+    ``sample_size`` (tester-sample-bounded) — B1's extracted count is
+    governed by the existing certified-PASS vetoes.
+    """
+    _src = ((state.get("reuse_listing") or {}).get("evidence") or {}).get(
+        "source_discovered"
+    )
+    if not (isinstance(_src, int) and not isinstance(_src, bool) and _src > 0):
+        reason = "skipped: source generation discovery count unavailable"
+        logger.info(
+            "route_after_testing: [LISTING-REUSE] M7 skipped: source "
+            "generation discovery count unavailable"
+        )
+        _log_cascade(state, "reuse-m7-skipped", reason)
+        return False, reason
+    cov = report.get("discovery_coverage") if isinstance(report, dict) else None
+    if not isinstance(cov, dict):
+        reason = "skipped: inconclusive probe (no discovery_coverage)"
+        logger.info(
+            "route_after_testing: [LISTING-REUSE] M7 skipped: inconclusive "
+            "probe — no discovery_coverage block ([D9a])"
+        )
+        _log_cascade(state, "reuse-m7-skipped", reason)
+        return False, reason
+    cur = cov.get("discovered_urls")
+    if isinstance(cur, list):
+        cur = len(cur)
+    if not (isinstance(cur, int) and not isinstance(cur, bool) and cur >= 0):
+        reason = "skipped: inconclusive probe (no discovered_urls count)"
+        logger.info(
+            "route_after_testing: [LISTING-REUSE] M7 skipped: inconclusive "
+            "probe — no discovered_urls count"
+        )
+        _log_cascade(state, "reuse-m7-skipped", reason)
+        return False, reason
+    floor = _REUSE_M7_YIELD_FLOOR * _src
+    if cur < floor:
+        return (
+            True,
+            f"yield regression: B0 discovered {cur} vs source generation's "
+            f"{_src} (<{_REUSE_M7_YIELD_FLOOR:.0%} floor) — the new listing "
+            "under-delivers vs what the reused scraper's source covered",
+        )
+    return False, ""
+
+
+def _certified_pass_veto(report, assessment, confidence, retry_count,
+                         high_severity, _contract_bad, _count_regression,
+                         _volume_reason, _det_blockers) -> str | None:
+    """[wave-94 R19 #9 / D3] The certified-PASS veto list, extracted VERBATIM
+    from the wave-74 arm's conjunction (:3637-3652) so the reuse guard and
+    the arm share ONE definition — a veto added to the arm propagates to the
+    guard automatically, and a 0-row PASS can never be judged clean by the
+    guard and dirty by the arm. Returns the veto reason string or None.
+
+    The guard and the arm disagree ONLY on the two additions the guard makes
+    on top of this helper: phase-coverage (``_reuse_phase1_tested``) and M7
+    (``_m7_source_regression``)."""
+    if not assessment == "PASS":
+        return "verdict is not PASS"
+    if not (
+        confidence >= MIN_CONFIDENCE_PASS
+        or (
+            int(retry_count or 0) < MAX_TEST_RETRIES
+            and report.get("ready_for_execution") is True
+            and confidence >= MIN_CONFIDENCE_PARTIAL
+        )
+    ):
+        return "confidence below the pass bar"
+    if not _extracted_item_count(report) > 0:
+        return "zero extracted items"
+    if high_severity:
+        return "high severity issue present"
+    if _contract_bad:
+        return "CLI contract violation"
+    if _count_regression:
+        return "count regression"
+    if _volume_reason:
+        return "volume gap"
+    if _det_blockers:
+        return "deterministic blockers present"
+    return None
+
 def _is_dead_product(p: dict) -> bool:
     status = p.get("status_code", 200)
     if status in DEAD_STATUS_CODES:
@@ -3310,6 +3442,20 @@ def route_after_testing(state: ScrapeState) -> str:
             )
             return _terminal_after_retest_check(state, "cleanup")
         if retry_count < MAX_TEST_RETRIES:
+            # [wave-94 D3] Stage-keyed override: the ONE baseline cycle
+            # produced no verdict — the fallback IS the honest destination
+            # (D10-gated, one-shot: a post-approval re-entry has
+            # baseline_attempts >= 1 and takes today's path).
+            if _reuse_baseline_stage(state) and not _reuse_baseline_spent(state):
+                logger.warning(
+                    "route_after_testing: reuse baseline cycle produced no "
+                    "verdict → fallback (stage-keyed, one-shot)"
+                )
+                _log_cascade(
+                    state, "reuse-fallback-no-report",
+                    "reuse baseline: no verdict on its one cycle",
+                )
+                return "reuse_fallback"
             logger.warning(
                 "route_after_testing: no test_report, retry %d/%d via scraper_analyzer",
                 retry_count + 1,
@@ -3413,6 +3559,23 @@ def route_after_testing(state: ScrapeState) -> str:
         and state.get("draft_mutated_during_test")
         and int(state.get("mutated_verdict_retests") or 0) < 1
     ):
+        # [wave-94 R17 M3] Stage-keyed into the fallback: the verdict
+        # describes a draft that no longer exists, and on the reuse lane the
+        # on-disk draft is the restored production scraper — a re-test would
+        # judge a stale draft, and the fallback's full build subsumes the
+        # re-test's purpose while burning no second 27-min window. The D10
+        # counter keeps it one-shot. Non-reuse jobs: byte-identical.
+        if _reuse_baseline_stage(state) and not _reuse_baseline_spent(state):
+            logger.warning(
+                "route_after_testing: [LISTING-REUSE] baseline PASS describes "
+                "a mutated draft → reuse_fallback (one-shot, no second "
+                "tester window)"
+            )
+            _log_cascade(
+                state, "reuse-fallback-mutated-verdict",
+                "draft changed during test on the baseline cycle",
+            )
+            return "reuse_fallback"
         logger.warning(
             "route_after_testing: PASS UNPROVEN — draft mutated while the "
             "tester ran → one re-test on the on-disk draft"
@@ -3624,6 +3787,30 @@ def route_after_testing(state: ScrapeState) -> str:
     except Exception as _exc_cb:
         logger.debug("route_after_testing: contract re-check errored: %s", _exc_cb)
 
+    # [wave-94] THE REUSE GUARD — every early arm above (park, fast-fail,
+    # wall-clock, FINAL sentinel, no-report override, exhausted rescue,
+    # dead-store, mutated-verdict) has already returned; the whole cascade
+    # below the PASS arm becomes UNREACHABLE for stage=="baseline" jobs →
+    # zero writer cycles on the reused draft, and the exhausted-budget
+    # terminals are bypassed by design (one baseline cycle → fallback). The
+    # veto list is the SHARED helper (the arm's own conjunction, R19 #9/D3);
+    # the guard's ONLY additions are phase-coverage + M7.
+    if _reuse_baseline_stage(state) and not _reuse_baseline_spent(state):
+        _veto = _certified_pass_veto(
+            report, assessment, confidence, retry_count, high_severity,
+            _contract_bad, _count_regression, _volume_reason, _det_blockers,
+        )
+        _m7_bad, _m7_why = _m7_source_regression(report, state)
+        _phase_ok = _reuse_phase1_tested(report, state)
+        if _veto or _m7_bad or not _phase_ok:
+            _why = _veto or _m7_why or "phase1_discovery not tested"
+            logger.warning(
+                "route_after_testing: [LISTING-REUSE] baseline not a clean "
+                "certified PASS (%s) → reuse_fallback", _why,
+            )
+            _log_cascade(state, "reuse-fallback", _why)
+            return "reuse_fallback"
+
     # [wave-74 task-1/job-1823] Widen the PASS arm to a tester-CERTIFIED PASS:
     # ready_for_execution=true at conf >= MIN_CONFIDENCE_PARTIAL is executable
     # below the 0.85 bar — the tester already certified the run, and the
@@ -3634,22 +3821,13 @@ def route_after_testing(state: ScrapeState) -> str:
     # tests/test_wave71_terminal_pass_rescue.py:169; this arm sits BEFORE the
     # exhausted gate, so without the budget conjunct the widened leg would
     # pre-empt it). The >=0.85 disjunct above stays byte-identical.
-    if (
-        assessment == "PASS"
-        and (
-            confidence >= MIN_CONFIDENCE_PASS
-            or (
-                int(retry_count or 0) < MAX_TEST_RETRIES
-                and report.get("ready_for_execution") is True
-                and confidence >= MIN_CONFIDENCE_PARTIAL
-            )
-        )
-        and _extracted_item_count(report) > 0
-        and not high_severity
-        and not _contract_bad
-        and not _count_regression
-        and not _volume_reason
-        and not _det_blockers
+    # [wave-94 R19 #9/D3] the conjunction is DERIVED from the shared
+    # _certified_pass_veto helper — the arm and the reuse guard share ONE
+    # veto list (a 0-row PASS can never be clean for the guard and dirty for
+    # the arm); the widened-leg cascade log and internal exits stay here.
+    if not _certified_pass_veto(
+        report, assessment, confidence, retry_count, high_severity,
+        _contract_bad, _count_regression, _volume_reason, _det_blockers,
     ):
         if confidence < MIN_CONFIDENCE_PASS:
             # widened leg only — wave-55 C3 invariant: every sibling arm logs a
@@ -3686,8 +3864,23 @@ def route_after_testing(state: ScrapeState) -> str:
                     "scraper_analyzer for a discovery-validating re-test."
                 )
                 _log_cascade(state, "phase1-untested", "PASS rejected: discovery not tested")
-                return "scraper_analyzer"
+                # [wave-94 belt] stage-keyed: unreachable while the guard is
+                # live — pins the semantics if routing ever reaches it.
+                return (
+                    "reuse_fallback" if _reuse_baseline_stage(state)
+                    else "scraper_analyzer"
+                )
         if _cov_reason:
+            # [wave-94 belt] stage-keyed interception: unreachable while the
+            # guard is live — a coverage-downgraded field-PASS is not a clean
+            # baseline PASS.
+            if _reuse_baseline_stage(state):
+                logger.warning(
+                    "route_after_testing: [LISTING-REUSE] baseline field-PASS "
+                    "downgraded (%s) → reuse_fallback", _cov_reason,
+                )
+                _log_cascade(state, "reuse-fallback-coverage", _cov_reason)
+                return "reuse_fallback"
             # Field quality is fine BUT discovery coverage is insufficient (scraper
             # gave up, or iterated too few dimensions). A field-PASS here would
             # rubber-stamp the locumtenens failure (38 good jobs, 3733 missed).

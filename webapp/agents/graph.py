@@ -82,6 +82,7 @@ from .nodes import (
     validate_analysis,
     validate_coverage,
 )
+from .nodes.listing_reuse_fallback import listing_reuse_fallback
 from .nodes.run_execution import (
     _find_newest_output,
     _read_discovery_coverage,
@@ -11101,6 +11102,186 @@ def _probe_yield_dead(probe_yield: dict) -> bool:
         return int(probe_yield.get("discovered_urls") or 0) == 0
 
 
+# [wave-94 B0/M4] Page-identity gate — documented tuning constant (a code
+# constant, NOT an env kill switch; row in docs/env_knobs.md). A direct-lane
+# fetch failure is INCONCLUSIVE, never dead (_probe_yield_dead doctrine).
+_REUSE_IDENTITY_FETCH_TIMEOUT_S = 20
+
+
+def _listing_path_related(requested_url: str, final_url: str) -> bool:
+    """[wave-94 R19 #6 / M1] Path-relatedness of a listing redirect target.
+
+    Normalize both URLs (strip query + fragment via urlsplit; strip one
+    trailing slash, root stays ``/``). Related iff SAME host (www-stripped)
+    AND one of:
+
+    (i)   ``final_path == requested_path`` (query differences ignored);
+    (ii)  DESCENDANT — ``final_path.startswith(requested_path + "/")``, with
+          the root-listing special case ``requested_path == "/"`` matching
+          any non-root ``final_path`` (a descendant of the submitted listing
+          is always related);
+    (iii) ANCESTOR at depth >= 1 — ``requested_path.startswith(final_path +
+          "/")`` AND ``final_path not in ("", "/")`` (a non-root ancestor is
+          related; the SITE ROOT or EMPTY final path is DEAD — the
+          redirect-to-homepage class this gate exists to catch).
+
+    NOTE (M1): a bare ``/``-segment prefix reading would make ``/`` related
+    to EVERY path — exactly the wrong-page class the gate must flag.
+    """
+    from urllib.parse import urlsplit
+
+    def _host(part) -> str:
+        h = (part.hostname or "").lower()
+        return h[4:] if h.startswith("www.") else h
+
+    def _norm_path(p: str) -> str:
+        if len(p) > 1:
+            p = p.rstrip("/")
+        return p or "/"
+
+    rq = urlsplit(str(requested_url or ""))
+    fn = urlsplit(str(final_url or ""))
+    rq_host, fn_host = _host(rq), _host(fn)
+    if not rq_host or rq_host != fn_host:
+        return False
+    rp, fp = _norm_path(rq.path), _norm_path(fn.path)
+    if fp == rp:
+        return True
+    if rp == "/":
+        # root listing: any non-root final path is a descendant of it
+        return fp != "/"
+    if fp.startswith(rp + "/"):
+        return True
+    if rp.startswith(fp + "/") and fp not in ("", "/"):
+        return True
+    return False
+
+
+def _listing_identity_verdict(state, requested_url: str) -> dict | None:
+    """[wave-94 B0/M4] ONE lightweight direct fetch that judges page IDENTITY
+    (did the listing URL land on a DIFFERENT page?), reusing EXISTING
+    machinery only: ``httpx.get(requested_url, follow_redirects=True,
+    timeout=_REUSE_IDENTITY_FETCH_TIMEOUT_S)``. No new proxy ladder, no new
+    client class. Runs ONCE, reuse-gated, inside the tester node's
+    positive-probe branch — after B0 proved a live yield, so this judges
+    identity, not reachability.
+
+    Returns ``{"requested", "final_url", "status_code", "related"}``; ANY
+    exception / non-2xx → ``None`` = INCONCLUSIVE, never dead (the
+    ``_probe_yield_dead`` inconclusive doctrine). ``follow_redirects=True``
+    is what makes ``resp.url`` the FINAL url — browser_service /probe-single
+    does not carry it. Non-reuse states never fetch.
+    """
+    if (state.get("reuse_listing") or {}).get("stage") != "baseline":
+        return None
+    try:
+        import httpx
+
+        resp = httpx.get(
+            requested_url,
+            follow_redirects=True,
+            timeout=_REUSE_IDENTITY_FETCH_TIMEOUT_S,
+        )
+        if not (200 <= int(resp.status_code) < 300):
+            return None
+        final_url = str(resp.url)
+        related = _listing_path_related(requested_url, final_url)
+        return {
+            "requested": requested_url,
+            "final_url": final_url,
+            "status_code": int(resp.status_code),
+            "related": bool(related),
+        }
+    except Exception:
+        return None
+
+
+def _apply_listing_identity_gate(state, report, verdict: dict) -> dict:
+    """[wave-94 B0/M4] Synthesize the deterministic FAIL when the listing
+    redirected to a path-unrelated page — the SAME shape the zero-yield arm
+    builds, but HONEST about discovery: ``discovered_urls`` is KEPT (evidence
+    not destroyed) and ``phases_tested.phase1_discovery`` stays True (the
+    probe DID run). ``stop_reason="identity_mismatch"`` so routing and the
+    decision artifact can tell this detector from B0's dead-yield."""
+    related = bool(verdict.get("related"))
+    if related:
+        logger.info(
+            "[LISTING-REUSE] identity gate PASSED for job %s — %s landed on a "
+            "related path (%s)",
+            state.get("job_id"), str(verdict.get("requested") or "")[:80],
+            str(verdict.get("final_url") or "")[:120],
+        )
+        try:
+            from agents.nodes.check_tracker import _merge_reuse_decision
+
+            _merge_reuse_decision(str(state.get("site_slug") or ""), {
+                "evidence": {"identity_gate": dict(verdict)}
+            })
+        except Exception:
+            pass
+        return report
+    final_url = str(verdict.get("final_url") or "")
+    report = report if isinstance(report, dict) else {}
+    report["identity_gate"] = {
+        "requested": verdict.get("requested"),
+        "final_url": final_url,
+        "status_code": verdict.get("status_code"),
+        "related": False,
+    }
+    cov = dict(report.get("discovery_coverage") or {})
+    cov["stop_reason"] = "identity_mismatch"
+    report["discovery_coverage"] = cov
+    report["overall_assessment"] = "FAIL"
+    report["confidence_score"] = 0.0
+    report["ready_for_execution"] = False
+    msg = (
+        "LISTING IDENTITY MISMATCH — the submitted listing "
+        f"{str(verdict.get('requested') or '')[:120]} landed on "
+        f"{final_url[:120] or 'an unrelated path'}, which is not a related "
+        "path of it. The old listing's scraper cannot know this page's "
+        "markup; the reuse baseline is refused and a full build will "
+        "re-analyze the real page."
+    )
+    report.setdefault("issues", []).insert(
+        0, {"severity": "high", "message": msg, "description": msg}
+    )
+    report["feedback_for_writer"] = (
+        "PHASE-1 DISCOVERY YIELDED against a WRONG PAGE — the listing URL "
+        "redirected to an unrelated path (identity gate).\nrequested="
+        + str(verdict.get("requested") or "")
+        + "\nfinal_url=" + final_url
+        + "\nA reused scraper's discovery selectors were built for the "
+        "PRIOR listing; this run needs a fresh strategy."
+    )
+    # phases_tested.phase1_discovery stays True — the probe DID run.
+    report.setdefault("phases_tested", {}).setdefault("phase1_discovery", True)
+    try:
+        from agents.nodes.check_tracker import _log_reuse_row, _merge_reuse_decision
+
+        slug = str(state.get("site_slug") or "")
+        if slug:
+            _merge_reuse_decision(slug, {
+                "evidence": {
+                    "identity_gate": {
+                        "requested": verdict.get("requested"),
+                        "final_url": final_url,
+                        "status_code": verdict.get("status_code"),
+                        "related": False,
+                    }
+                }
+            })
+        _log_reuse_row(
+            state,
+            "identity gate FAIL: {req} landed on {fin} (unrelated path) — "
+            "baseline refused".format(
+                req=str(verdict.get("requested") or "")[:120], fin=final_url[:120]
+            ),
+        )
+    except Exception:
+        pass
+    return report
+
+
 def _arm_listing_probe_verdict(state: dict, probe_yield, crashed: bool) -> dict | None:
     """[wave-61] Attempt-attributed zero-yield verdict on the injected listing.
 
@@ -11113,10 +11294,21 @@ def _arm_listing_probe_verdict(state: dict, probe_yield, crashed: bool) -> dict 
     attempt is unknown, not dead: the 653 shape (PDP dead, promotion retry
     timed out) arms; a both-yields-zero shape does not.
 
+    [wave-94] NOT armed on the listing-reuse baseline: the listing is the
+    user's explicit ask — there is no demotion target, and arming a verdict
+    would let the chains demote onto the stale listing the reuse lane
+    suppresses.
+
     Returns the verdict dict for ``state["listing_probe_verdict"]`` or None.
     Un-attributed yields (no ledger) never arm — blind demotion is the
     hijack class the evidence gate exists to prevent.
     """
+    if (state.get("reuse_listing") or {}).get("stage") == "baseline":
+        logger.info(
+            "[LISTING-REUSE] probe verdict not armed (reuse lane: the listing "
+            "is the user's explicit ask — no demotion target)"
+        )
+        return None
     if crashed or not isinstance(probe_yield, dict):
         return None
     if not _probe_yield_dead(probe_yield):
@@ -12992,6 +13184,81 @@ def _invoke_code_tester(state: ScrapeState, config: RunnableConfig) -> dict[str,
                 "_invoke_code_tester: probe yield %s URLs — phase1_discovery set "
                 "deterministically (job %s)", probe_yield["discovered_urls"], job_id,
             )
+            # [wave-94 B0 identity gate / M4 / D9b] reuse-stage-gated, STRICTLY
+            # inside this positive-probe arm (an inconclusive probe never
+            # triggers the identity fetch): ONE direct fetch judges whether
+            # the new listing landed on a RELATED page. A mismatch
+            # synthesizes the deterministic FAIL shape (evidence preserved) →
+            # route_after_testing's reuse guard falls back; a fetch failure is
+            # INCONCLUSIVE, never dead (the Akamai residual, §2.d — recorded).
+            if (state.get("reuse_listing") or {}).get("stage") == "baseline":
+                _iv_requested = str(probe_yield.get("listing_candidate") or "").strip()
+                if not _iv_requested:
+                    try:
+                        from agents.nodes.run_execution import (
+                            listing_primary_chain as _lpc94,
+                        )
+
+                        _iv_chain = _lpc94(state)
+                        _iv_requested = (
+                            str(_iv_chain[0][0]).strip() if _iv_chain else ""
+                        )
+                    except Exception:
+                        _iv_requested = ""
+                try:
+                    from agents.nodes.check_tracker import (
+                        _log_reuse_row as _lrr94,
+                    )
+                    from agents.nodes.check_tracker import (
+                        _merge_reuse_decision as _mrd94,
+                    )
+
+                    _mrd94(str(slug), {
+                        "evidence": {
+                            "b0_discovered": probe_yield["discovered_urls"]
+                        }
+                    })
+                except Exception:
+                    _lrr94 = None
+                    _mrd94 = None
+                if _iv_requested:
+                    _iv = _listing_identity_verdict(state, _iv_requested)
+                    if _iv is None:
+                        logger.info(
+                            "[LISTING-REUSE] identity fetch inconclusive for job "
+                            "%s (never dead — the under-delivery/wrong-page "
+                            "detection rests on B0's raw yield + M7)", job_id,
+                        )
+                        if _mrd94 is not None:
+                            try:
+                                _mrd94(str(slug), {
+                                    "evidence": {
+                                        "identity_gate": "inconclusive_fetch_blocked"
+                                    }
+                                })
+                            except Exception:
+                                pass
+                        if _lrr94 is not None:
+                            _lrr94(
+                                state,
+                                "B0 probe yielded {n} urls; identity fetch "
+                                "inconclusive (fetch blocked) — gate could not "
+                                "run".format(n=probe_yield["discovered_urls"]),
+                            )
+                    else:
+                        if _lrr94 is not None:
+                            _lrr94(
+                                state,
+                                "B0 probe yielded {n} urls; identity gate "
+                                "{verdict}: {req} → {fin}".format(
+                                    n=probe_yield["discovered_urls"],
+                                    verdict="related" if _iv["related"] else "MISMATCH",
+                                    req=_iv["requested"][:100],
+                                    fin=_iv["final_url"][:100],
+                                ),
+                            )
+                        report = _apply_listing_identity_gate(state, report, _iv)
+                        update["test_report"] = report
 
         # L2 CLI-contract hard gate (docs/cli-contract-plan.md): the LOAD-BEARING
         # closure. A draft with no wired discovery trigger passes --sample
@@ -14444,6 +14711,11 @@ def build_scrape_graph(
     # [wave-53 candidate 10] Provider park: the code_writer died twice on a
     # provider-class error with no draft — same Command-routed terminal shape.
     workflow.add_node("park_provider_dead", _park_provider_dead)
+    # [wave-94] Listing-reuse one-shot fallback: a failed baseline degrades to
+    # today's fresh path. Command-routed (like the parks above — no static
+    # out-edge); the node wipes the workspace, clears the skip flags and the
+    # stale verdict, and re-enters at check_accessibility.
+    workflow.add_node("listing_reuse_fallback", listing_reuse_fallback)
 
     # ── Wire edges ──────────────────────────────────────────────────────
 
@@ -14546,6 +14818,11 @@ def build_scrape_graph(
             # name. An unmapped return raises KeyError inside langgraph and
             # FAILED the job instead of parking it.
             "park_browser_unavailable": "park_browser_unavailable",
+            # [wave-94] the reuse lane's one-shot fallback: a baseline cycle
+            # that is not a clean certified PASS (shared veto helper + M7 +
+            # phase-coverage, or no verdict at all) degrades to the fresh
+            # path instead of re-opening writer cycles on the reused draft.
+            "reuse_fallback": "listing_reuse_fallback",
         },
     )
 

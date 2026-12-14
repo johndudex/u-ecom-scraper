@@ -9,6 +9,8 @@ import os
 
 from langgraph.types import Command, interrupt
 
+from src.seed_urls import first_criteria_url
+
 from ..decisions import _parse_decision, build_decisions, is_cancel
 from ..state import ScrapeState
 
@@ -39,6 +41,31 @@ def _test_report_passes(path: str) -> bool:
     return str(report.get("overall_assessment") or "").strip().upper() == "PASS"
 
 
+def _passing_generation_tier(slug: str, root: str, site=None) -> str | None:
+    """[wave-94] The tier-returning sibling of ``_has_passing_generation`` —
+    the ONE source of the SEAM v2 #9 eligible-evidence vocabulary (the
+    create surfaces quote the returned string verbatim into the 409/422
+    payloads and the decision artifact):
+
+    - ``"passing test report"`` — a workspace or archive test_report.json
+      whose verdict is PASS (the strongest artifact evidence);
+    - ``"promoted scraper"`` — bare ``Site.has_scraper`` (the production key
+      exists; a weaker proxy whose promotion may describe a generation other
+      than the archived report's);
+    - ``None`` — no evidence at all.
+    """
+    workspace_dir = os.path.join(root, "workspace", slug)
+    if _test_report_passes(os.path.join(workspace_dir, "test_report.json")):
+        return "passing test report"
+    if _test_report_passes(
+        os.path.join(root, "scrapers", slug, "analysis", "test_report.json")
+    ):
+        return "passing test report"
+    if site is not None and bool(getattr(site, "has_scraper", False)):
+        return "promoted scraper"
+    return None
+
+
 def _has_passing_generation(slug: str, root: str, site=None) -> bool:
     """[wave-93.2 D4] Evidence that some prior attempt produced a PASSING
     generation. Finalize publishes the analysis archive (test_report.json
@@ -56,17 +83,12 @@ def _has_passing_generation(slug: str, root: str, site=None) -> bool:
       valid scraper exists". Deliberately NO new query here: check_tracker
       hands the row it already loaded (keeps the wave-55 slug-reader census
       frozen).
+
+    [wave-94 R21 NEW-2] single-derivation delegation: the tier logic lives
+    ONLY in ``_passing_generation_tier`` — this predicate is its boolean
+    view (behavior-identical for its frozen callers).
     """
-    workspace_dir = os.path.join(root, "workspace", slug)
-    if _test_report_passes(os.path.join(workspace_dir, "test_report.json")):
-        return True
-    if _test_report_passes(
-        os.path.join(root, "scrapers", slug, "analysis", "test_report.json")
-    ):
-        return True
-    if site is not None and bool(getattr(site, "has_scraper", False)):
-        return True
-    return False
+    return _passing_generation_tier(slug, root, site=site) is not None
 
 
 def _find_site(url: str):
@@ -235,6 +257,234 @@ def config_unchanged_since_prior(url: str, input_mode: str = "",
     return set(target_fields or []) == set(prior.target_fields or [])
 
 
+def _archive_report_passes(slug: str, root: str) -> bool:
+    """[wave-94 M5-b/D5] The GRAPH-side evidence key: the FM archive report
+    (``scrapers/{slug}/analysis/test_report.json``) PASSes. This is the one
+    artifact setup_workspace actually re-hydrates on the reuse lane, so it
+    is the only tier the drift arm accepts — a workspace-PASS a sibling
+    blessed or a bare ``has_scraper`` promotion from a DIFFERENT generation
+    never licenses the stamp."""
+    return _test_report_passes(
+        os.path.join(root, "scrapers", slug, "analysis", "test_report.json")
+    )
+
+
+def _archive_report_verdict(slug: str, root: str) -> str:
+    """[wave-94] Best-effort overall_assessment of the archive report, for
+    the decision artifact's ``evidence.archive_report_verdict``."""
+    try:
+        with open(
+            os.path.join(root, "scrapers", slug, "analysis", "test_report.json"),
+            encoding="utf-8",
+        ) as fh:
+            report = json.load(fh)
+        if isinstance(report, dict):
+            return str(report.get("overall_assessment") or "").strip().upper()
+    except Exception:
+        pass
+    return ""
+
+
+def _source_discovery_count(slug: str, root: str, prior=None) -> int | None:
+    """[wave-94 M7 / R19 #4] The SOURCE generation's discovery count, for the
+    route_after_testing yield-regression comparison. Ladder:
+
+    - rung 0 ``prior.product_count`` — the source job's EXECUTED-RUN delivery
+      count (int>0; not sample-bounded — the ``successful_extractions`` /
+      ``sample_size`` fields are deliberately NOT read, both are
+      tester-sample-bounded and would gut the check / false-fail small
+      sites);
+    - rungs 1-3 — the archive report's discovery-shaped fields (finalize
+      publishes exactly these 5 files): ``discovery_coverage.discovered_urls``
+      (int>0, or list→len>0), ``discovery_coverage.found`` (int>0),
+      ``results.discovered_urls`` (int>0).
+
+    Any absence/parse failure → None: the comparison is SKIPPED downstream
+    (logged — never a false fail, never a false pass). The caller records
+    WHICH rung supplied the count in ``evidence.source_discovered_rung``.
+    """
+    if prior is not None:
+        try:
+            pc = int(prior.product_count or 0)
+        except (TypeError, ValueError):
+            pc = 0
+        if pc > 0:
+            return pc
+    try:
+        with open(
+            os.path.join(root, "scrapers", slug, "analysis", "test_report.json"),
+            encoding="utf-8",
+        ) as fh:
+            report = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(report, dict):
+        return None
+    dc = report.get("discovery_coverage")
+    if isinstance(dc, dict):
+        v = dc.get("discovered_urls")
+        if isinstance(v, list) and len(v) > 0:
+            return len(v)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+        v = dc.get("found")
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    results = report.get("results")
+    if isinstance(results, dict):
+        v = results.get("discovered_urls")
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            return v
+    return None
+
+
+def listing_reuse_provenance(url: str) -> dict:
+    """[wave-94 m3a] Provenance of the source generation the reuse lane adapts:
+    ``{"source_job_id", "prior_listing", "owner_username"}`` or ``{}``.
+
+    ``owner_username`` is written into the shared team artifact BY DESIGN
+    (plan_v2 §2.6 — ``_prior_completed_job`` is not user-scoped, recorded and
+    accepted). Used by the drift arm's meta and the confirm-site honesty
+    writes."""
+    from src.seed_urls import first_criteria_url
+
+    prior = _prior_completed_job(url)
+    if prior is None:
+        return {}
+    owner = ""
+    try:
+        if prior.user_id:
+            owner = prior.user.username or ""
+    except Exception:
+        owner = ""
+    return {
+        "source_job_id": prior.id,
+        "prior_listing": first_criteria_url(prior.search_criteria) or prior.url,
+        "owner_username": owner,
+    }
+
+
+def listing_reuse_eligible(url, input_mode, search_criteria, target_fields,
+                           page_type, site):
+    """[wave-94] The ONE reuse-eligibility comparison for the DRIFT arm
+    (plan_v2 §2.1, M1/M5/M6/D14; identity is the SEPARATE wave-55 comparator
+    config_unchanged_since_prior — Resolution A ORs the two at the create
+    surfaces). Returns (eligible, reason). Reason strings (also the artifact's
+    refusal vocabulary): "passing test report" | "promoted scraper" |
+    mode_not_list_page | site_not_found | site_not_complete | site_archived |
+    no_passing_generation | fields_changed | page_type_changed |
+    criteria_not_url_shaped | not_drifted.  [R19 #8/M4] force_full /
+    triage_stamped are NOT returnable here — condition 6 is enforced
+    caller-side (intake/partner: fresh creates, trivially satisfied;
+    tasks._reuse_eligible: job.triage_lane; graph arm: state reads)."""
+    # 1. wave-1 scope: the listing-reuse lane serves list_page jobs.
+    if (input_mode or "") != "list_page":
+        return False, "mode_not_list_page"
+    # 2. the site row must be complete and live.
+    if site is None:
+        return False, "site_not_found"
+    if (getattr(site, "status", "") or "") != "complete":
+        return False, "site_not_complete"
+    if bool(getattr(site, "is_archived", False)):
+        return False, "site_archived"
+    # 3. passing-generation evidence + tier. [M5 fix] the slug fallback is
+    # ``site.slug`` alone — condition 2 guarantees site is not None and a
+    # complete Site row always carries a slug.
+    tier = _passing_generation_tier(
+        str(site.slug or ""), _get_project_root(), site=site
+    )
+    if tier is None:
+        return False, "no_passing_generation"
+    # 4. field contract unchanged vs the source job — RAW-vs-RAW only (M6:
+    # ``_fields_changed``'s resolved-vs-resolved is never consulted here).
+    # ``url`` is the JOB URL — the sample URL the drift arm receives — so the
+    # variant ladder + host-icontains fallback resolve the source generation.
+    prior = _prior_completed_job(url)
+    if prior is None:
+        return False, "no_passing_generation"
+    if set(target_fields or []) != set(prior.target_fields or []):
+        return False, "fields_changed"
+    if (page_type or "") != (prior.page_type or ""):
+        return False, "page_type_changed"
+    # 5. the new criteria must be URL-shaped and DRIFTED: an identical-config
+    # resubmission is the IDENTITY arm's business (Resolution A — it prompts
+    # via the OR'd comparator at the create surfaces and rides the EXISTING
+    # config-diff arm at the graph with NO stamp).
+    new_listing = first_criteria_url(search_criteria)
+    if not new_listing:
+        return False, "criteria_not_url_shaped"
+    prior_listing = first_criteria_url(prior.search_criteria) or (prior.url or "")
+    if new_listing.rstrip("/") == (prior_listing or "").rstrip("/"):
+        return False, "not_drifted"
+    return True, tier
+
+
+def _listing_drift_reuse_arm(state, url: str, site):
+    """[wave-94] The graph-side DRIFT arm — the ONE derivation behind the ONE
+    ``reuse_listing`` writer (SEAM v2 #6 / M2 single-writer). Refuses
+    ``force_full`` / ``triage_lane`` (condition 6, caller-side per R19 #8),
+    then runs ``listing_reuse_eligible`` (ONE comparison definition), then
+    its OWN evidence call ``_archive_report_passes`` — NOT the 3-tier helper
+    (D5: the tier must be the artifact setup_workspace actually restores, and
+    the bare ``has_scraper`` proxy's promotion may describe a different
+    generation than the archived report). Returns ``(ok, reason, meta)``;
+    ``meta`` is the provenance + graph-side evidence dict for the stamp."""
+    if state.get("force_full") or (state.get("triage_lane") or ""):
+        logger.warning(
+            "check_tracker: reuse arm refused (condition 6 — force_full/"
+            "triage-stamped runs are never listing-reuse runs)"
+        )
+        return False, "not_drifted", None
+    try:
+        ok, reason = listing_reuse_eligible(
+            url,
+            state.get("input_mode") or "",
+            state.get("search_criteria") or "",
+            state.get("target_fields"),
+            state.get("page_type") or "",
+            site,
+        )
+    except Exception as exc:
+        logger.warning("check_tracker: reuse gate errored (%s)", exc)
+        return False, "gate errored", None
+    if not ok:
+        return False, reason, None
+    slug = str(getattr(site, "slug", "") or state.get("site_slug") or "")
+    root = _get_project_root()
+    if not _archive_report_passes(slug, root):
+        logger.info(
+            "check_tracker: [LISTING-REUSE] refused (archive_report_not_passing) "
+            "for %s — the dispatch-time tier is stale at graph time", slug,
+        )
+        return False, "archive_report_not_passing", None
+    # [R21 NEW-3(i)] the arm's prior fetch excludes the CURRENT job row —
+    # a self-prior must never supply provenance (intake's fetch has no
+    # exclusion; harmless asymmetry, re-derived here).
+    prior = _prior_completed_job(url, exclude_pk=state.get("job_id", 0) or None)
+    if prior is None:
+        return False, "no_passing_generation", None
+    count = _source_discovery_count(slug, root, prior=prior)
+    rung = None
+    if count is not None:
+        try:
+            if int(prior.product_count or 0) > 0:
+                rung = "prior.product_count"
+            else:
+                rung = "archive_report"
+        except (TypeError, ValueError):
+            rung = "archive_report"
+    meta = dict(listing_reuse_provenance(url))
+    if not meta:
+        return False, "no_passing_generation", None
+    meta.update({
+        "evidence_tier_graph": "archive_report_pass",
+        "archive_report_verdict": _archive_report_verdict(slug, root),
+        "source_discovered": count,
+        "source_discovered_rung": rung,
+    })
+    return True, reason, meta
+
+
 def _compute_rescrape_skip_flags(state, url: str, site=None):
     """Compute selective skip flags for a rescrape based on config diff vs the
     prior completed job for this URL. Returns
@@ -340,6 +590,120 @@ def _log_resume_invocation(state: ScrapeState, site_status: str, rescrape: bool)
         pass
 
 
+def _stamp_reuse_notes(job_id, meta: dict) -> None:
+    """[wave-94] Read-modify-write the job's notes with the [LISTING-REUSE]
+    stamp — the [SEEDS-FROM-FILE] channel shape (a ``.update()`` cannot
+    append). Honesty must never fail the lane: wrapped try/except pass."""
+    try:
+        from scraper.models import ScrapeJob
+
+        job = ScrapeJob.objects.filter(pk=job_id).first()
+        if job is None:
+            return
+        line = (
+            "\n[LISTING-REUSE] reusing the passing scraper for {slug} "
+            "(source job #{sid}, listing {prior}) against the new listing "
+            "{new}; baseline test runs before execution; failure falls back "
+            "to a full build.".format(
+                slug=meta.get("slug") or "",
+                sid=meta.get("source_job_id") or "?",
+                prior=str(meta.get("prior_listing") or "")[:200],
+                new=str(meta.get("new_listing") or "")[:200],
+            )
+        )
+        job.notes = ((job.notes or "") + line).strip()
+        job.save(update_fields=["notes"])
+    except Exception:
+        pass
+
+
+def _log_reuse_row(state, message: str) -> None:
+    """[wave-94] One SessionLog row per reuse-lane event — verbatim
+    ``_log_resume_invocation`` pattern. Honesty-only: never raises."""
+    try:
+        job_id = state.get("job_id")
+        if not job_id:
+            return
+        from ..graph import _log_event_row
+
+        _log_event_row(job_id, "check_tracker", "[LISTING-REUSE] " + str(message))
+    except Exception:
+        pass
+
+
+def _write_reuse_decision(slug: str, decision: dict) -> None:
+    """[wave-94] The ``write_triage_decision`` + ``publish_triage_decision_fm``
+    TWO-function pattern for the reuse decision artifact: a workspace mirror
+    (never raises) + the FM ``scrapers/{slug}/analysis/reuse_decision.json``
+    key (best-effort). The fallback node and the tester node merge-read-update
+    this same artifact via ``_merge_reuse_decision``."""
+    try:
+        from pathlib import Path
+
+        from django.conf import settings
+
+        base = Path(str(settings.PROJECT_ROOT)) / "workspace" / slug
+        base.mkdir(parents=True, exist_ok=True)
+        (base / "reuse_decision.json").write_text(
+            json.dumps(decision, indent=2, default=str), encoding="utf-8"
+        )
+    except Exception:
+        pass
+    try:
+        import src.artifacts as artifacts
+
+        artifacts.write_json(
+            artifacts.scrapers_key(slug, "analysis", "reuse_decision.json"),
+            decision,
+        )
+    except Exception:
+        pass
+
+
+def _merge_reuse_decision(slug: str, updates: dict) -> dict:
+    """[wave-94] Merge-read-update of the reuse decision artifact (workspace
+    mirror first, then the FM key as the fallback source). Returns the merged
+    dict (``{}`` when nothing existed). Best-effort — honesty writes never
+    fail the lane."""
+    existing: dict = {}
+    try:
+        from pathlib import Path
+
+        from django.conf import settings
+
+        p = Path(str(settings.PROJECT_ROOT)) / "workspace" / slug / "reuse_decision.json"
+        if p.is_file():
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+    except Exception:
+        existing = {}
+    if not existing:
+        try:
+            import src.artifacts as artifacts
+
+            raw = artifacts.read(
+                artifacts.scrapers_key(slug, "analysis", "reuse_decision.json")
+            )
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except Exception:
+            existing = {}
+    # One-level deep merge for dict values: the tester/fallback updates target
+    # sub-keys of ``evidence`` and must not clobber the confirm-site's
+    # source_discovered / evidence_tier_graph entries.
+    for k, v in updates.items():
+        if isinstance(v, dict) and isinstance(existing.get(k), dict):
+            merged = dict(existing[k])
+            merged.update(v)
+            existing[k] = merged
+        else:
+            existing[k] = v
+    _write_reuse_decision(slug, existing)
+    return existing
+
+
 def check_tracker(state: ScrapeState) -> Command:
     """Read the Site model, set skip-flags, and route appropriately.
 
@@ -376,6 +740,14 @@ def check_tracker(state: ScrapeState) -> Command:
     # is the ONE exception) — preserve the analysis archive in
     # scrapers/{slug}/analysis/ for setup_workspace to re-hydrate.
     if rescrape and site.status in ("complete", "in_progress"):
+        # [wave-94] the ONE reuse derivation + the ONE reuse_listing writer
+        # live HERE (SEAM v2 #6 / M2 — no dispatch pre-stamp exists to
+        # reconcile). ``_reuse_meta`` stays None on every non-reuse path:
+        # force_full (condition 6, caller-side), a drift-arm refusal, or an
+        # errored gate (a broken reuse gate costs pipeline time, never a
+        # job — refusals fall open to the config-diff path below, and the
+        # identity case lands there with NO stamp by design, Resolution A).
+        _reuse_meta: dict | None = None
         if state.get("force_full"):
             # Full re-run (explicit user intent from the Full re-run button):
             # NO selective reuse, NO archive re-hydration. Wipe the workspace
@@ -395,14 +767,92 @@ def check_tracker(state: ScrapeState) -> Command:
                 "archive wiped, every phase regenerates", slug,
             )
         else:
-            skip_site, skip_product, skip_code, nav_changed = _compute_rescrape_skip_flags(state, url, site=site)
-            logger.info(
-                "check_tracker: selective rescrape for '%s' → skip_site=%s skip_product=%s skip_code=%s nav_changed=%s",
-                slug, skip_site, skip_product, skip_code, nav_changed,
-            )
+            # [wave-94] drift arm (M5/D5): consented + fully re-derived here —
+            # one derivation site, one writer (SEAM v2 #6). Refusal falls
+            # open to the config-diff path below (a broken reuse gate costs
+            # pipeline time, never a job) — the identity case lands there
+            # too (the arm refuses `not_drifted` for identical criteria).
+            if state.get("reuse_consent") is True:
+                try:
+                    _ok, _why, _meta = _listing_drift_reuse_arm(state, url, site)
+                    if _ok:
+                        skip_site = skip_product = skip_code = True
+                        nav_changed = False
+                        _reuse_meta = _meta
+                        logger.info(
+                            "check_tracker: [LISTING-REUSE] drift arm confirmed "
+                            "for '%s' (source job #%s) — baseline reuse lane armed",
+                            slug, _meta.get("source_job_id"),
+                        )
+                    else:
+                        logger.info(
+                            "check_tracker: [LISTING-REUSE] refused (%s) for '%s' "
+                            "→ config-diff path", _why, slug,
+                        )
+                except Exception as _exc:
+                    logger.warning("check_tracker: reuse arm errored (%s) → config-diff", _exc)
+            if _reuse_meta is None:
+                skip_site, skip_product, skip_code, nav_changed = _compute_rescrape_skip_flags(state, url, site=site)
+                logger.info(
+                    "check_tracker: selective rescrape for '%s' → skip_site=%s skip_product=%s skip_code=%s nav_changed=%s",
+                    slug, skip_site, skip_product, skip_code, nav_changed,
+                )
         if site.status != "in_progress":
             site.status = "in_progress"
             site.save(update_fields=["status"])
+        # [wave-94] the single reuse_listing stamp build (SEAM v2 #6). No
+        # downstream gate can see stage=="baseline" unless THIS branch
+        # stamped it; the declared-key None write is inert for every
+        # == "baseline" gate.
+        if _reuse_meta is not None:
+            _new_listing = first_criteria_url(state.get("search_criteria") or "") or url
+            _reuse_update = {
+                "stage": "baseline",
+                "source_job_id": _reuse_meta.get("source_job_id"),
+                "prior_listing": _reuse_meta.get("prior_listing"),
+                "new_listing": _new_listing,
+                "evidence": {
+                    "evidence_tier_graph": _reuse_meta.get("evidence_tier_graph"),
+                    "source_discovered": _reuse_meta.get("source_discovered"),
+                    "source_discovered_rung": _reuse_meta.get("source_discovered_rung"),
+                },
+                "baseline_attempts": 0,
+            }
+            _notes_meta = dict(_reuse_meta)
+            _notes_meta.update({"slug": slug, "new_listing": _new_listing})
+            _stamp_reuse_notes(state.get("job_id"), _notes_meta)
+            _log_reuse_row(
+                state,
+                "reusing the passing scraper for {slug} (source job #{sid}, "
+                "listing {prior}) against the new listing {new}; baseline "
+                "test runs before execution; failure falls back to a full "
+                "build.".format(
+                    slug=slug,
+                    sid=_reuse_meta.get("source_job_id") or "?",
+                    prior=str(_reuse_meta.get("prior_listing") or "")[:200],
+                    new=str(_new_listing)[:200],
+                ),
+            )
+            _write_reuse_decision(slug, {
+                "decision": "reuse_baseline",
+                "source_job_id": _reuse_meta.get("source_job_id"),
+                "source_job_owner": _reuse_meta.get("owner_username") or "",
+                "prior_listing": _reuse_meta.get("prior_listing"),
+                "new_listing": _new_listing,
+                "evidence": {
+                    "evidence_tier_graph": _reuse_meta.get("evidence_tier_graph"),
+                    "archive_report_verdict": _reuse_meta.get("archive_report_verdict"),
+                    "source_discovered": _reuse_meta.get("source_discovered"),
+                    "source_discovered_rung": _reuse_meta.get("source_discovered_rung"),
+                    # [D10] auditable one-shot counter — 0 at confirm,
+                    # incremented by the fallback node's merge.
+                    "baseline_attempts": 0,
+                },
+                "stage": "baseline",
+                "outcome": "baseline_started",
+            })
+        else:
+            _reuse_update = None
         # [wave-68 e2e RCA] known_site_rerun is the TRUE known-site marker —
         # nav_skill_review's only gate signal. It mirrors skip_site here
         # (force_full regenerates navigation, so its skills re-review) and is
@@ -419,6 +869,11 @@ def check_tracker(state: ScrapeState) -> Command:
                 # re-walk navigation (browser_traverse) on a nav-changed rerun
                 # instead of validate_analysis against a stale/empty walk.
                 "nav_changed": nav_changed,
+                # [wave-94] the reuse stamp rides Command(update) as a NEW key
+                # beside known_site_rerun/nav_changed — the pinned 4-tuple
+                # stays 4-wide (wave82:328-342); state.py declares the key
+                # (wave-36 M7 rule — undeclared keys are silently stripped).
+                "reuse_listing": _reuse_update,
             },
             goto="setup_workspace",
         )

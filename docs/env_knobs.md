@@ -87,6 +87,8 @@ Found-dead prod var (owner-surfaced): none on this list is dead.
 | SCRAPER_BAN_ABORT_N | 5 (0=off) | ban circuit breaker threshold | src/ban_guard.py:212 |
 | SCRAPER_BAN_ABORT_RECHECK_S | 45 (0=off) | tail-wall recheck cooldown | src/ban_guard.py:228 |
 | SCRAPER_CHECKPOINT_MAX_AGE_S / _MIN_URLS / _MAX_URLS | 86400 / floor / uncapped | checkpoint reuse tuning (REUSE prod-set) | src/listing_discovery.py:728 / :749 / :765 |
+| REUSE_IDENTITY_FETCH_TIMEOUT_S | 20 (code constant) | B0 page-identity direct-fetch timeout; failure = inconclusive, never dead | webapp/agents/graph.py:11108 (_REUSE_IDENTITY_FETCH_TIMEOUT_S) |
+| REUSE_M7_YIELD_FLOOR | 0.5 (code constant) | baseline fails when B0 discovery < floor × source generation's discovery count; absent source count = skipped + logged | webapp/agents/nodes/route_after_testing.py:1046 (_REUSE_M7_YIELD_FLOOR) |
 | SCRAPER_DISCOVERY_MAX_PAGES | unset=module default | phase-1 discovery page cap | src/listing_discovery.py:388 |
 | SCRAPER_SITE_HISTORY_MAX_AGE_DAYS | 60 (0=unbounded) | evidence age bound | webapp/agents/site_history.py:102 |
 | SCRAPER_CURL_IMPERSONATE | chrome | TLS fingerprint target | src/http_fetch.py:82 |

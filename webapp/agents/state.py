@@ -98,6 +98,18 @@ class ScrapeState(TypedDict, total=False):
     # it. Declared per the wave-36 M7 rule —
     # undeclared keys are silently stripped from node updates.
     nav_changed: bool
+    # [wave-94 consent] Explicit reuse authorization (ScrapeJob.reuse_consent),
+    # stamped by tasks._run_graph_job; the check_tracker drift arm requires it
+    # True (plus re-derived eligibility) before returning the reuse shape.
+    # [wave-94 reuse lane] reuse_listing is the same-site listing-reuse stamp
+    # {stage, source_job_id, prior_listing, new_listing, evidence,
+    # baseline_attempts} — written ONLY by check_tracker's drift-arm confirm
+    # site (Command update), stamped "baseline" or cleared None on every
+    # non-reuse path, flipped "fell_back" by the listing_reuse_fallback node.
+    # NO other writer (M2 single-writer). Both declared per the wave-36 M7
+    # rule (undeclared keys are silently stripped from node updates).
+    reuse_consent: bool | None
+    reuse_listing: dict
     # [wave-34 T34-2] check_accessibility proved the list_page seed is itself
     # a product page (probe JSON-LD) and demoted the job to url_list.
     pdp_seed_flip: bool

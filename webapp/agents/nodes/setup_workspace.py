@@ -227,12 +227,26 @@ def _seed_urls_for_workspace(state: ScrapeState, input_urls: list[str]) -> list[
     ground-truth override (>=3 "real" items overriding the tester's FAIL).
     Never seed a search_term workspace; every other mode keeps the wave-14
     seed contract (their workspace seed is meaningful).
+
+    [wave-94] Same rule for the listing-reuse lane: the reuse listing is the
+    NEW listing — the Site's stored URL list is the PRIOR job's discovery.
+    The file stays ABSENT (the wave-93.2 D3 materializer stages the NEW
+    listing when a run forces a seed; never Site.input_urls).
     """
     if state.get("input_mode") == "search_term":
         if input_urls:
             logger.info(
                 "setup_workspace: search_term job — NOT seeding input_urls.json "
                 "(discovery is query-owned; the Site URL list belongs to prior jobs)"
+            )
+        return []
+    if (state.get("reuse_listing") or {}).get("stage") == "baseline":
+        if input_urls:
+            logger.info(
+                "setup_workspace: [LISTING-REUSE] reuse lane — NOT seeding "
+                "input_urls.json (the new listing is staged by the D3 "
+                "materializer when a run forces it; the Site URL list belongs "
+                "to the prior job)"
             )
         return []
     return input_urls
@@ -388,6 +402,11 @@ def setup_workspace(state: ScrapeState) -> dict[str, Any]:
     # in the workspace — the restored draft is the EDIT BASE the tester-first
     # cycle tests and the writer then patches.
     _lane3_patch = state.get("triage_lane") == "3_patch"
+    # [wave-94] The reuse-lane belt: the stamp was confirmed by check_tracker
+    # BEFORE this node ran, so the restore behavior below must not let the
+    # stale listing wear a navigator-verified uniform (the nav restore is
+    # skipped), and a salvage-refused restore kills the lane (B5).
+    _reuse = (state.get("reuse_listing") or {}).get("stage") == "baseline"
     if state.get("skip_code_generation") or _lane3_patch:
         draft_in_ws = os.path.join(workspace_dir, "scraper_draft.py")
         if not os.path.isfile(draft_in_ws):
@@ -413,19 +432,45 @@ def setup_workspace(state: ScrapeState) -> dict[str, Any]:
     update: dict[str, Any] = {}
 
     def _restore(filename: str, flag: str) -> None:
+        nonlocal _salvage_refused
         _status: dict[str, str] = {}
         _restore_from_archive(slug, workspace_dir, filename, _status)
         if _status.get(filename) == "salvage-refused":
             update[flag] = False
+            _salvage_refused = True
+
+    _salvage_refused = False
 
     if state.get("skip_site_analysis"):
         _restore("site_analysis.json", "skip_site_analysis")
     if state.get("skip_product_analysis"):
         _restore("product_analysis.json", "skip_product_analysis")
-        _restore("navigation_analysis.json", "skip_product_analysis")
+        # [wave-94 B1 belt / R11 fix 3] The stale listing must not wear a
+        # navigator-verified uniform: product_analysis.json still restores
+        # (the field map is listing-independent), but the archived
+        # navigation_analysis.json describes the PRIOR listing's walk and
+        # would re-arm the promotion entry the reuse chains suppress.
+        if not _reuse:
+            _restore("navigation_analysis.json", "skip_product_analysis")
+        else:
+            logger.info(
+                "setup_workspace: [LISTING-REUSE] navigation_analysis.json "
+                "NOT restored (reuse lane)"
+            )
     if state.get("skip_code_generation"):
         _restore("scraper_analysis.json", "skip_code_generation")
         _restore("test_report.json", "skip_code_generation")
+
+    # [wave-94 R19 #5 / B5] A lossy FM salvage must not be consumed under a
+    # skip it no longer earned (S5 flips the flag) — on the reuse lane the
+    # confirm site already ran, so the refusing restore would leave a hybrid
+    # run wearing an active reuse stamp. Clear it: the lane is dead, the run
+    # degrades to today's honest partial rebuild.
+    if _reuse and _salvage_refused:
+        update["reuse_listing"] = None
+        logger.info(
+            "setup_workspace: [LISTING-REUSE] restore refused → stamp cleared"
+        )
 
     input_urls = _filter_seed_urls(state.get("input_urls") or [], state.get("url", ""))
     input_urls = _seed_urls_for_workspace(state, input_urls)

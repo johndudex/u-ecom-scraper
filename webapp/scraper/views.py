@@ -307,7 +307,49 @@ def home(request):
             return render(request, "scraper/home.html", context)
 
         site_info = _check_site_tracker(url)
-        if site_info and not rescrape:
+        # [wave-94 consent / R19 #2 one contract, two renderers] Home is a
+        # create surface (v3 C2.5) and CAN submit input_mode="list_page"
+        # (page_type="product_list" → resolve_page_type), so the predicate is
+        # live here. The same Resolution-A OR the intake gate runs. (Site is
+        # re-imported locally: the F10 url_list branch below also binds it as
+        # a function-local import, which would otherwise shadow the module
+        # global as UnboundLocal at this point.)
+        from .models import Site as _Site
+        from .tasks import _generate_slug
+
+        _home_site = _Site.objects.filter(
+            slug=_generate_slug(url)
+        ).first() if url else None
+        eligible, _reuse_evidence = _intake_reuse_eligible(
+            url, input_mode, search_criteria, [], page_type, _home_site
+        )
+        _consent = _parse_reuse_consent(
+            request.POST.get("re_use_scraper_if_exists", "")
+        )
+        if eligible and _consent is None and not rescrape:
+            # [R19 #2 / v3 C2.5] eligible + no choice → the PROMPT round-trip:
+            # the block renders with the two-option text at STATUS 409 (the
+            # block IS the prompt — the page-render analog of the intake 409;
+            # machine-checkable, no row).
+            context["site_exists"] = True
+            context["site_reuse_eligible"] = True
+            context["reuse_question"] = _reuse_prompt_copy(_reuse_evidence)["question"]
+            context["reuse_options"] = _reuse_prompt_copy(_reuse_evidence)["options"]
+            context["reuse_prior"] = _reuse_prior_snapshot(url)
+            context["error"] = context["reuse_question"]
+            return render(request, "scraper/home.html", context, status=409)
+        if eligible and rescrape and _consent is None:
+            # [v3 C2.5] on an eligible site the legacy Re-scrape checkbox IS
+            # the reuse choice (=1).
+            _consent = True
+        # [R19 #2 / D2] non-eligible sites need NO branch: the checkbox keeps
+        # today's explicit-intent selective path byte-identically via the
+        # dispatch formula below, and the fresh button is not rendered
+        # (template §1.3), so _consent stays None unless a caller posted it
+        # out-of-band (stored for provenance, outcome unchanged — the owner's
+        # "flag irrelevant" rule).
+        context["site_reuse_eligible"] = eligible
+        if site_info and not rescrape and not eligible:
             context["site_exists"] = True
             context["site_exists_url"] = site_info["url"]
             context["site_status"] = site_info["status"]
@@ -325,11 +367,23 @@ def home(request):
             page_type=page_type,
             input_mode=input_mode,
             search_criteria=search_criteria,
+            # [wave-94 consent] the tri-state rides the row (provenance).
+            reuse_consent=_consent,
             user=request.user,
         )
 
         from .tasks import dispatch_scrape_job
 
+        # [R19 #2 / B2-D2] ONE contract, two renderers: on an eligible site
+        # the checkbox IS the consent (=1) and the fresh button forces (=0);
+        # on a non-eligible site the checkbox keeps today's explicit-intent
+        # selective path byte-identically (the round-1 formula
+        # `bool(eligible and consent)` silently turned a ticked checkbox on a
+        # non-eligible site into a FULL build — a cost regression on explicit
+        # user intent, R17 B2/D2).
+        rescrape = bool(
+            (eligible and job.reuse_consent is True) or (not eligible and rescrape)
+        )
         # [wave-15 1.0] keystone: stamp BEFORE publish so "" strictly means
         # "never dispatched" (redispatch sweep + /health stranded gauge).
         dispatch_scrape_job(job.id, rescrape=rescrape)
@@ -3216,6 +3270,109 @@ def _intake_config_unchanged(url: str, input_mode: str, search_criteria: str,
         return False
 
 
+def _intake_reuse_eligible(url, input_mode, search_criteria, fields_list,
+                           page_type, site) -> tuple[bool, str]:
+    """[wave-94 consent, Resolution A / ledger R19 #1] Intake eligibility =
+    IDENTITY OR DRIFT. The wave-55 identity comparator
+    (config_unchanged_since_prior, via _intake_config_unchanged) is the
+    identity arm and SURVIVES; listing_reuse_eligible is the wave-94 drift
+    arm. The arms are mutually exclusive by construction (identity ⇒ criteria
+    identical ⇒ the drift exclusion refuses). The second element is the
+    eligible-EVIDENCE string (SEAM v2 #9): "identical configuration" for the
+    identity arm, "passing test report" | "promoted scraper" for the drift
+    arm — quoted verbatim by the 409 payload. Fail-open to a full build — a
+    broken reuse gate must cost pipeline time, never a job (same doctrine as
+    the wave-55 wrapper).
+    [R3-2 / site-complete precondition — LOAD-BEARING] today's dispatch
+    formula enforces site-complete OUTSIDE the identity comparator, and the
+    partner wrapper does the same — this wrapper inherits that precondition
+    EXPLICITLY (the round-2 regression critic verified its absence flips
+    tests/test_intake_site_dedupe.py::test_force_creates_job to a 409 and
+    lets a cross-user submission consent into selective flags on an
+    in_progress sibling's live workspace):"""
+    if site is None or getattr(site, "status", "") != "complete":
+        return (False, "site_not_complete")
+    if _intake_config_unchanged(url, input_mode, search_criteria, fields_list):
+        return (True, "identical configuration")
+    try:
+        from agents.nodes.check_tracker import listing_reuse_eligible
+
+        return listing_reuse_eligible(
+            url, input_mode, search_criteria, fields_list, page_type, site
+        )
+    except Exception as exc:
+        logger.warning("intake reuse gate errored (%s) → full build", exc)
+        return (False, "gate errored")
+
+
+def _reuse_prompt_copy(evidence: str) -> dict:
+    """[R19 #1] Arm-appropriate prompt copy. Identity reuse is the wave-55
+    SELECTIVE path (re-test only — no baseline stamp, no fallback), so its
+    wording carries NO baseline-fallback clause. Drift reuse is the stamp
+    lane, so its wording discloses the fallback."""
+    if evidence == "identical configuration":
+        return {
+            "question": (
+                "This site was already scraped with the same configuration — "
+                "do you want to reuse the existing scraper or build fresh?"
+            ),
+            "options": {
+                "reuse": "Re-send with re_use_scraper_if_exists=1 — re-test "
+                         "the existing scraper (selective re-run, the wave-55 "
+                         "fast path)",
+                "fresh": "Re-send with re_use_scraper_if_exists=0 — full "
+                         "pipeline",
+            },
+        }
+    return {
+        "question": (
+            "This site has already been scraped using a previous run — do you "
+            "want to reuse the scraper?"
+        ),
+        "options": {
+            "reuse": "Re-send with re_use_scraper_if_exists=1 — retest "
+                     "the existing scraper against this listing (a "
+                     "failed baseline falls back to a full build "
+                     "within the same job)",
+            "fresh": "Re-send with re_use_scraper_if_exists=0 — full "
+                     "pipeline",
+        },
+    }
+
+
+def _parse_reuse_consent(raw: str) -> bool | None:
+    """Form strings only: '1' → True (reuse), '0' → False (fresh), anything
+    else (absent/''/garbage) → None = no choice posted (the prompt fires)."""
+    return {"1": True, "0": False}.get((raw or "").strip())
+
+
+def _reuse_prior_snapshot(url: str) -> dict:
+    """Display metadata for the consent prompt: the SAME 'newest prior
+    completed run' selector the eligibility helper judges internally
+    (check_tracker._prior_completed_job) — never a second, disagreeing
+    selector. Defensive: any failure returns {} and the prompt renders
+    without the prior block."""
+    try:
+        from agents.nodes.check_tracker import _prior_completed_job
+
+        from src.seed_urls import first_criteria_url
+
+        prior = _prior_completed_job(url)
+        if prior is None:
+            return {}
+        return {
+            "job_id": prior.id,
+            "owner_username": getattr(prior.user, "username", "") or "",
+            "item_count": prior.product_count,
+            "created_at": (prior.created_at.isoformat() if prior.created_at else ""),
+            "prior_listing": first_criteria_url(prior.search_criteria or "")
+            or (prior.search_criteria or ""),
+        }
+    except Exception as exc:
+        logger.warning("reuse prior snapshot unavailable (%s)", exc)
+        return {}
+
+
 def _fragment_seed_warning(criteria: str, url: str = "") -> tuple[list[str], str]:
     """[wave-55 M4] The '#' fragment URLs in a submission, plus the operator
     warning for them. A fragment never reaches discovery —
@@ -3734,6 +3891,42 @@ def intake_create_job(request):
             status=422,
         )
 
+    # [wave-94 consent] Eligibility ≠ authorization (plan_v3 C1/C2): an
+    # eligible submission without an explicit choice fails LOUDLY — 409
+    # reuse_prompt on the W31 idiom. eligible is the Resolution-A OR
+    # (identity OR drift), so an IDENTICAL-CONFIG resubmission — the wave-55
+    # fast path — prompts too, with the identity wording (no baseline-fallback
+    # clause; R19 #1). This gate returns BEFORE the create below, so a
+    # declined/ignored prompt leaves no orphan row (same no-row invariant as
+    # the W31 gate above and the parked gate above that).
+    eligible, _reuse_evidence = _intake_reuse_eligible(
+        url, input_mode, search_criteria, fields_list, page_type, site
+    )
+    _reuse_consent = _parse_reuse_consent(
+        request.POST.get("re_use_scraper_if_exists", "")
+    )
+    if eligible and _reuse_consent is None:
+        _prior = _reuse_prior_snapshot(url)
+        _copy = _reuse_prompt_copy(_reuse_evidence)
+        _q = _copy["question"]
+        return JsonResponse(
+            {
+                # additive keys on the W31 idiom; "error" is included so a
+                # stale cached client (no reuse_prompt branch) still shows
+                # the question instead of falling through to success handling.
+                "error": _q,
+                "reuse_prompt": True,
+                "question": _q,
+                "prior": {
+                    **_prior,
+                    "evidence": _reuse_evidence,
+                },
+                "options": _copy["options"],
+                "site_slug": site_slug,
+            },
+            status=409,
+        )
+
     job = ScrapeJob.objects.create(
         url=url,
         product_url=url,
@@ -3754,6 +3947,9 @@ def intake_create_job(request):
         # [wave-67 Q4] set only when the dedupe matched and the user forced
         # through — the runtime admission gate then skips this job.
         admission_override=bool(_parked),
+        # [wave-94 consent] the tri-state rides the row for every later
+        # re-dispatch (None = no choice posted).
+        reuse_consent=_reuse_consent,
         user=request.user,
     )
 
@@ -3834,22 +4030,20 @@ def intake_create_job(request):
 
     from .tasks import dispatch_scrape_job
 
-    # [wave-55 H4] Intake never opted into the selective-rescrape path, so
-    # every re-submission of a site with a production scraper paid the full
-    # pipeline price (job 1198 re-ran site analysis + field mapping + code
-    # generation for 4m00s where its reuse-eligible sibling 1200 only
-    # re-executed). Opt in ONLY when the Site finished AND the submitted
-    # config is identical to the newest prior completed run — anything else
-    # keeps today's full build. The intake form has no explicit rebuild flag:
-    # ``force=1`` is the W31 duplicate-modal click-through that ANY
-    # re-submission of a processed host carries, not a rebuild request (the
-    # Full re-run button's force_full on the re-run endpoints is the only
-    # from-scratch escape, and it bypasses this gate downstream).
-    rescrape = bool(
-        site is not None
-        and site.status == "complete"
-        and _intake_config_unchanged(url, input_mode, search_criteria, fields_list)
-    )
+    # [wave-94 consent] Authorization formula (plan_v3 C5): rescrape = eligible
+    # AND consent is True — never implicit. eligible is the Resolution-A OR
+    # (identity OR drift): an identical-config re-submission was prompted
+    # above with the identity wording and its `=1` re-post lands HERE with
+    # consent=True → rescrape=True → the graph's EXISTING config-diff arm
+    # (T,T,T,False), NO reuse_listing stamp (SEAM v2 #4). Non-eligible sites
+    # full-build as today. Consent rides the row for every later re-dispatch.
+    # (The wave-55 site-complete + identical-config precondition this replaces
+    # now lives inside _intake_reuse_eligible, evaluated once above the create;
+    # ``force=1`` is still the W31 duplicate-modal click-through, not a
+    # rebuild request — the Full re-run button's force_full on the re-run
+    # endpoints is the only from-scratch escape, and it bypasses this gate
+    # downstream.)
+    rescrape = bool(eligible and job.reuse_consent is True)
 
     # [wave-15 1.0] keystone: stamp BEFORE publish (see dispatch_scrape_job).
     dispatch_scrape_job(job.id, rescrape=rescrape)

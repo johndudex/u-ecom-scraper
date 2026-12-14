@@ -2220,6 +2220,10 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     postJSON(INTAKE_CONFIG.createJobUrl, fd).then(function(data){
       btn.disabled = false;
       if(data.duplicate && data.scope === 'site'){ openDupModal(data, fd); return; }
+      // [wave-94 consent] eligible site + no explicit reuse choice → the
+      // server 409s BEFORE creating any row; ask, then re-post the SAME fd
+      // with the choice (the W31 force=1 escape rides along).
+      if(data.reuse_prompt){ openReuseModal(data, fd); return; }
       // [wave-65 F2] must precede the generic error branch — showUrlError
       // hides the pasted-URL textarea, the wrong surface for a mode-choice.
       if(data.listing_lookalike){
@@ -2336,12 +2340,48 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     X('#dup-modal').classList.remove('hidden');
   }
   function closeDupModal(){ X('#dup-modal').classList.add('hidden'); }
+  /* [wave-94 consent] the reuse modal shares the dup-modal's IIFE closure —
+     same module-scope pattern, `reuse-`-prefixed ids cannot collide. */
+  var reuseFd = null;
+  function openReuseModal(data, fd){
+    reuseFd = fd || null;
+    X('#reuse-message').textContent = data.question || data.error || '';
+    var p = data.prior || {};
+    var bits = [];
+    if(p.job_id) bits.push('prior job #' + p.job_id);
+    if(p.item_count) bits.push(p.item_count + ' items');
+    if(p.created_at) bits.push(String(p.created_at).slice(0, 10));
+    if(p.owner_username) bits.push('by ' + p.owner_username);
+    if(p.prior_listing) bits.push('listing ' + p.prior_listing);
+    if(p.evidence) bits.push(p.evidence);
+    X('#reuse-prior').textContent = bits.join(' · ');
+    X('#reuse-modal').classList.remove('hidden');
+  }
+  function closeReuseModal(){ X('#reuse-modal').classList.add('hidden'); reuseFd = null; }
   X('#run-sample').addEventListener('click', runBuild);
   /* [wave-31] The dup-modal markup sits AFTER this script block (same as
      tokens/discover), but unlike those it shares this IIFE's closure — so
      its listeners attach at DOMContentLoaded instead of a separate script. */
   document.addEventListener('DOMContentLoaded', function(){
     var dupModal = X('#dup-modal');
+    // [wave-94 consent] the reuse modal wires independently of the dup
+    // modal's early return — both ship in the same template, but the reuse
+    // listeners must not depend on dup markup existing.
+    var reuseModal = X('#reuse-modal');
+    if(reuseModal){
+      X('#reuse-close').addEventListener('click', closeReuseModal);
+      X('#reuse-cancel-btn').addEventListener('click', closeReuseModal);
+      reuseModal.addEventListener('click', function(e){ if(e.target === reuseModal) closeReuseModal(); });
+      document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !reuseModal.classList.contains('hidden')) closeReuseModal(); });
+      X('#reuse-yes-btn').addEventListener('click', function(){
+        closeReuseModal();
+        if(reuseFd){ reuseFd.set('re_use_scraper_if_exists', '1'); submitBuild(reuseFd); reuseFd = null; }
+      });
+      X('#reuse-no-btn').addEventListener('click', function(){
+        closeReuseModal();
+        if(reuseFd){ reuseFd.set('re_use_scraper_if_exists', '0'); submitBuild(reuseFd); reuseFd = null; }
+      });
+    }
     if(!dupModal) return;
     X('#dup-close').addEventListener('click', closeDupModal);
     X('#dup-cancel-btn').addEventListener('click', closeDupModal);
@@ -2857,6 +2897,24 @@ textarea.locked{background:var(--surface-2); color:var(--faint); cursor:not-allo
     <div class="rerun-actions" style="margin-top:14px;">
       <button class="btn btn-primary btn-sm" id="dup-force-btn" type="button">Build anyway</button>
       <button class="btn btn-ghost btn-sm" id="dup-cancel-btn" type="button">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- Reuse-consent modal (wave-94: explicit reuse authorization gate) —
+     cloned from the dup-modal, immediately after it (same IIFE closure). -->
+<div class="modal-overlay hidden" id="reuse-modal" role="dialog" aria-modal="true">
+  <div class="panel modal-panel" id="reuse-modal-card" style="max-width:560px;">
+    <div class="modal-head">
+      <h3>Reuse the existing scraper?</h3>
+      <button class="btn btn-ghost btn-sm" id="reuse-close" type="button" aria-label="Close">✕</button>
+    </div>
+    <p id="reuse-message" style="margin:0 0 10px 0;font-size:13.5px;"></p>
+    <p id="reuse-prior" class="hint" style="margin:0 0 6px 0;font-size:12px;color:var(--muted,#8b93a7);"></p>
+    <div class="rerun-actions" style="margin-top:14px;">
+      <button class="btn btn-primary btn-sm" id="reuse-yes-btn" type="button">Reuse the existing scraper</button>
+      <button class="btn btn-ghost btn-sm" id="reuse-no-btn" type="button">Build fresh (full pipeline)</button>
+      <button class="btn btn-ghost btn-sm" id="reuse-cancel-btn" type="button">Cancel</button>
     </div>
   </div>
 </div>

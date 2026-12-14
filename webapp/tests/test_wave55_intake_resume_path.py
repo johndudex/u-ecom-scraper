@@ -17,6 +17,12 @@ carries, not a rebuild request (the Full re-run button's ``force_full`` on
 the re-run endpoints is the only from-scratch escape, and it bypasses this
 gate downstream).
 
+[wave-94 consent] that fast path now costs one PROMPT round-trip: an
+identity-eligible re-submission is reuse-eligible under Resolution A, so
+intake/partner 409/422 with ``reuse_prompt``/``reuse_consent_required`` and
+the ``=1``/``true`` re-post lands here (see the three amended intake tests
+and two amended partner tests below — SEAM v2 #11).
+
 Run: docker compose exec -T django bash -lc "cd /app/webapp && pytest tests/test_wave55_intake_resume_path.py -q"
 """
 from __future__ import annotations
@@ -46,7 +52,7 @@ from agents.nodes.check_tracker import (  # noqa: E402
 from django.test import Client  # noqa: E402
 from django.utils import timezone as dj_tz  # noqa: E402
 from model_bakery import baker  # noqa: E402
-from scraper.models import ScrapeJob, Site  # noqa: E402
+from scraper.models import EventOutbox, ScrapeJob, Site  # noqa: E402
 
 URL = "https://books.example.com/catalogue/some-item"
 # intake_create_job derives the Site slug from the host, exactly as
@@ -251,22 +257,54 @@ class TestIntakeDispatchArgs:
 
     @pytest.mark.django_db
     def test_complete_site_with_identical_config_reuses(self):
+        """[wave-94 amendment 1/9, SEAM v2 #11] An identical-config
+        re-submission is IDENTITY-eligible under Resolution A — it PROMPTS
+        (409 reuse_prompt, no row, no dispatch); the `=1` re-post is the
+        reuse choice and lands on the wave-55 fast path (rescrape=True →
+        the graph's EXISTING config-diff arm, no reuse_listing stamp)."""
         self._site()
         self._prior(target_fields=["title", "price"])
+        _before = ScrapeJob.objects.count()
 
-        _response, dispatch = self._post(target_fields="title,price")
+        response, dispatch = self._post(target_fields="title,price")
 
-        assert self._dispatched_kwargs(dispatch) == {"rescrape": True}
+        assert response.status_code == 409, response.content
+        body = response.json()
+        assert body["reuse_prompt"] is True
+        assert "reuse" in body["question"]
+        assert body["prior"]["evidence"] == "identical configuration"
+        assert "baseline" not in body["question"], (
+            "identity wording carries NO baseline-fallback clause (R19 #1)"
+        )
+        assert not dispatch.apply_async.called
+        assert ScrapeJob.objects.count() == _before, "the prompt leaves NO row"
+
+        # the =1 re-post is the reuse choice → the wave-55 selective path
+        _response2, dispatch2 = self._post(
+            target_fields="title,price", re_use_scraper_if_exists="1"
+        )
+        assert self._dispatched_kwargs(dispatch2) == {"rescrape": True}
+        assert ScrapeJob.objects.latest("id").reuse_consent is True
 
     @pytest.mark.django_db
     def test_complete_site_with_identical_blank_config_reuses(self):
-        """The common re-submission: same URL, no field chips, no search term."""
+        """The common re-submission: same URL, no field chips, no search term.
+        [wave-94 amendment 2/9] it is now the common PROMPT — the `=1` re-post
+        still takes the wave-55 fast path."""
         self._site()
         self._prior()
+        _before = ScrapeJob.objects.count()
 
-        _response, dispatch = self._post()
+        response, dispatch = self._post()
 
-        assert self._dispatched_kwargs(dispatch) == {"rescrape": True}
+        assert response.status_code == 409, response.content
+        assert response.json()["reuse_prompt"] is True
+        assert not dispatch.apply_async.called
+        assert ScrapeJob.objects.count() == _before, "the prompt leaves NO row"
+
+        _response2, dispatch2 = self._post(re_use_scraper_if_exists="1")
+        assert self._dispatched_kwargs(dispatch2) == {"rescrape": True}
+        assert ScrapeJob.objects.latest("id").reuse_consent is True
 
     @pytest.mark.django_db
     def test_no_site_row_full_builds(self):
@@ -319,14 +357,26 @@ class TestIntakeDispatchArgs:
     @pytest.mark.django_db
     def test_the_force_click_through_is_not_a_rebuild_request(self):
         """W31's ``force=1`` is how ANY re-submission of a processed host gets
-        past the duplicate modal — it must not opt the job out of reuse, or H4
-        would be dead code for exactly the traffic it exists to help."""
+        past the duplicate modal. It is still not a rebuild request — but
+        under wave-94 an identical-config resubmission PROMPTS (v3 C1): the
+        force click-through escapes W31 and the reuse gate fires next; the
+        `=1` re-post is the reuse choice (wave-94 amendment 3/9)."""
         self._site()
         self._prior()
+        _before = ScrapeJob.objects.count()
 
-        _response, dispatch = self._post(force="1")
+        response, dispatch = self._post(force="1")
 
-        assert self._dispatched_kwargs(dispatch) == {"rescrape": True}
+        assert response.status_code == 409, response.content
+        assert response.json()["reuse_prompt"] is True
+        assert not dispatch.apply_async.called
+        assert ScrapeJob.objects.count() == _before
+
+        _response2, dispatch2 = self._post(
+            force="1", re_use_scraper_if_exists="1"
+        )
+        assert self._dispatched_kwargs(dispatch2) == {"rescrape": True}
+        assert ScrapeJob.objects.latest("id").reuse_consent is True
 
     @pytest.mark.django_db
     def test_comparator_error_fails_open_to_a_full_build(self, monkeypatch):
@@ -387,7 +437,9 @@ class TestPartnerDispatchArgs:
         )
         self.raw_key = raw
 
-    def _post(self, **extra):
+    def _post_raw(self, **extra):
+        """POST without asserting the 202 — the wave-94 consent flips need the
+        422 round first."""
         from django.test import RequestFactory
 
         body = {
@@ -417,6 +469,10 @@ class TestPartnerDispatchArgs:
             from scraper.api.writers import create_job
 
             response = create_job(request)
+        return response, dispatch
+
+    def _post(self, **extra):
+        response, dispatch = self._post_raw(**extra)
         assert response.status_code == 202, response.content
         assert dispatch.apply_async.called, "the job was never dispatched"
         return dispatch.apply_async.call_args.kwargs["kwargs"]
@@ -436,20 +492,56 @@ class TestPartnerDispatchArgs:
 
     @pytest.mark.django_db
     def test_complete_site_with_identical_config_reuses(self):
+        """[wave-94 amendment 4/9, SEAM v2 #11] an identity-eligible partner
+        re-post now PROMPTS — 422 reuse_consent_required BEFORE any row
+        (recon R8: the wave-55 gate sat inside the on_commit dispatch,
+        after the row existed); the `"re_use_scraper_if_exists": true`
+        re-send lands on the fast path."""
         self._site()
         self._prior(target_fields=["title", "price"])
+        _before = ScrapeJob.objects.count()
 
-        kwargs = self._post(target_fields=["title", "price"])
+        response, dispatch = self._post_raw(target_fields=["title", "price"])
+
+        assert response.status_code == 422, response.content
+        body = json.loads(response.content)
+        assert body["code"] == "reuse_consent_required"
+        assert body["details"]["evidence"] == "identical configuration"
+        assert "baseline" not in body["message"], (
+            "identity wording carries NO baseline-fallback clause (R19 #1)"
+        )
+        assert not dispatch.apply_async.called
+        assert ScrapeJob.objects.count() == _before, "the 422 leaves NO row"
+        assert not EventOutbox.objects.filter(event_type="job.created").exists()
+
+        kwargs = self._post(
+            target_fields=["title", "price"],
+            **{"re_use_scraper_if_exists": True},
+        )
 
         assert kwargs == {"rescrape": True}
+        assert ScrapeJob.objects.latest("id").reuse_consent is True
 
     @pytest.mark.django_db
     def test_complete_site_with_identical_blank_config_reuses(self):
-        """The common re-post: same URL, no field list, no search term."""
+        """The common re-post: same URL, no field list, no search term.
+        [wave-94 amendment 5/9] it now PROMPTS first; the true re-send takes
+        the fast path."""
         self._site()
         self._prior()
+        _before = ScrapeJob.objects.count()
 
-        assert self._post() == {"rescrape": True}
+        response, dispatch = self._post_raw()
+
+        assert response.status_code == 422, response.content
+        assert json.loads(response.content)["code"] == "reuse_consent_required"
+        assert not dispatch.apply_async.called
+        assert ScrapeJob.objects.count() == _before
+
+        assert self._post(**{"re_use_scraper_if_exists": True}) == {
+            "rescrape": True
+        }
+        assert ScrapeJob.objects.latest("id").reuse_consent is True
 
     @pytest.mark.django_db
     def test_unfinished_site_full_builds(self):
@@ -547,6 +639,26 @@ class TestRedispatchLanesReDeriveReuse:
 
     @pytest.mark.django_db
     def test_a_held_reuse_eligible_job_drains_with_reuse(self, monkeypatch):
+        """[wave-94 amendment 6/9] the fixture row carries reuse_consent=True
+        (the wave-55 url_list shape is IDENTITY-eligible, so the reworked
+        `_reuse_eligible` ORs the identity arm) — the rescrape=True assertion
+        HOLDS. The consent=None flip lives in the variant below."""
+        self._site()
+        self._prior(target_fields=["title", "price"])
+        held = self._pending(
+            target_fields=["title", "price"], reuse_consent=True
+        )
+        published = self._capture(monkeypatch)
+
+        from scraper import tasks as scraper_tasks
+
+        assert scraper_tasks.resume_maintenance_held_jobs() == [held.id]
+        published.assert_called_once_with(held.id, rescrape=True)
+
+    @pytest.mark.django_db
+    def test_a_held_legacy_none_consent_row_drains_full(self, monkeypatch):
+        """[wave-94 amendment 7/9 variant: held lane] consent=None NEVER
+        implicitly reuses — the honest legacy-row flip."""
         self._site()
         self._prior(target_fields=["title", "price"])
         held = self._pending(target_fields=["title", "price"])
@@ -555,7 +667,7 @@ class TestRedispatchLanesReDeriveReuse:
         from scraper import tasks as scraper_tasks
 
         assert scraper_tasks.resume_maintenance_held_jobs() == [held.id]
-        published.assert_called_once_with(held.id, rescrape=True)
+        published.assert_called_once_with(held.id, rescrape=False)
 
     @pytest.mark.django_db
     def test_a_held_mismatched_job_drains_full(self, monkeypatch):
@@ -585,6 +697,28 @@ class TestRedispatchLanesReDeriveReuse:
 
     @pytest.mark.django_db
     def test_an_abandoned_reuse_eligible_job_redispatches_with_reuse(self, monkeypatch):
+        """[wave-94 amendment 6/9: abandoned-sweep lane] consent=True on the
+        fixture row; the identity arm keeps rescrape=True."""
+        self._site()
+        self._prior(target_fields=["title", "price"])
+        abandoned = self._pending(
+            target_fields=["title", "price"], reuse_consent=True
+        )
+        published = self._capture(monkeypatch)
+
+        from scraper import tasks as scraper_tasks
+
+        result = scraper_tasks.redispatch_abandoned_pending()
+
+        assert result == {"action": "redispatched", "job_id": abandoned.id}
+        published.assert_called_once_with(abandoned.id, rescrape=True)
+
+    @pytest.mark.django_db
+    def test_an_abandoned_legacy_none_consent_row_redispatches_full(
+        self, monkeypatch
+    ):
+        """[wave-94 amendment 7/9 variant: abandoned-sweep lane] consent=None
+        → the honest full build."""
         self._site()
         self._prior(target_fields=["title", "price"])
         abandoned = self._pending(target_fields=["title", "price"])
@@ -595,7 +729,7 @@ class TestRedispatchLanesReDeriveReuse:
         result = scraper_tasks.redispatch_abandoned_pending()
 
         assert result == {"action": "redispatched", "job_id": abandoned.id}
-        published.assert_called_once_with(abandoned.id, rescrape=True)
+        published.assert_called_once_with(abandoned.id, rescrape=False)
 
     @pytest.mark.django_db
     def test_an_abandoned_mismatched_job_redispatches_full(self, monkeypatch):
@@ -653,6 +787,30 @@ class TestRedispatchLanesReDeriveReuse:
     def test_a_provider_parked_reuse_eligible_job_resumes_with_reuse(
         self, monkeypatch
     ):
+        """[wave-94 amendment 6/9: provider-park lane] consent=True on the
+        fixture row; the identity arm keeps rescrape=True."""
+        self._site()
+        self._prior(target_fields=["title", "price"])
+        parked = self._parked(
+            ScrapeJob.STATUS_PROVIDER_DEAD,
+            target_fields=["title", "price"],
+            reuse_consent=True,
+        )
+        published = self._capture(monkeypatch)
+
+        from scraper import tasks as scraper_tasks
+
+        result = scraper_tasks.resume_provider_dead_jobs()
+
+        assert parked.id in result["jobs"], result
+        published.assert_called_once_with(parked.id, rescrape=True)
+
+    @pytest.mark.django_db
+    def test_a_provider_parked_legacy_none_consent_row_resumes_full(
+        self, monkeypatch
+    ):
+        """[wave-94 amendment 7/9 variant: provider-park lane] consent=None →
+        the honest full build."""
         self._site()
         self._prior(target_fields=["title", "price"])
         parked = self._parked(
@@ -665,7 +823,7 @@ class TestRedispatchLanesReDeriveReuse:
         result = scraper_tasks.resume_provider_dead_jobs()
 
         assert parked.id in result["jobs"], result
-        published.assert_called_once_with(parked.id, rescrape=True)
+        published.assert_called_once_with(parked.id, rescrape=False)
 
     @pytest.mark.django_db
     def test_a_provider_parked_mismatched_job_resumes_full(self, monkeypatch):
@@ -687,6 +845,31 @@ class TestRedispatchLanesReDeriveReuse:
     def test_a_browser_parked_reuse_eligible_job_resumes_with_reuse(
         self, monkeypatch
     ):
+        """[wave-94 amendment 6/9: browser-park lane] consent=True on the
+        fixture row; the identity arm keeps rescrape=True."""
+        self._healthy_browser(monkeypatch)
+        self._site()
+        self._prior(target_fields=["title", "price"])
+        parked = self._parked(
+            ScrapeJob.STATUS_BROWSER_UNAVAILABLE,
+            target_fields=["title", "price"],
+            reuse_consent=True,
+        )
+        published = self._capture(monkeypatch)
+
+        from scraper import tasks as scraper_tasks
+
+        result = scraper_tasks.resume_browser_unavailable_jobs()
+
+        assert parked.id in result["jobs"], result
+        published.assert_called_once_with(parked.id, rescrape=True)
+
+    @pytest.mark.django_db
+    def test_a_browser_parked_legacy_none_consent_row_resumes_full(
+        self, monkeypatch
+    ):
+        """[wave-94 amendment 7/9 variant: browser-park lane] consent=None →
+        the honest full build."""
         self._healthy_browser(monkeypatch)
         self._site()
         self._prior(target_fields=["title", "price"])
@@ -700,7 +883,7 @@ class TestRedispatchLanesReDeriveReuse:
         result = scraper_tasks.resume_browser_unavailable_jobs()
 
         assert parked.id in result["jobs"], result
-        published.assert_called_once_with(parked.id, rescrape=True)
+        published.assert_called_once_with(parked.id, rescrape=False)
 
     @pytest.mark.django_db
     def test_a_browser_parked_mismatched_job_resumes_full(self, monkeypatch):

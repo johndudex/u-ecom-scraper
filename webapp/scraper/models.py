@@ -296,6 +296,13 @@ class ScrapeJob(models.Model):
         max_length=12, blank=True, default="", choices=LANE_CHOICES
     )
 
+    # [wave-94 consent] Explicit reuse authorization riding the row (plan_v3
+    # C5). Tri-state: None = never asked / not applicable (non-eligible, or
+    # pre-consent legacy rows); True = reuse consented; False = fresh consented
+    # (explicit). Re-dispatch lanes read THIS column — a consented row never
+    # re-prompts, an unconsented one never implicitly reuses.
+    reuse_consent = models.BooleanField(null=True, default=None)
+
     error_message = models.TextField(blank=True, default="")
     # Provenance for the event outbox: only created_via="api" (partner API)
     # jobs emit events — internal intake traffic stays out of the outbox

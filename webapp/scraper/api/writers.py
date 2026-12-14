@@ -28,28 +28,36 @@ logger = logging.getLogger("scraper.api")
 
 
 def _partner_reuse_eligible(url: str, input_mode: str, search_criteria: str,
-                            target_fields) -> bool:
-    """[wave-55 H4] The same gate intake applies, on the partner surface: did
-    this re-post ask for exactly what the newest prior completed run already
-    built? A partner re-post of a complete site otherwise pays the full
-    pipeline price (site analysis + field mapping + code generation) for the
-    4m00s-vs-164m class the audit sized. Fail-open to a full build — a broken
-    reuse gate must cost pipeline time, never a job.
+                            target_fields, page_type, site) -> tuple[bool, str]:
+    """[wave-55 H4 / wave-94 consent, Resolution A] Eligibility = identity OR
+    drift on the partner surface: did this re-post ask for exactly what the
+    newest prior completed run already built (the wave-55 identity comparator
+    ``config_unchanged_since_prior``), or does the site carry a reuse-eligible
+    drift listing (``listing_reuse_eligible`` — the listing-drift reuse arm)?
+    The OR of the two arms is the create-surface eligibility; the evidence
+    string is the SEAM v2 #9 vocabulary, quoted verbatim by the 422. A partner
+    re-post of a complete site otherwise pays the full pipeline price (site
+    analysis + field mapping + code generation) for the 4m00s-vs-164m class
+    the audit sized. Fail-open to a full build — a broken reuse gate must
+    cost pipeline time, never a job.
     """
     try:
+        if site is None or site.status != "complete":
+            return (False, "site_not_complete")
         from agents.nodes.check_tracker import config_unchanged_since_prior
 
-        from ..tasks import _generate_slug
-
-        site = models.Site.objects.filter(slug=_generate_slug(url)).first()
-        if site is None or site.status != "complete":
-            return False
-        return config_unchanged_since_prior(
+        if config_unchanged_since_prior(
             url, input_mode, search_criteria, target_fields
+        ):
+            return (True, "identical configuration")
+        from agents.nodes.check_tracker import listing_reuse_eligible
+
+        return listing_reuse_eligible(
+            url, input_mode, search_criteria, target_fields, page_type, site
         )
     except Exception as exc:
         logger.warning("api create: reuse gate errored (%s) → full build", exc)
-        return False
+        return (False, "gate errored")
 
 
 def _body(request) -> dict:
@@ -233,6 +241,17 @@ def create_job(request):
             **{k: v.strip() for k, v in field_instructions.items()},
         }
 
+    # [wave-94 consent] strict parse (partner contract): wrong shapes are 422s,
+    # never silent drops.
+    re_use = body.get("re_use_scraper_if_exists")
+    if re_use is not None and not isinstance(re_use, bool):
+        raise errors.ApiError(
+            422,
+            "validation_failed",
+            "re_use_scraper_if_exists must be true or false.",
+            {"flag": "re_use_scraper_if_exists"},
+        )
+
     cb = None
     # [wave-55 M4] Same fragment warning intake stamps — for a list_page job
     # ``search_criteria`` already holds the newline-joined listing_urls, so
@@ -331,6 +350,57 @@ def create_job(request):
             },
         )
 
+    # [wave-94 consent] hard contract (plan_v3 C3.2): eligible + flag ABSENT
+    # fails loudly BEFORE row creation. Runs ABOVE the create (recon R8: the
+    # wave-55 gate sat inside the on_commit dispatch callback, after the row
+    # existed). eligible is the Resolution-A OR — an identical-config partner
+    # re-post prompts too, with the identity wording (no baseline-fallback
+    # clause). Non-eligible → flag irrelevant, normal create (C3.3). Gate
+    # order partners see live: duplicate_running_job (live-job 409) →
+    # site_already_processed (W31 tier) → admission_parked → THEN
+    # reuse_consent_required [R17 minor 7]. Condition 6 is trivially
+    # satisfied here (a fresh API create carries no triage lane and no
+    # force_full — SEAM v2 #1, caller-side enforcement not applicable).
+    from ..tasks import _generate_slug
+
+    _api_site = models.Site.objects.filter(slug=_generate_slug(url)).first()
+    eligible, _reuse_evidence = _partner_reuse_eligible(
+        url, input_mode, search_criteria, target_fields, content_type, _api_site
+    )
+    if eligible and re_use is None:
+        from ..views import _reuse_prior_snapshot
+
+        _prior = _reuse_prior_snapshot(url)
+        if _reuse_evidence == "identical configuration":
+            _msg = (
+                "This site was already scraped with the same configuration "
+                f"(job #{_prior.get('job_id', 'N/A')}). Re-send with "
+                '"re_use_scraper_if_exists": true to re-test the existing '
+                "scraper (selective re-run) or false to build fresh."
+            )
+        else:
+            _msg = (
+                "This site already has a passing scraper "
+                f"(job #{_prior.get('job_id', 'N/A')}). Re-send with "
+                '"re_use_scraper_if_exists": true to reuse it (baseline-tested; a '
+                "failed baseline falls back to a full build within the same job) "
+                'or false to build fresh.'
+            )
+        raise errors.ApiError(
+            422,
+            "reuse_consent_required",
+            _msg,
+            {
+                "flag": "re_use_scraper_if_exists",
+                "prior_job": {
+                    "job_id": _prior.get("job_id"),
+                    "created_at": _prior.get("created_at", ""),
+                    "item_count": _prior.get("item_count"),
+                },
+                "evidence": _reuse_evidence,
+            },
+        )
+
     with transaction.atomic():
         job = models.ScrapeJob.objects.create(
             url=url,
@@ -354,6 +424,9 @@ def create_job(request):
             # [wave-67 Q4] set only when the dedupe matched and the partner
             # forced through — the runtime admission gate then skips this job.
             admission_override=bool(_parked),
+            # [wave-94 consent] the tri-state rides the row (None for absent —
+            # never asked / not applicable).
+            reuse_consent=re_use,
             created_via="api",
             user=request.api_user,
         )
@@ -381,10 +454,11 @@ def create_job(request):
     def _dispatch():
         from ..tasks import dispatch_scrape_job
 
-        # [wave-55 H4] Same reuse gate intake applies — see the helper.
-        rescrape = _partner_reuse_eligible(
-            url, input_mode, search_criteria, target_fields
-        )
+        # [wave-94 consent] authorization formula (plan_v3 C5). Eligibility was
+        # derived above the create (identity OR drift — Resolution A); the
+        # graph re-derives it (D5 TOCTOU: the drift arm at check_tracker; an
+        # identity-consented row rides the existing config-diff arm).
+        rescrape = bool(eligible and job.reuse_consent is True)
 
         # [wave-15 1.0] keystone: stamp BEFORE publish (see dispatch_scrape_job).
         dispatch_scrape_job(job.id, rescrape=rescrape)

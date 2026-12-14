@@ -1910,28 +1910,43 @@ def _url_list_seed_count(job: ScrapeJob | None) -> int | None:
 
 
 def _reuse_eligible(job: ScrapeJob) -> bool:
-    """[wave-55 H4] The reuse gate re-derived at re-dispatch time.
-
-    The intake/API lanes decide reuse from the same two facts — a complete
-    Site and an unchanged config vs the newest prior completed run — but that
-    decision lives only in the publish kwargs, and nothing on the row records
-    it. A held or abandoned row re-dispatched with a hardcoded False would be
-    silently reverted to the full-pipeline build, so both lanes re-derive
-    here instead. Fail-open to a full build: a broken reuse gate must cost
-    pipeline time, never a job.
+    """[wave-55 H4 / wave-94 consent, Resolution A] The reuse decision
+    re-derived at re-dispatch time: the row's explicit consent AND eligibility
+    = the IDENTITY arm (config unchanged vs the newest prior completed run —
+    the wave-55 comparator, unchanged) OR the DRIFT arm
+    (listing_reuse_eligible). The consent column is what the old docstring
+    said was missing ("nothing on the row records it") — now it rides the row,
+    so a re-driven consented reuse job never re-prompts and a consent-None
+    legacy row never implicitly reuses (honest full build; plan_v3 C5).
+    Condition 6 is caller-side here (R19 #8): a triage-stamped row is never
+    reuse-eligible (restart/triage lanes keep authority, v3 C1). Fail-open to
+    a full build: a broken reuse gate must cost pipeline time, never a job.
     """
+    if job.reuse_consent is not True:
+        return False
+    if job.triage_lane:  # [wave-94 M4] condition 6, caller-side (tasks home)
+        return False
     try:
-        from agents.nodes.check_tracker import config_unchanged_since_prior
+        from agents.nodes.check_tracker import (
+            config_unchanged_since_prior,
+            listing_reuse_eligible,
+        )
 
         from .models import Site
 
         site = Site.objects.filter(slug=_generate_slug(job.url or "")).first()
         if site is None or site.status != "complete":
             return False
-        return config_unchanged_since_prior(
+        if config_unchanged_since_prior(
             job.url, job.input_mode or "", job.search_criteria or "",
             job.target_fields or [],
+        ):
+            return True
+        eligible, _reason = listing_reuse_eligible(
+            job.url, job.input_mode or "", job.search_criteria or "",
+            job.target_fields or [], job.page_type, site,
         )
+        return bool(eligible)
     except Exception as exc:
         logger.warning(
             "Job %d: reuse gate errored (%s) → full build", job.id, exc
@@ -2518,6 +2533,15 @@ def _run_graph_job(job: ScrapeJob, rescrape: bool = False, force_full: bool = Fa
     _tri = triage_lane or job.triage_lane
     if _tri:
         initial_state["triage_lane"] = _tri
+
+    # [wave-94 consent] Consent rides the row into graph state (declared in
+    # agents/state.py so langgraph keeps it — the wave-79 rule). The reuse arm
+    # additionally re-derives eligibility: consent alone never arms the lane.
+    # (reuse_listing itself is stamped ONLY by check_tracker's drift-arm
+    # confirm site — the single writer, SEAM v2 #6; this plan stamps ONLY
+    # reuse_consent here.)
+    if job.reuse_consent is not None:
+        initial_state["reuse_consent"] = job.reuse_consent
 
     # ── Attach RedisLogHandler for system log streaming ────────────────
     from .log_handler import RedisLogHandler
@@ -7549,7 +7573,18 @@ def _redrive_pre_graph_job(job: ScrapeJob, task_id: str) -> bool:
         job.id, n, PRE_GRAPH_REDRIVE_CAP, task_id or "n/a",
     )
     try:
-        dispatch_scrape_job(job.id)
+        # [wave-94 consent] parity fix (plan §1.9b / disposition (b)): the
+        # missing kwarg defaulted rescrape=False downstream — a consented
+        # reuse row that died pre-graph silently re-entered as a FULL build
+        # (the exact hardcoded-False class the wave-55 docstring exists to
+        # prevent). The consent-aware helper re-derives identity OR drift on
+        # the row; a lapsed/unconsented row keeps today's False. NOTE: the
+        # OTHER two hardcoded lanes need no helper by disposition —
+        # _maybe_escalate_lane (rescrape=True feeds ONLY the wave-55
+        # selective config-diff arm; its minted row is triage-stamped so
+        # condition 6 refuses the reuse lane anyway) and _do_schedule_next_site
+        # (system-queued rows mint reuse_consent=None — never asked).
+        dispatch_scrape_job(job.id, rescrape=_reuse_eligible(job))
     except Exception as exc:
         logger.error(
             "Stuck job %d: re-drive dispatch failed (%s) — the redispatch "

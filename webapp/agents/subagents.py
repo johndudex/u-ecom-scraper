@@ -6770,13 +6770,25 @@ def build_code_tester_message(state: dict) -> list:
     # not exercise it (the phase1-untested gate in route_after_testing
     # rejects such a PASS after the fact). url_list keeps the fast seed run.
     if input_mode in ("navigation", "list_page", "search_term"):
-        _phase2_instruction = (
-            "   - **Phase 2 (field extraction) rides the SAME discovery-driven "
-            "invocation prescribed in the Phase 1 step** — execution runs "
-            "discovery and then extracts from what it discovered. Optionally "
-            "add a fast field check afterwards with "
-            "`run_scraper(args=['--sample','--input','input_urls.json'])`.\n"
-        )
+        # [wave-94 M3/D7] On the reuse baseline the optional seed fast-check
+        # is OMITTED: discovery-driven Phase-2 is the only prescribed path
+        # (D4 routing + _discovery_evidence_ok reject seed-only PASSes), and
+        # the fast-check would re-inject the stale seed path the reuse lane
+        # deliberately leaves absent.
+        if (state.get("reuse_listing") or {}).get("stage") == "baseline":
+            _phase2_instruction = (
+                "   - **Phase 2 (field extraction) rides the SAME discovery-driven "
+                "invocation prescribed in the Phase 1 step** — execution runs "
+                "discovery and then extracts from what it discovered.\n"
+            )
+        else:
+            _phase2_instruction = (
+                "   - **Phase 2 (field extraction) rides the SAME discovery-driven "
+                "invocation prescribed in the Phase 1 step** — execution runs "
+                "discovery and then extracts from what it discovered. Optionally "
+                "add a fast field check afterwards with "
+                "`run_scraper(args=['--sample','--input','input_urls.json'])`.\n"
+            )
     else:
         _phase2_instruction = (
             "   - **Phase 2 (field extraction):** "

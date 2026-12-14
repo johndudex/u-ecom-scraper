@@ -37,9 +37,16 @@ DOWNLOAD_TIMEOUT_S = 120.0
 
 
 class UpstreamHttpError(ToolError):
-    """Partner answered non-2xx; message = envelope code/message ONLY."""
+    """Partner answered non-2xx; message = envelope code/message ONLY. The
+    parsed envelope body (code/message/details) rides as ``.body`` for callers
+    that need structure (wave-94 consent guard); text stays the only
+    client-visible surface."""
 
     error_class = "upstream_error"
+
+    def __init__(self, text: str, body: dict | None = None) -> None:
+        super().__init__(text)
+        self.body = body
 
 
 class UpstreamUnavailableError(ToolError):
@@ -135,7 +142,7 @@ class UpstreamClient:
             raise UpstreamUnavailableError("upstream service unavailable") from None
 
         if response.status_code < 200 or response.status_code >= 300:
-            raise UpstreamHttpError(self._error_text(response))
+            raise UpstreamHttpError(*self._error_parts(response))
 
         try:
             body = response.json()
@@ -174,7 +181,7 @@ class UpstreamClient:
             ) as response:
                 if response.status_code < 200 or response.status_code >= 300:
                     await response.aread()
-                    raise UpstreamHttpError(self._error_text(response))
+                    raise UpstreamHttpError(*self._error_parts(response))
                 async for chunk in response.aiter_bytes():
                     total += len(chunk)
                     if total > cap:
@@ -201,12 +208,18 @@ class UpstreamClient:
 
     # --- internals ----------------------------------------------------------
 
-    def _error_text(self, response: httpx.Response) -> str:
+    def _error_parts(self, response: httpx.Response) -> tuple[str, dict | None]:
         """Client-safe text for a non-2xx partner response: the envelope's
         code/message when present, else a generic refusal. NEVER the URL,
-        the status line, headers, or a body that failed to parse."""
+        the status line, headers, or a body that failed to parse. The
+        parsed envelope body rides as the second element (None when it is
+        not a dict) so callers that need structure (wave-94 consent guard)
+        share the single parse instead of consuming ``response.json()``
+        twice."""
         try:
             body = response.json()
         except ValueError:
-            return "upstream request failed"
-        return _envelope_message(body) or "upstream request failed"
+            return "upstream request failed", None
+        if not isinstance(body, dict):
+            return "upstream request failed", None
+        return _envelope_message(body) or "upstream request failed", body

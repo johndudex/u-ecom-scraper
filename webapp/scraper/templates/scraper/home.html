@@ -153,6 +153,15 @@
                     </span>
                 </div>
                 <p class="text-ink-muted text-xs">Check <strong class="text-warning">Re-scrape</strong> to re-run all steps. Otherwise only the existing scraper will be re-tested.</p>
+                {% if site_reuse_eligible %}
+                {# [wave-94 consent] the block IS the prompt (one contract, two renderers): the server-provided arm-appropriate copy — the identity variant carries NO baseline-fallback clause, the drift variant carries it. Non-eligible renders byte-identical to pre-wave-94. #}
+                <div class="mt-2 pt-2 border-t border-warning/20 text-xs text-ink-secondary">
+                    <p class="mb-1 font-medium text-ink">{{ reuse_question }}</p>
+                    <p class="mb-0.5">• {{ reuse_options.reuse }}</p>
+                    <p class="mb-0.5">• {{ reuse_options.fresh }}</p>
+                    {% if reuse_prior.job_id %}<p class="mt-1 text-ink-muted">Prior run: job #{{ reuse_prior.job_id }}{% if reuse_prior.item_count %} · {{ reuse_prior.item_count }} items{% endif %}{% if reuse_prior.created_at %} · {{ reuse_prior.created_at|slice:":10" }}{% endif %}{% if reuse_prior.owner_username %} · by {{ reuse_prior.owner_username }}{% endif %}{% if reuse_prior.evidence %} · {{ reuse_prior.evidence }}{% endif %}</p>{% endif %}
+                </div>
+                {% endif %}
             </div>
         </div>
     </div>
@@ -225,6 +234,10 @@
                     <input type="checkbox" name="rescrape" id="id_rescrape">
                     <span class="text-sm text-ink-secondary group-hover:text-ink transition-colors"><span class="text-warning font-semibold">Re-scrape</span> <span class="text-ink-muted">— re-run all steps (analyze, generate, test, scrape)</span></span>
                 </label>
+                {% if site_reuse_eligible %}
+                {# [wave-94 consent] explicit fresh choice: a submit button's own name/value rides ONLY when it activates the submit, so the plain "Start Scrape" above never carries it (the checkbox maps to consent=1 server-side, v3 C2.5). Rendered ONLY when the site is reuse-eligible — the non-eligible form is byte-identical to pre-wave-94. #}
+                <button type="submit" name="re_use_scraper_if_exists" value="0" class="btn-secondary w-full py-2.5 text-sm">Build fresh (full pipeline)</button>
+                {% endif %}
             </div>
 
             <button type="submit" class="btn-primary w-full py-3 text-sm">

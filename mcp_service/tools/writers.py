@@ -11,10 +11,39 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
+from mcp.types import (
+    ElicitRequest,
+    ElicitRequestFormParams,
+    InputRequiredResult,
+)
 
-from ..upstream import UpstreamClient
+from ..upstream import UpstreamClient, UpstreamHttpError
 from . import call_upstream, tool_decorator
+
+# [wave-94 consent guard] SEP-1330 titled options built raw (plan_v4-E1):
+# oneOf of const+title — the same shape FastMCP's dict shorthand generates.
+_REUSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reuse_scraper": {
+            "oneOf": [
+                {"const": "reuse",
+                 "title": "Reuse the existing scraper (baseline-tested; a "
+                          "failed baseline falls back to a full build in the "
+                          "same job)"},
+                {"const": "fresh",
+                 "title": "Build fresh (full pipeline)"},
+            ]
+        }
+    },
+    "required": ["reuse_scraper"],
+}
+
+_NOT_CREATED = {
+    "status": "not_created",
+    "reason": "user declined the reuse prompt",
+}
 
 
 def register(
@@ -39,15 +68,26 @@ def register(
         notes: str | None = None,
         dagster_enabled: bool = False,
         force: bool = False,
+        re_use_scraper_if_exists: bool | None = None,
         title: str | None = None,
         callback_url: str | None = None,
+        # FastMCP injects the request Context and EXCLUDES it from the tool
+        # input schema (recon-C5 live-verified); the None default only
+        # satisfies Python's default-after-default signature rule — the
+        # framework always supplies the real Context at call time.
+        ctx: Context = None,
     ) -> dict:
         """Create a scrape job from a sample item URL and return its id
         immediately; the job runs asynchronously and typically takes 10-60
         minutes — poll job status until terminal. Duplicate running jobs are
         refused; already-completed sites require an explicit force flag.
-        Mutating and cost-incurring: confirm with the user before creating a
-        job, never auto-fill callback secrets, and default force to false."""
+        If the upstream says the site already has a passing scraper, the
+        tool ASKS the user via elicitation (guard) and translates the answer
+        into re_use_scraper_if_exists; callers that cannot elicit pass
+        re_use_scraper_if_exists directly, which skips the guard entirely.
+        Never guess. Mutating and cost-incurring: confirm with the user
+        before creating a job, never auto-fill callback secrets, and default
+        force to false."""
         body: dict[str, Any] = {
             "url": url,
             "input_mode": input_mode,
@@ -66,11 +106,60 @@ def register(
             ("scope_value", scope_value),
             ("notes", notes),
             ("dagster_enabled", dagster_enabled if dagster_enabled else None),
+            ("re_use_scraper_if_exists", re_use_scraper_if_exists),
             ("title", title),
             ("callback_url", callback_url),
         ):
             if value is not None:
                 body[key] = value
+        if re_use_scraper_if_exists is not None:
+            # [v4 E1.1] flag present → guard skipped entirely: one round, v3
+            # API semantics (true → reuse, false → full, non-eligible → moot).
+            return await call_upstream(
+                upstream, "POST", "/api/v1/jobs", json_body=body
+            )
+        if ctx.input_responses is None:
+            # [v4 E1.2] round 1: upstream-first — the 422 IS the eligibility
+            # authority (django owns the consent gate; no MCP-side
+            # re-implementation, no new endpoint). The upstream create is
+            # refused BEFORE row creation — the same no-orphan invariant as
+            # the UI 409 / API 422.
+            try:
+                return await call_upstream(
+                    upstream, "POST", "/api/v1/jobs", json_body=body
+                )
+            except UpstreamHttpError as exc:
+                envelope = getattr(exc, "body", None) or {}
+                if envelope.get("code") != "reuse_consent_required":
+                    raise  # every other code re-raises unchanged (v3 behavior)
+                return InputRequiredResult(
+                    result_type="input_required",
+                    input_requests={
+                        "reuse_scraper": ElicitRequest(
+                            method="elicitation/create",
+                            params=ElicitRequestFormParams(
+                                message=str(envelope.get("message") or ""),
+                                requested_schema=_REUSE_SCHEMA,
+                            ),
+                        )
+                    },
+                )
+        # [v4 E1.3] re-round: the answer is already attached — go straight
+        # to it. The refused flag-less create is NOT re-fired, so a declined
+        # answer makes NO second upstream call (nothing to decline against:
+        # the create was already refused) and an accepted one makes exactly
+        # ONE flag-bearing call; the binding round counts live in
+        # tests/test_wave94_reuse_guard.py (27a/27a-decline).
+        answer = ctx.input_responses.get("reuse_scraper")
+        # [R17 minor 1] a mapping LACKING the key (pathological client) is
+        # treated as a decline — honest not_created, never a KeyError →
+        # tool error.
+        # [v4 E1.3] always check action before content (decline/cancel
+        # carry no content).
+        if answer is None or getattr(answer, "action", "") != "accept":
+            return dict(_NOT_CREATED)  # NO upstream call
+        choice = (getattr(answer, "content", None) or {}).get("reuse_scraper")
+        body["re_use_scraper_if_exists"] = (choice == "reuse")
         return await call_upstream(
             upstream, "POST", "/api/v1/jobs", json_body=body
         )

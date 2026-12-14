@@ -656,6 +656,7 @@ paths:
                     - "https://www.rmwilliams.com.au/footwear/men/chelsea-boots?lang=en_AU"
                     - "https://www.rmwilliams.com.au/clothing/men/sweatshirts?lang=en_AU"
                   target_fields: ["title", "price", "availability", "currency"]
+                  re_use_scraper_if_exists: true
                   scope: "all"
                   title: "RM Williams — chelsea boots + sweatshirts"
               searchWithSchema:
@@ -772,7 +773,7 @@ paths:
                       status_url: "/api/v1/jobs/479"
         "422":
           description: |
-            Two validation tiers.
+            Three validation tiers.
 
             (1) `schema_invalid` — `schema_text` failed validation (gate
             re-run server-side exactly as in views.py:2560-2570). The
@@ -791,6 +792,18 @@ paths:
             is no `force` escape (the pipeline drops these URLs regardless,
             so declining is strictly honest — there is nothing to click
             through). The intake UI gate mirrors this for the webapp form.
+
+            (3) `reuse_consent_required` — wave-94 explicit-consent gate: the
+            site is reuse-ELIGIBLE (a prior passing generation exists, or the
+            submitted config is identical to the newest prior completed run)
+            and the request carried NO `re_use_scraper_if_exists` choice. The
+            create is refused BEFORE any row exists; `details` carries the
+            flag name, the prior job, and the eligibility evidence. Re-send
+            the identical body with `re_use_scraper_if_exists: true` (reuse)
+            or `false` (fresh). The create gates run in order:
+            duplicate_running_job (live job) → site_already_processed →
+            admission_parked → reuse_consent_required — a create refused by
+            an earlier gate never reaches the consent gate.
           content:
             application/json:
               schema:
@@ -827,6 +840,17 @@ paths:
                     details:
                       offending_urls:
                         - "https://www.loveamika.com/collections/all"
+                reuseConsentRequired:
+                  value:
+                    code: "reuse_consent_required"
+                    message: "This site already has a passing scraper (job #806). Re-send with \"re_use_scraper_if_exists\": true to reuse it (baseline-tested; a failed baseline falls back to a full build within the same job) or false to build fresh."
+                    details:
+                      flag: "re_use_scraper_if_exists"
+                      prior_job:
+                        job_id: 806
+                        created_at: "2026-12-13T09:14:00Z"
+                        item_count: 128
+                      evidence: "passing test report"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -3151,6 +3175,7 @@ components:
               outage surfaces as `internal_error` on the paginated output
               endpoint and as the endpoint's 404 elsewhere)
             - Create gates: `duplicate_running_job`, `site_already_processed`,
+              `reuse_consent_required`,
               `host_mismatch`, `validation_failed`, `schema_invalid`
             - Parameter checks: `not_cancellable`, `invalid_page`,
               `invalid_page_size`, `invalid_created_since`
@@ -3310,6 +3335,22 @@ components:
             cases `force` is a harmless no-op. Must be a JSON boolean — the
             string `"false"` is still truthy-but-wrong and is treated as
             not-forced (`is True` parse).
+        re_use_scraper_if_exists:
+          type: boolean
+          description: |
+            Explicit reuse consent for sites that are reuse-ELIGIBLE (the
+            site finished a prior run whose scraper/pipeline output can be
+            re-tested, or the submitted config is identical to the newest
+            prior completed run). Eligible sites refuse the create with 422
+            `reuse_consent_required` when this flag is ABSENT — the create
+            never silently reuses and never silently rebuilds.
+
+            `true` = reuse the existing baseline-tested scraper (a failed
+            baseline falls back to a full build within the same job). `false`
+            = full pipeline. Non-eligible sites ignore the flag (it is stored
+            on the row for provenance). Must be a JSON boolean — the string
+            `"true"` is a 422 `validation_failed` (strict parse; wrong shapes
+            are 422s, never silent drops).
         title:
           type: string
           maxLength: 200
