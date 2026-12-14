@@ -1350,6 +1350,33 @@ class _ToolCallLogger(BaseCallbackHandler):
             pass
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# [wave-95 inner checkpoint-diet] langgraph 1.2.24 lends the PARENT graph's
+# checkpointer to every subgraph through the task config's configurable
+# (pregel/_algo.py:739/917/1096/1238 inject __pregel_checkpointer;
+# pregel/main.py:853 _resolve_checkpointer prefers it over self.checkpointer).
+# A react agent invoked with that key present runs as a CHECKPOINTED subgraph:
+# every inner superstep re-serializes the cumulative inner message history
+# into checkpoint_blobs (job-706: 620MB, quadratic in inner steps). Stripping
+# exactly this ONE key makes _resolve_checkpointer fall back to
+# self.checkpointer (None for our create_react_agent builds) → a plain
+# in-memory run with zero checkpoint rows. Observability survives: SessionLog
+# tool-calls (_ToolCallLogger), [MODEL] rows and [LLM-CACHE] lines are
+# DB/log-side and independent of checkpoints. Resume reads only ever use the
+# OUTER config (LangGraphService.get_config), so outer interrupt/resume is
+# untouched.
+# Deliberately NOT stripped (verified in langgraph 1.2.24 source):
+# - checkpoint_ns: REQUIRED index at _loop.py:383 (scratchpad subgraph_counter)
+#   and _retry.py:639 (ParentCommand) — stripping it can KeyError.
+# - checkpoint_map / checkpoint_id: consulted only downstream of a non-None
+#   checkpointer (_loop.py:394/:1318/:976).
+# - __pregel_task_id / __pregel_scratchpad: load-bearing — _loop.py:355
+#   derives is_nested from __pregel_task_id PRESENCE; the scratchpad drives
+#   the multi-invoke namespace extension. Never strip these.
+# - thread_id: inert without a checkpointer; kept.
+_INNER_CHECKPOINT_STRIP_KEYS: tuple[str, ...] = ("__pregel_checkpointer",)
+
+
 def _agent_config(config: RunnableConfig, agent_name: str = "") -> RunnableConfig:
     """Create a config copy with a higher recursion limit for react agents.
 
@@ -1360,9 +1387,24 @@ def _agent_config(config: RunnableConfig, agent_name: str = "") -> RunnableConfi
     Also attaches ``_ToolCallLogger`` (real-time tool-call SessionLog entries)
     when ``job_id`` is present in the config metadata, so long agent runs don't
     look idle. [progress-visibility fix]
+
+    Also strips ``__pregel_checkpointer`` from configurable so inner react
+    agents run checkpoint-free (see _INNER_CHECKPOINT_STRIP_KEYS). [wave-95]
     """
     limit = AGENT_RECURSION_MAP.get(agent_name, AGENT_RECURSION_LIMIT)
     agent_cfg = {**config}
+    # [wave-95 inner checkpoint-diet] `{**config}` is SHALLOW: agent_cfg
+    # ["configurable"] is the PARENT task's configurable dict object — the same
+    # dict every sibling consumer of this node config reads. Rebuild a NEW
+    # dict; never mutate in place, or the outer graph would lose the
+    # checkpointer it needs for its own supersteps + resume.
+    _cfg = agent_cfg.get("configurable")
+    if isinstance(_cfg, dict) and any(
+        k in _cfg for k in _INNER_CHECKPOINT_STRIP_KEYS
+    ):
+        agent_cfg["configurable"] = {
+            k: v for k, v in _cfg.items() if k not in _INNER_CHECKPOINT_STRIP_KEYS
+        }
     agent_cfg["recursion_limit"] = limit
     # Real-time tool-call logging: job_id is placed in config metadata by
     # LangGraphService.get_config, so it propagates to every node. Attaching
