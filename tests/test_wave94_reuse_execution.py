@@ -661,5 +661,68 @@ class TestIdentityGateSynthesis:
         )
 
 
+
+
+class TestReuseOutcomeLifecycle:
+    """[R42 micro-fix] The decision artifact outcome lifecycle: a baseline-stage
+    job that REACHES run_execution with a JUDGED PASS report merges
+    outcome=baseline_passed; the wall-clock×2 → human-approval re-entry shape
+    (no judged report in state) writes NOTHING — the honest arm-time
+    outcome=baseline_started stands."""
+
+    def test_judged_pass_merges_baseline_passed(self, tmp_path):
+        from agents.nodes.run_execution import _merge_reuse_outcome_if_judged
+        from django.test.utils import override_settings
+
+        st = {
+            "job_id": 4450,
+            "site_slug": "reuse-exec-example",
+            "reuse_listing": {"stage": "baseline", "source_job_id": 17},
+            "test_report": {"overall_assessment": "PASS", "confidence_score": 0.9},
+        }
+        with override_settings(PROJECT_ROOT=str(tmp_path)):
+            _merge_reuse_outcome_if_judged(st)
+        mirror = (
+            tmp_path / "workspace" / "reuse-exec-example" / "reuse_decision.json"
+        )
+        assert mirror.is_file(), "the outcome merge must reach the artifact"
+        decision = json.loads(mirror.read_text())
+        assert decision["outcome"] == "baseline_passed"
+
+    def test_unjudged_wallclock_shape_writes_nothing(self, tmp_path):
+        from agents.nodes.run_execution import _merge_reuse_outcome_if_judged
+        from django.test.utils import override_settings
+
+        st = {
+            "job_id": 4451,
+            "site_slug": "reuse-exec-example",
+            "reuse_listing": {"stage": "baseline", "source_job_id": 17},
+            # NO test_report: the wall-clock×2 → human re-entry shape —
+            # the draft was never judged; outcome must stay baseline_started.
+        }
+        with override_settings(PROJECT_ROOT=str(tmp_path)):
+            _merge_reuse_outcome_if_judged(st)
+        mirror = (
+            tmp_path / "workspace" / "reuse-exec-example" / "reuse_decision.json"
+        )
+        assert not mirror.exists(), "no judged PASS → no outcome write"
+
+    def test_non_baseline_stage_inert(self, tmp_path):
+        from agents.nodes.run_execution import _merge_reuse_outcome_if_judged
+        from django.test.utils import override_settings
+
+        st = {
+            "job_id": 4452,
+            "site_slug": "reuse-exec-example",
+            "reuse_listing": {"stage": "fell_back"},
+            "test_report": {"overall_assessment": "PASS"},
+        }
+        with override_settings(PROJECT_ROOT=str(tmp_path)):
+            _merge_reuse_outcome_if_judged(st)
+        assert not (
+            tmp_path / "workspace" / "reuse-exec-example" / "reuse_decision.json"
+        ).exists()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

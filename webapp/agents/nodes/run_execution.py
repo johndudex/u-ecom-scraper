@@ -1508,8 +1508,37 @@ def _ensure_draft_or_restore(root: str, slug: str, job_id: int, ws: Path) -> dic
     })
 
 
+
+def _merge_reuse_outcome_if_judged(state) -> None:
+    """[wave-94 R42 micro-fix] The decision artifact's ``outcome`` lifecycle:
+    a baseline-stage job reaches run_execution either through the
+    certified-PASS guard (judged) or via the tester wall-clock×2 arm →
+    human approval → field_confirmation re-entry (NOT judged — the reuse
+    guard does not intercept that arm). The merge fires ONLY on a judged
+    PASS report in state, so an unjudged draft keeps the honest arm-time
+    ``outcome: baseline_started``. Best-effort; never raises."""
+    try:
+        if not _reuse_listing_baseline(state):
+            return
+        report = state.get("test_report")
+        if not isinstance(report, dict) or str(
+            report.get("overall_assessment") or ""
+        ).strip().upper() != "PASS":
+            return
+        from .check_tracker import _merge_reuse_decision
+
+        _merge_reuse_decision(
+            str(state.get("site_slug") or ""), {"outcome": "baseline_passed"}
+        )
+    except Exception:
+        pass
+
+
 def run_execution(state: ScrapeState, config: RunnableConfig | None = None) -> dict:
     from ..graph import _notify_phase
+
+    # [wave-94 R42] the artifact outcome lifecycle merge — judged-PASS only.
+    _merge_reuse_outcome_if_judged(state)
 
     job_id = state.get("job_id", 0)
     # [2026-11-05 F2] Single choke point: the normal edge AND the four
