@@ -23,6 +23,33 @@ sys.path.insert(0, os.path.join(ROOT, "webapp"))
 
 pytestmark = [pytest.mark.django_db]
 
+
+@pytest.fixture(autouse=True)
+def _fm_is_project_root(tmp_path, monkeypatch):
+    """[R31 fixture] The wave-94 evidence/decision accessors read the archive
+    via src.artifacts (the File Master) — the channel setup_workspace's
+    _restore_from_archive hydrates exclusively. In tests FM storage IS the
+    tmp PROJECT_ROOT tree: file-planting helpers keep working and no test
+    ever touches the real File Master. Only `exists`/`read`/`write` are
+    stubbed — read_text/read_json/write_text/write_json resolve the module
+    globals at call time, so they route through these; tests that capture FM
+    writes (fm_captures) override `write` after this fixture cleanly."""
+    import src.artifacts as artifacts
+
+    base = tmp_path
+
+    def _p(key):
+        return base / str(key)
+
+    monkeypatch.setattr(artifacts, "exists", lambda key: _p(key).is_file())
+    monkeypatch.setattr(
+        artifacts, "read", lambda key, timeout=None: _p(key).read_bytes()
+    )
+    monkeypatch.setattr(
+        artifacts, "write", lambda key, data: _p(key).write_bytes(data) or 0
+    )
+
+
 TASKS_PY = os.path.join(ROOT, "webapp", "scraper", "tasks.py")
 TRIAGE_PY = os.path.join(ROOT, "webapp", "scraper", "triage.py")
 

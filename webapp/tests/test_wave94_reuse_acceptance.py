@@ -28,6 +28,33 @@ sys.path.insert(0, os.path.join(ROOT, "webapp"))
 
 pytestmark = [pytest.mark.django_db]
 
+
+@pytest.fixture(autouse=True)
+def _fm_is_project_root(tmp_path, monkeypatch):
+    """[R31 fixture] The wave-94 evidence/decision accessors read the archive
+    via src.artifacts (the File Master) — the channel setup_workspace's
+    _restore_from_archive hydrates exclusively. In tests FM storage IS the
+    tmp PROJECT_ROOT tree: file-planting helpers keep working and no test
+    ever touches the real File Master. Only `exists`/`read`/`write` are
+    stubbed — read_text/read_json/write_text/write_json resolve the module
+    globals at call time, so they route through these; tests that capture FM
+    writes (fm_captures) override `write` after this fixture cleanly."""
+    import src.artifacts as artifacts
+
+    base = tmp_path
+
+    def _p(key):
+        return base / str(key)
+
+    monkeypatch.setattr(artifacts, "exists", lambda key: _p(key).is_file())
+    monkeypatch.setattr(
+        artifacts, "read", lambda key, timeout=None: _p(key).read_bytes()
+    )
+    monkeypatch.setattr(
+        artifacts, "write", lambda key, data: _p(key).write_bytes(data) or 0
+    )
+
+
 SITE_URL = "https://reuse-accept.example"
 URL_OLD = "https://reuse-accept.example/collections/old-listing"
 URL_NEW = "https://reuse-accept.example/collections/new-listing"
@@ -148,6 +175,76 @@ class TestAcceptanceDriftLane:
         assert stamp["prior_listing"] == URL_OLD
         assert stamp["evidence"]["evidence_tier_graph"] == "archive_report_pass"
         assert stamp["baseline_attempts"] == 0
+
+    def test_drift_arm_accepts_fm_archive_without_local_file(
+        self, tmp_path, monkeypatch
+    ):
+        """[R31 accessor fix] The arm's evidence key is the artifact
+        setup_workspace actually re-hydrates — the FM archive via
+        ``src.artifacts`` (the ONLY path ``_restore_from_archive`` reads).
+        A PASS report served ONLY through FM — no local
+        ``scrapers/{slug}/analysis/test_report.json`` — must fire the stamp
+        lane (the live briscoes dev shape: FM holds the PASS report, the
+        local tree does not)."""
+        from agents.nodes.check_tracker import check_tracker
+        from django.test.utils import override_settings
+
+        import src.artifacts as artifacts
+
+        _site(status="complete", has_scraper=True)
+        _prior_job()
+        report = {"overall_assessment": "PASS", "confidence_score": 0.97}
+
+        real_exists = artifacts.exists
+        real_read = artifacts.read
+
+        def fake_exists(key):
+            if str(key).endswith("analysis/test_report.json"):
+                return True
+            return real_exists(key)
+
+        def fake_read(key, timeout=None):
+            if str(key).endswith("analysis/test_report.json"):
+                return json.dumps(report).encode("utf-8")
+            return real_read(key)
+
+        monkeypatch.setattr(artifacts, "exists", fake_exists)
+        monkeypatch.setattr(artifacts, "read", fake_read)
+
+        with override_settings(PROJECT_ROOT=str(tmp_path)):
+            cmd = check_tracker(_state())
+        upd = cmd.update
+        assert upd["skip_site_analysis"] is True
+        stamp = upd["reuse_listing"]
+        assert stamp["stage"] == "baseline"
+        assert stamp["evidence"]["evidence_tier_graph"] == "archive_report_pass"
+
+    def test_drift_arm_refuses_fm_probe_failure_distinctly(
+        self, tmp_path, monkeypatch
+    ):
+        """[critique D1] FM-down must never silently conflate with
+        'no passing archive': the arm refuses with the DISTINCT
+        ``archive_report_probe_failed`` reason (single probe, exists+read
+        once — the cheap form), so the log/RCA can tell 'the File Master is
+        down' from 'the archive does not PASS'."""
+        from agents.nodes.check_tracker import _listing_drift_reuse_arm
+        from scraper.models import Site
+
+        import src.artifacts as artifacts
+
+        _site(status="complete", has_scraper=True)
+        _prior_job()
+
+        def _fm_down(key, *a, **kw):
+            raise RuntimeError("fm down")
+
+        monkeypatch.setattr(artifacts, "exists", _fm_down)
+
+        site = Site.objects.get(slug=SLUG)
+        ok, reason, meta = _listing_drift_reuse_arm(_state(), URL_NEW, site)
+        assert ok is False
+        assert reason == "archive_report_probe_failed"
+        assert meta is None
 
     def test_probe_env_stages_only_the_new_listing(self):
         """SCRAPER_LISTING_URL's source chain resolves to (NEW, 'criteria') —

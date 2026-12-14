@@ -26,6 +26,14 @@ def _get_project_root() -> str:
     return os.getcwd()
 
 
+def _report_dict_passes(report) -> bool:
+    """[wave-94 R31] Verdict predicate at the dict level — the PASS check
+    shared by the file-based and FM-based evidence readers."""
+    if not isinstance(report, dict):
+        return False
+    return str(report.get("overall_assessment") or "").strip().upper() == "PASS"
+
+
 def _test_report_passes(path: str) -> bool:
     """[wave-93.2 D4] True when the report file exists AND its verdict is
     PASS (the route_after_testing verdict field). A FAIL report — prod 2647
@@ -36,9 +44,7 @@ def _test_report_passes(path: str) -> bool:
             report = json.load(fh)
     except (OSError, ValueError):
         return False
-    if not isinstance(report, dict):
-        return False
-    return str(report.get("overall_assessment") or "").strip().upper() == "PASS"
+    return _report_dict_passes(report)
 
 
 def _passing_generation_tier(slug: str, root: str, site=None) -> str | None:
@@ -257,32 +263,50 @@ def config_unchanged_since_prior(url: str, input_mode: str = "",
     return set(target_fields or []) == set(prior.target_fields or [])
 
 
-def _archive_report_passes(slug: str, root: str) -> bool:
-    """[wave-94 M5-b/D5] The GRAPH-side evidence key: the FM archive report
-    (``scrapers/{slug}/analysis/test_report.json``) PASSes. This is the one
-    artifact setup_workspace actually re-hydrates on the reuse lane, so it
-    is the only tier the drift arm accepts — a workspace-PASS a sibling
-    blessed or a bare ``has_scraper`` promotion from a DIFFERENT generation
-    never licenses the stamp."""
-    return _test_report_passes(
-        os.path.join(root, "scrapers", slug, "analysis", "test_report.json")
-    )
+def _archive_report_probe(slug: str, root: str) -> tuple[bool, bool, str]:
+    """[wave-94 M5-b/D5; R31 accessor fix; critique D1 single-probe form] The
+    GRAPH-side evidence probe: ONE FM roundtrip pair (``exists`` + ``read``,
+    once) returning ``(passes, reachable, verdict)`` for the FM archive
+    report (``scrapers/{slug}/analysis/test_report.json``).
 
+    This is the one artifact setup_workspace actually re-hydrates on the
+    reuse lane, so it is the only tier the drift arm accepts — a
+    workspace-PASS a sibling blessed or a bare ``has_scraper`` promotion from
+    a DIFFERENT generation never licenses the stamp.
 
-def _archive_report_verdict(slug: str, root: str) -> str:
-    """[wave-94] Best-effort overall_assessment of the archive report, for
-    the decision artifact's ``evidence.archive_report_verdict``."""
+    [R31] The accessor is ``src.artifacts`` (the File Master) — the SAME
+    channel ``_restore_from_archive`` reads (setup_workspace), which the
+    restore uses EXCLUSIVELY. The pre-fix implementation read the LOCAL
+    ``root`` path instead, which on deployments where the FM storage is not
+    the worker's local ``scrapers/`` tree (dev: FM volume vs container path;
+    the local read was structurally dead — no local writer of this path
+    exists) refused a restore-able PASS archive and fell the lane open to a
+    full build. ``root`` stays in the signature for caller stability; it is
+    no longer the evidence source.
+
+    ``reachable=False`` means the probe ITSELF failed (FM down / malformed
+    response) — the drift arm refuses with the DISTINCT
+    ``archive_report_probe_failed`` reason so an RCA can tell "File Master
+    down" from "no passing archive" (never silently conflated)."""
     try:
-        with open(
-            os.path.join(root, "scrapers", slug, "analysis", "test_report.json"),
-            encoding="utf-8",
-        ) as fh:
-            report = json.load(fh)
-        if isinstance(report, dict):
-            return str(report.get("overall_assessment") or "").strip().upper()
-    except Exception:
-        pass
-    return ""
+        import src.artifacts as artifacts
+
+        key = artifacts.scrapers_key(slug, "analysis", "test_report.json")
+        if not artifacts.exists(key):
+            return False, True, ""
+        report = json.loads(artifacts.read(key).decode("utf-8"))
+    except Exception as exc:
+        logger.warning(
+            "check_tracker: FM archive report probe failed for %s (%s)", slug, exc
+        )
+        return False, False, ""
+    if not isinstance(report, dict):
+        return False, True, ""
+    return (
+        _report_dict_passes(report),
+        True,
+        str(report.get("overall_assessment") or "").strip().upper(),
+    )
 
 
 def _source_discovery_count(slug: str, root: str, prior=None) -> int | None:
@@ -311,11 +335,14 @@ def _source_discovery_count(slug: str, root: str, prior=None) -> int | None:
         if pc > 0:
             return pc
     try:
-        with open(
-            os.path.join(root, "scrapers", slug, "analysis", "test_report.json"),
-            encoding="utf-8",
-        ) as fh:
-            report = json.load(fh)
+        # [R31 accessor fix] rungs 1-3 read the archive the same channel the
+        # restore hydrates — src.artifacts (FM), not the local path.
+        import src.artifacts as artifacts
+
+        key = artifacts.scrapers_key(slug, "analysis", "test_report.json")
+        if not artifacts.exists(key):
+            return None
+        report = json.loads(artifacts.read(key).decode("utf-8"))
     except Exception:
         return None
     if not isinstance(report, dict):
@@ -451,7 +478,19 @@ def _listing_drift_reuse_arm(state, url: str, site):
         return False, reason, None
     slug = str(getattr(site, "slug", "") or state.get("site_slug") or "")
     root = _get_project_root()
-    if not _archive_report_passes(slug, root):
+    # [critique D1] ONE probe (exists+read once) → (passes, reachable, verdict);
+    # the FM-down refusal is DISTINCT from the not-passing refusal.
+    archive_passes, archive_reachable, archive_verdict = _archive_report_probe(
+        slug, root
+    )
+    if not archive_passes:
+        if not archive_reachable:
+            logger.warning(
+                "check_tracker: [LISTING-REUSE] refused (archive_report_probe_failed) "
+                "for %s — the File Master probe itself failed; refusing the lane "
+                "loudly rather than silently full-building", slug,
+            )
+            return False, "archive_report_probe_failed", None
         logger.info(
             "check_tracker: [LISTING-REUSE] refused (archive_report_not_passing) "
             "for %s — the dispatch-time tier is stale at graph time", slug,
@@ -478,7 +517,8 @@ def _listing_drift_reuse_arm(state, url: str, site):
         return False, "no_passing_generation", None
     meta.update({
         "evidence_tier_graph": "archive_report_pass",
-        "archive_report_verdict": _archive_report_verdict(slug, root),
+        "archive_report_verdict": archive_verdict,
+        "archive_report_reachable": archive_reachable,
         "source_discovered": count,
         "source_discovered_rung": rung,
     })
