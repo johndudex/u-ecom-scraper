@@ -155,9 +155,16 @@ SNAPSHOT_PARTNER_TOOLS = (
             "immediately; the job runs asynchronously and typically takes "
             "10-60 minutes — poll job status until terminal. Duplicate "
             "running jobs are refused; already-completed sites require an "
-            "explicit force flag. Mutating and cost-incurring: confirm with "
-            "the user before creating a job, never auto-fill callback "
-            "secrets, and default force to false."
+            "explicit force flag. If the site is reuse-ELIGIBLE (a prior "
+            "passing scraper generation, or an identical config to the "
+            "newest prior completed run) the create refuses with 422 "
+            "reuse_consent_required until you choose: pass "
+            "re_use_scraper_if_exists=true to reuse the existing "
+            "baseline-tested scraper (a failed baseline falls back to a "
+            "full build within the same job) or false to build fresh; "
+            "non-eligible sites ignore the flag. Mutating and "
+            "cost-incurring: confirm with the user before creating a job, "
+            "never auto-fill callback secrets, and default force to false."
         ),
         "is_mutating": True,
         "enabled_by_default": True,
