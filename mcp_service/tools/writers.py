@@ -21,24 +21,35 @@ from mcp.types import (
 from ..upstream import UpstreamClient, UpstreamHttpError
 from . import call_upstream, tool_decorator
 
-# [wave-94 consent guard] SEP-1330 titled options built raw (plan_v4-E1):
-# oneOf of const+title — the same shape FastMCP's dict shorthand generates.
+# [wave-94 consent guard; w94b] BASE-SPEC elicitation schema. The original
+# build used the SEP-1330 titled-options shape (oneOf of const+title, the
+# same shape FastMCP's dict shorthand generates) — prod live-validation
+# 2026-12-14 caught Claude Code's client rejecting it: its elicitation
+# validator only accepts BASE-spec primitive properties (type+enum), so
+# the oneOf union failed schema validation BEFORE any user prompt. The
+# option explanations therefore live in the elicitation MESSAGE, and the
+# property is a plain string enum every conforming client accepts.
 _REUSE_SCHEMA = {
     "type": "object",
     "properties": {
         "reuse_scraper": {
-            "oneOf": [
-                {"const": "reuse",
-                 "title": "Reuse the existing scraper (baseline-tested; a "
-                          "failed baseline falls back to a full build in the "
-                          "same job)"},
-                {"const": "fresh",
-                 "title": "Build fresh (full pipeline)"},
-            ]
+            "type": "string",
+            "enum": ["reuse", "fresh"],
+            "description": (
+                "reuse = reuse the existing scraper (baseline-tested; a "
+                "failed baseline falls back to a full build in the same "
+                "job). fresh = build fresh (full pipeline)."
+            ),
         }
     },
     "required": ["reuse_scraper"],
 }
+
+_REUSE_MESSAGE_SUFFIX = (
+    " Choose reuse = reuse the existing scraper (baseline-tested; a failed "
+    "baseline falls back to a full build in the same job) or fresh = build "
+    "fresh (full pipeline)."
+)
 
 _NOT_CREATED = {
     "status": "not_created",
@@ -138,7 +149,10 @@ def register(
                         "reuse_scraper": ElicitRequest(
                             method="elicitation/create",
                             params=ElicitRequestFormParams(
-                                message=str(envelope.get("message") or ""),
+                                message=(
+                                    str(envelope.get("message") or "")
+                                    + _REUSE_MESSAGE_SUFFIX
+                                ),
                                 requested_schema=_REUSE_SCHEMA,
                             ),
                         )

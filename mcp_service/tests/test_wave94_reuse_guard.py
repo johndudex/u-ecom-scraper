@@ -326,3 +326,44 @@ async def test_27_docstring_mandate_surfaced() -> None:
     assert "elicitation" in desc.lower(), (
         f"docstring must disclose the ask; got: {desc!r}"
     )
+
+
+async def test_27e_elicitation_schema_is_base_spec() -> None:
+    """[w94b prod finding 2026-12-14] The reuse elicitation's requestedSchema
+    must be a BASE-spec primitive property (type+enum) — the SEP-1330
+    oneOf/const/title shape is rejected by Claude Code's client validator
+    ("Invalid elicitation request") BEFORE any user prompt, which kills the
+    guard for exactly the clients the contract targets. Pin the base shape:
+    string enum, no oneOf/const anywhere in the schema; the option
+    explanations ride the message (suffix), not oneOf titles."""
+    from fastmcp import Client
+
+    captured: list = []
+
+    async def capture(message, response_type, params, request_context):
+        captured.append(params)
+        return {"reuse_scraper": "reuse"}
+
+    async with h.test_server(_tokens(), _consent_seam()) as server:
+        async with Client(
+            f"{server.base_url}/mcp",
+            auth=h.TOK_A,
+            elicitation_handler=capture,
+        ) as client:
+            result = await client.call_tool("create_job", dict(CREATE_ARGS))
+
+    assert result.is_error is False
+    assert len(captured) == 1, f"guard asked {len(captured)} times"
+    params = captured[0]
+    schema = getattr(params, "requested_schema", None) or getattr(
+        params, "requestedSchema", None
+    )
+    raw = json.dumps(schema, default=str)
+    prop = schema["properties"]["reuse_scraper"]
+    assert prop.get("type") == "string", f"property must be string: {raw!r}"
+    assert prop.get("enum") == ["reuse", "fresh"], f"enum mismatch: {raw!r}"
+    assert "oneOf" not in raw and '"const"' not in raw, (
+        f"SEP-1330 shapes regress the guard for base-spec clients: {raw!r}"
+    )
+    # option explanations ride the MESSAGE (base-spec clients get no titles)
+    assert "falls back to a full build" in (params.message or "")
