@@ -1,4 +1,4 @@
-Django>=5.1,<6.0
+Django>=5.2.20,<6.0  # 5.2.20 = 2026-12-02 security release (CVE-2026-124827 RasterField file-write + CVE-2026-132092 ORM range/in-lookup SQLi, both HIGH); was >=5.1,<6.0 (wave-96 P1)
 celery[redis]>=5.4,<6.0
 kombu>=5.6,<5.7  # kombu 5.7.0's redis transport hard-requires redis-py>=6.1.0 but redis is capped <6.0 below — unpinned, the 2026-11-06 Railway rebuild picked 5.7.0 and every celery process crash-looped (VersionMismatch at boot); 5.6.2 + redis 5.3.1 is the long-proven local combo
 django-celery-beat>=2.7,<3.0
@@ -14,14 +14,17 @@ pytest>=8.3,<9.0
 pytest-django>=4.9,<5.0
 pytest-celery>=1.0,<2.0
 model-bakery>=1.4,<2.0
-langgraph>=1.2,<2.0
-langchain>=1.0,<2.0
-langchain-openai>=1.1,<2.0
+langgraph>=1.2.24,<1.3  # [wave-96 P1 conservation] loose range fresh-resolves 1.3.4 = the deferred langgraph bump; P4 lands it only after the wave-95 checkpoint-diet mechanism re-verification on the installed tree
+langchain>=1.5.2,<1.6  # [wave-96 P1 conservation] the 1.7.0 bundle is PARKED (forces core message-id sweep + langgraph>=1.3.2); 1.5.2 caps langgraph<1.3.0 so the minimal lift to 1.5.3+ happens at P4 with langgraph>=1.3
+langchain-openai>=1.8.10,<2.0  # 1.8.10: finish-signal default auto-off for custom base_url builds (our LiteLLM/Z.AI path verified in wheel source); requires langchain-core>=1.9.4 (explicit below); its async stream_chunk_timeout watchdog pinned to None in llm.py (tests/test_wave96_llm_bumps.py)
+langchain-core>=1.9.4,<2.0  # [wave-96 P1] FORCED by langchain-openai 1.8.10 metadata (was transitive >=1.8.4); BaseMessage auto-id default verified blast~0 (id-sensitive tests build explicit ids; runtime clones pass id explicitly)
+litellm>=1.113.5,<1.114.0  # [wave-96 P1] transitive via headroom (dead dep, QW-4); explicit pin freezes what headroom pulls; 1.114.0 exists but wheel-unverified — lift deliberately later
 openai<3.51  # transitive of langchain-openai, pinned after the 2026-11-27 image rebuild resolved 3.60.0: its exception constructors iterate request.headers, breaking 15 Mock-based test_llm_provider tests (TypeError: argument of type 'Mock' is not iterable); 3.50.0 is the tested-green ceiling
-langgraph-checkpoint-postgres>=3.1,<4.0
+langgraph-checkpoint>=4.3.2,<4.4  # [wave-96 P1 conservation; explicit floor, transitive today] 4.4.1 = forced by langgraph 1.3.4 (P4); 4.4.1 ships langgraph/cache+store which the 1.3.4 wheel stopped vendoring
+langgraph-checkpoint-postgres>=3.2.1,<3.3  # [wave-96 P1 conservation] 3.3.0 = P4 (MIGRATIONS tuple byte-identical to 3.2.1, wheel-diff verified -> zero DDL); psycopg 3.3.10 rides this range
 mcp>=1.0,<2.0
-headroom-ai[langchain]>=0.30,<1.0
-onnxruntime>=1.16  # native lib for headroom/magika file-type detection (without this, context compression is a no-op → code_writer regenerates from scratch every iteration)
+headroom-ai[langchain]>=0.46.0,<1.0  # DEAD DEP: zero imports — [QW-4] deterministic truncation (LLM_TRUNCATION_MODE) replaced headroom.compress; bump to 0.46.0 kept per wave-96 spec + constraint-chain hygiene (headroom->litellm->openai). onnxruntime line DELETED at P1: dry-run-proven headroom 0.46.0 does not require it and nothing else imports it (stale comment claimed it gated compression — false since QW-4)
+python-dateutil>=2.9.0.post0,<3  # [wave-96 P1 conservation] fresh resolve jumps to 4.0.0 (unneeded transitive major, celery-adjacent); celery 5.7's ==2.9.0.post0 exact-pin (wave-96 P3 trio) satisfies this range
 whitenoise>=6.6,<7.0
 jsonschema>=4.20,<5.0  # meta-validate user-uploaded JSON Schemas on /intake (src/schema_validation.py)
 

@@ -1052,6 +1052,16 @@ def get_llm(
         # here rather than hanging indefinitely).
         timeout=timeout if timeout is not None else getattr(settings, "LLM_REQUEST_TIMEOUT", 600),
         streaming=streams,
+        # [wave-96 P1] langchain-openai ships an ASYNC-ONLY per-chunk watchdog
+        # (stream_chunk_timeout, default 120s on genuine content silence —
+        # keepalives don't reset it) that is TIGHTER than our own no-chunk
+        # guard (LLM_NO_CHUNK_TIMEOUT=240s global / 300s writer lane; measured
+        # writer first-chunk p95 141.3s). Dormant today (worker graph streams
+        # sync; the field actuates only in _astream), but left alone it would
+        # silently become the chunk-timing owner if any lane ever goes async.
+        # None = our watchdog stays the single owner. tests/
+        # test_wave96_llm_bumps.py pins it.
+        stream_chunk_timeout=None,
     )
     # [wave-68] usage chunks on streamed lanes. langchain-openai auto-requests
     # stream_options.include_usage ONLY when no custom base_url is set — and we
