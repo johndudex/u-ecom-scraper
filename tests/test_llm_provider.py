@@ -22,6 +22,31 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "webapp"))
 
 
+def _fake_request_mock():
+    """openai >=3.60 error constructors scrub sensitive headers by iterating
+    ``request.headers`` — a bare Mock is not iterable (TypeError: argument of
+    type 'Mock' is not iterable; byte-identical _exceptions.py 3.60→3.71,
+    upstream by design). [wave-96 P2] Give every error-carrying Mock a real
+    dict for headers. Red-proof: bare-Mock construction raises on 3.71.0,
+    helper shape constructs cleanly (APITimeoutError/APIStatusError/
+    RateLimitError all verified in the throwaway venv)."""
+    req = mock.Mock()
+    req.headers = {}
+    return req
+
+
+def _fake_response_mock():
+    """APIStatusError.__init__ also calls _error_response(response, request):
+    its fast path needs ``response.history`` falsy AND ``response.next_request``
+    None, else it iterates history (TypeError) and re-derives the request."""
+    resp = mock.Mock()
+    resp.request = _fake_request_mock()
+    resp.history = []
+    resp.next_request = None
+    resp.headers = {}
+    return resp
+
+
 class _FakeSettings:
     """Minimal settings object for the lazy getattr reads in llm.py."""
 
@@ -197,7 +222,7 @@ class TestBreakerRecordingInRetryLayer:
         from langchain_openai import ChatOpenAI
 
         def boom(*a, **k):
-            raise openai.APITimeoutError(request=mock.Mock())
+            raise openai.APITimeoutError(request=_fake_request_mock())
 
         # transient budget 0 → first failure raises straight through
         with mock.patch.object(mod, "_retry_settings", return_value={
@@ -221,7 +246,7 @@ class TestBreakerRecordingInRetryLayer:
 
         def boom(*a, **k):
             raise openai.BadRequestError(
-                message="bad", response=mock.Mock(), body=None)
+                message="bad", response=_fake_response_mock(), body=None)
 
         with mock.patch.object(mod, "_retry_settings", return_value={
                 "transient_max": 0, "ratelimit_max": 0,
@@ -279,7 +304,10 @@ class _FakeResponse:
     def __init__(self, status_code=429, headers=None):
         self.status_code = status_code
         self.headers = headers if headers is not None else {}
-        self.request = mock.Mock()
+        # [wave-96 P2] error-constructor header iteration + history fast path.
+        self.request = _fake_request_mock()
+        self.history = []
+        self.next_request = None
 
 
 def _rate_limit(body=None, headers=None):
@@ -425,7 +453,7 @@ class TestTransientClassUnchanged:
         import openai
 
         mod = _llm_mod()
-        fn = mock.Mock(side_effect=openai.APITimeoutError(request=mock.Mock()))
+        fn = mock.Mock(side_effect=openai.APITimeoutError(request=_fake_request_mock()))
         delays = []
         with pytest.raises(openai.APITimeoutError):
             mod._retry_classified_sync(fn, _retry_cfg(), sleep=delays.append)
@@ -508,7 +536,7 @@ class TestExhaustionRecord:
         import openai
 
         mod = _llm_mod()
-        fn = mock.Mock(side_effect=openai.APITimeoutError(request=mock.Mock()))
+        fn = mock.Mock(side_effect=openai.APITimeoutError(request=_fake_request_mock()))
         with caplog.at_level(logging.ERROR, logger="agents.llm"), \
                 pytest.raises(openai.APITimeoutError):
             mod._retry_classified_sync(fn, _retry_cfg(), sleep=lambda d: None, model="glm-5.2")
@@ -710,7 +738,7 @@ class TestStreamingRetryLane:
 
         def bad_request(self_, messages, stop=None, run_manager=None, **kwargs):
             calls.append(1)
-            raise openai.BadRequestError(message="bad", response=mock.Mock(), body=None)
+            raise openai.BadRequestError(message="bad", response=_fake_response_mock(), body=None)
 
         with mock.patch.object(mod, "_retry_settings", return_value=_retry_cfg()), \
              mock.patch.object(ChatOpenAI, "_stream", bad_request), \
