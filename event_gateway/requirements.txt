@@ -1,4 +1,4 @@
-fastapi>=0.115
+fastapi>=0.115,<1.0  # [wave-96 P5] upper bound ADDED for pin hygiene — REBUILD DEFERRED: the surgical-COPY Dockerfile predates the tree (models.py imports .mcp_skills, api/sse.py imports ..services+api/errors — none copied; a rebuild ships boot-broken); repair = own micro-wave
 uvicorn[standard]>=0.30
 psycopg[binary]>=3.2
 redis>=5.0

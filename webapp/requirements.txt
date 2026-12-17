@@ -6,8 +6,8 @@ flower>=2.0,<3.0
 redis>=6.4,<7.0  # [wave-96 P3 TRIO] first hop of the redis client (5.3.1 -> 6.4.x): socket_timeout default STILL None at 6.4 (the 5s default arrives at redis-py 8.0 — the parked 7/8 hop must pass socket_timeout=None explicitly on the raw-client sites); retry defaults don't reach our clients (from_url -> Connection(retry=None) -> NoBackoff); 7.x/8.x hop parked. Raw-client sites verified behavior-identical at 6.4 (no decode_responses added to _get_redis; graph.py _traversal_redis keeps its explicit 5s timeouts)
 httpx>=0.28,<1.0
 psycopg2-binary>=2.9,<3.0
-gunicorn>=23.0,<24.0
-uvicorn[standard]>=0.32,<1.0
+psycopg>=3.3.10,<4.0  # [wave-96 P5] explicit floor for the langgraph-checkpoint-postgres transitive (3.3.10 already rides; pure-psycopg dist, no psycopg-binary — libpq-dev present)
+gunicorn>=27.0,<28.0  # [wave-96 P5] 23 -> 27.0.1: all five CMD flags survive (bind/workers/timeout/graceful-timeout/worker-tmp-dir, config.py classes verified in wheel); worker-timeout semantics are PROD-ONLY (local compose runs runserver); STREAM_DEADLINE 540 < 600 invariant holds; 27 strict HTTP parsing = deploy-window watch-item
 python-decouple>=3.8,<4.0
 ruff>=0.9,<0.17  # lint gate tool must not drift mid-certification: the 2026-11-27 image rebuild resolved 0.17.6, whose newly-stabilized UP017/UP041/UP042 fired 25 hits on certified code; <0.17 restores the exact gate every wave certified with (house kombu-pin precedent)
 pytest>=9.0,<10.0  # [wave-96 P2] 8.4.2 -> 9.2: seleniumbase (the ==8.4.2 pin-holder) left the image at P1's rebuild; zero PytestRemovedIn9Warning on the probed subset; gate re-certified on 9.2 (wave-96)
@@ -25,7 +25,7 @@ langgraph-checkpoint-postgres>=3.3.0,<4.0  # [wave-96 P4] MIGRATIONS tuple byte-
 mcp>=1.0,<2.0
 headroom-ai[langchain]>=0.46.0,<1.0  # DEAD DEP: zero imports — [QW-4] deterministic truncation (LLM_TRUNCATION_MODE) replaced headroom.compress; bump to 0.46.0 kept per wave-96 spec + constraint-chain hygiene (headroom->litellm->openai). onnxruntime line DELETED at P1: dry-run-proven headroom 0.46.0 does not require it and nothing else imports it (stale comment claimed it gated compression — false since QW-4)
 python-dateutil>=2.9.0.post0,<3  # [wave-96 P1 conservation] fresh resolve jumps to 4.0.0 (unneeded transitive major, celery-adjacent); celery 5.7's ==2.9.0.post0 exact-pin (wave-96 P3 trio) satisfies this range
-whitenoise>=6.6,<7.0
+whitenoise>=6.12,<7.0  # [wave-96 P5] pin-doc move: 6.12.0 already installed (latest); no 6.x breaking changes
 jsonschema>=4.20,<5.0  # meta-validate user-uploaded JSON Schemas on /intake (src/schema_validation.py)
 
 # Event gateway tests (async protocol suite) — pytest-asyncio for async tests
