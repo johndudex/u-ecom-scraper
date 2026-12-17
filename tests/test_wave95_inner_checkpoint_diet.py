@@ -1,10 +1,11 @@
 """[wave-95 inner checkpoint-diet] The inner-agent checkpoint strip.
 
-Context (changelog-review pilot #1, owner-approved): langgraph 1.2.24 lends
+Context (changelog-review pilot #1, owner-approved): langgraph lends
 the PARENT graph's checkpointer to every subgraph through the task config's
 ``configurable`` (``pregel/_algo.py`` injects ``__pregel_checkpointer``;
-``pregel/main.py:853 _resolve_checkpointer`` prefers the lent key over
-``self.checkpointer``). Our react agents compile with ``checkpointer=None``
+``pregel/main.py:873 _resolve_checkpointer`` prefers the lent key over
+``self.checkpointer`` — line cites re-verified in-tree on 1.3.4 at wave-96 P4,
+previously 1.2.24:853). Our react agents compile with ``checkpointer=None``
 (subagents.py), so the lent key is the ONLY thing making every inner
 recursion step a checkpointed superstep — measured: job-706 = 620MB of
 checkpoint_blobs, 99% in ``code_writer:*`` namespaces (the cumulative inner
@@ -18,9 +19,10 @@ read uses the OUTER ``LangGraphService.get_config`` shape).
 
 Pins under test:
 1. Exactly ONE key is stripped. ``checkpoint_ns`` is a REQUIRED dict index
-   (``_loop.py:383`` scratchpad subgraph-counter, ``_retry.py:639``) — an
+   (``_loop.py:396/436`` scratchpad subgraph-counter, ``_retry.py:627`` —
+   cites re-verified on 1.3.4 at wave-96 P4; were 383/639 on 1.2.24) — an
    over-strip would KeyError. ``__pregel_task_id``/``__pregel_scratchpad``
-   are prefixed but LOAD-BEARING: ``_loop.py:355`` derives ``is_nested``
+   are prefixed but LOAD-BEARING: ``_loop.py:376`` derives ``is_nested``
    from ``__pregel_task_id`` PRESENCE (ns-reset, exit-delta and
    interrupt-suppression paths consult it) — a ``startswith("__pregel_")``
    "cleanup" strip silently flips behavior, so BOTH key families are pinned

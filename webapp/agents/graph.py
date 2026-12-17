@@ -1351,10 +1351,11 @@ class _ToolCallLogger(BaseCallbackHandler):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# [wave-95 inner checkpoint-diet] langgraph 1.2.24 lends the PARENT graph's
+# [wave-95 inner checkpoint-diet; line cites re-verified on langgraph 1.3.4 at
+# wave-96 P4 — mechanism byte-identical] langgraph lends the PARENT graph's
 # checkpointer to every subgraph through the task config's configurable
-# (pregel/_algo.py:739/917/1096/1238 inject __pregel_checkpointer;
-# pregel/main.py:853 _resolve_checkpointer prefers it over self.checkpointer).
+# (pregel/_algo.py:736/914/1093/1235 inject __pregel_checkpointer;
+# pregel/main.py:873 _resolve_checkpointer prefers it over self.checkpointer).
 # A react agent invoked with that key present runs as a CHECKPOINTED subgraph:
 # every inner superstep re-serializes the cumulative inner message history
 # into checkpoint_blobs (job-706: 620MB, quadratic in inner steps). Stripping
@@ -1365,12 +1366,13 @@ class _ToolCallLogger(BaseCallbackHandler):
 # DB/log-side and independent of checkpoints. Resume reads only ever use the
 # OUTER config (LangGraphService.get_config), so outer interrupt/resume is
 # untouched.
-# Deliberately NOT stripped (verified in langgraph 1.2.24 source):
-# - checkpoint_ns: REQUIRED index at _loop.py:383 (scratchpad subgraph_counter)
-#   and _retry.py:639 (ParentCommand) — stripping it can KeyError.
+# Deliberately NOT stripped (verified in langgraph 1.2.24 AND 1.3.4 source):
+# - checkpoint_ns: REQUIRED index at _loop.py:396/436 (scratchpad
+#   subgraph_counter) and _retry.py:627 (ParentCommand) — stripping it can
+#   KeyError.
 # - checkpoint_map / checkpoint_id: consulted only downstream of a non-None
-#   checkpointer (_loop.py:394/:1318/:976).
-# - __pregel_task_id / __pregel_scratchpad: load-bearing — _loop.py:355
+#   checkpointer (_loop.py:443-444/469 region).
+# - __pregel_task_id / __pregel_scratchpad: load-bearing — _loop.py:376
 #   derives is_nested from __pregel_task_id PRESENCE; the scratchpad drives
 #   the multi-invoke namespace extension. Never strip these.
 # - thread_id: inert without a checkpointer; kept.
