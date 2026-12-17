@@ -9,9 +9,19 @@ from django.conf import settings
 from django.contrib import admin, messages
 from django.contrib.admin import widgets
 from django.contrib.auth import get_user_model
-from django.db import transaction
+from django.db import models, transaction
 from django.shortcuts import render
 from django.utils import timezone
+
+# [wave-96 P6] Django 6.0 flips forms.URLField's scheme-less default from
+# http:// to https://. models.URLField itself has no scheme parameter (the
+# form layer is the only normalization point), so every admin ModelForm over
+# a URLField column is preserved byte-identically via formfield_overrides —
+# which fire at form CLEANING (changelist GETs never exercise them; the pins
+# live in tests/test_p6_urlfield_scheme.py, which constructs forms).
+URLFIELD_HTTP_FORM_OVERRIDES = {
+    models.URLField: {"assume_scheme": "http"},
+}
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +78,7 @@ class ContentTypeAdmin(admin.ModelAdmin):
 
 @admin.register(Site)
 class SiteAdmin(admin.ModelAdmin):
+    formfield_overrides = URLFIELD_HTTP_FORM_OVERRIDES  # [wave-96 P6]
     list_display = (
         "id",
         "name",
@@ -84,6 +95,7 @@ class SiteAdmin(admin.ModelAdmin):
 
 @admin.register(ScrapeJob)
 class ScrapeJobAdmin(admin.ModelAdmin):
+    formfield_overrides = URLFIELD_HTTP_FORM_OVERRIDES  # [wave-96 P6]
     list_display = (
         "id",
         "url",
@@ -338,6 +350,7 @@ class ApiKeyAdmin(admin.ModelAdmin):
 
 @admin.register(JobCallback)
 class JobCallbackAdmin(admin.ModelAdmin):
+    formfield_overrides = URLFIELD_HTTP_FORM_OVERRIDES  # [wave-96 P6]
     list_display = ("job", "status", "url", "delivered_count", "last_delivered_at", "disabled_reason")
     list_filter = ("status",)
     search_fields = ("url", "job__id")
@@ -1062,6 +1075,7 @@ from .models import JobListing  # noqa: E402
 
 @admin.register(JobListing)
 class JobListingAdmin(admin.ModelAdmin):
+    formfield_overrides = URLFIELD_HTTP_FORM_OVERRIDES  # [wave-96 P6]
     list_display = ("title", "site_slug", "posted_date", "date_posted_reliable", "scraped_at")
     list_filter = ("date_posted_reliable", "site_slug")
     search_fields = ("title", "url")

@@ -6,8 +6,13 @@ from .models import ScrapeJob, Site
 
 
 class ScrapeJobForm(forms.ModelForm):
+    # [wave-96 P6] assume_scheme="http" preserves the pre-6.0 scheme-less
+    # normalization byte-identically (this form has zero live consumers —
+    # intake reads POST raw — but the fields are fixed for hygiene so a
+    # future consumer can't inherit the silent https flip).
     url = forms.URLField(
         label="Website URL",
+        assume_scheme="http",
         widget=forms.TextInput(attrs={
             "class": "form-control",
             "placeholder": "https://www.example.com",
@@ -16,6 +21,7 @@ class ScrapeJobForm(forms.ModelForm):
     product_url = forms.URLField(
         label="Product Listing URL (optional)",
         required=False,
+        assume_scheme="http",
         widget=forms.TextInput(attrs={
             "class": "form-control",
             "placeholder": "https://www.example.com/shop/all (auto-discovered if empty)",
@@ -36,6 +42,19 @@ class ScrapeJobForm(forms.ModelForm):
 
 
 class SiteForm(forms.ModelForm):
+    # [wave-96 P6] explicit fields with assume_scheme="http" — SiteForm is the
+    # LIVE intake surface (site_add/site_edit, views.py:1998/:2011) and its
+    # ModelForm-generated URLFields would flip scheme-less input to https://
+    # on Django 6.0 (Site.url is the UNIQUE site key — a scheme flip splits
+    # the row). Explicit assume_scheme="http" preserves the 5.2 behavior
+    # byte-identically. Pinned by tests/test_p6_urlfield_scheme.py.
+    url = forms.URLField(label="Website URL", assume_scheme="http")
+    sample_url = forms.URLField(
+        label="Sample URL",
+        required=False,
+        assume_scheme="http",
+        help_text="Optional sample item URL for field discovery.",
+    )
     input_urls_json = forms.CharField(
         label="Item URLs",
         required=False,
