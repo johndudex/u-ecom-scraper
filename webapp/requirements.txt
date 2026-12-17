@@ -1,9 +1,9 @@
 Django>=5.2.20,<6.0  # 5.2.20 = 2026-12-02 security release (CVE-2026-124827 RasterField file-write + CVE-2026-132092 ORM range/in-lookup SQLi, both HIGH); was >=5.1,<6.0 (wave-96 P1)
-celery[redis]>=5.4,<6.0
-kombu>=5.6,<5.7  # kombu 5.7.0's redis transport hard-requires redis-py>=6.1.0 but redis is capped <6.0 below — unpinned, the 2026-11-06 Railway rebuild picked 5.7.0 and every celery process crash-looped (VersionMismatch at boot); 5.6.2 + redis 5.3.1 is the long-proven local combo
+celery[redis]==5.7.0  # [wave-96 P3 TRIO] celery 5.7.0 metadata requires kombu>=5.7.0 — cannot be bumped alone; transitives named: billiard>=4.3.2, amqp>=5.4.2, exact-pin python-dateutil==2.9.0.post0 (satisfied by our conservation pin below)
+kombu==5.7.0  # [wave-96 P3 TRIO] landed ATOMICALLY with celery 5.7.0 + redis>=6.4,<7.0 (see the 2026-11-06 incident history below); kombu 5.7's redis transport raises VersionMismatch at boot if redis.VERSION<(6,1,0) — redis 6.4.x satisfies; kombu passes broker socket_timeout=None explicitly so redis-py 8's future 5s default never reaches the broker; the 5.6.x + redis 5.3.1 combo this pin previously guarded was the last proven pre-trio state (revert = git revert of the P3 commit + rebuild)
 django-celery-beat>=2.7,<3.0
 flower>=2.0,<3.0
-redis>=5.2,<6.0
+redis>=6.4,<7.0  # [wave-96 P3 TRIO] first hop of the redis client (5.3.1 -> 6.4.x): socket_timeout default STILL None at 6.4 (the 5s default arrives at redis-py 8.0 — the parked 7/8 hop must pass socket_timeout=None explicitly on the raw-client sites); retry defaults don't reach our clients (from_url -> Connection(retry=None) -> NoBackoff); 7.x/8.x hop parked. Raw-client sites verified behavior-identical at 6.4 (no decode_responses added to _get_redis; graph.py _traversal_redis keeps its explicit 5s timeouts)
 httpx>=0.28,<1.0
 psycopg2-binary>=2.9,<3.0
 gunicorn>=23.0,<24.0
